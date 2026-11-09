@@ -86,6 +86,13 @@ describe('validate_temperature (D8)', () => {
     assert.strictEqual(core.validate_temperature('hot'), undefined);
   });
 
+  it('rejects a blank string as invalid, never zero', () => {
+    assert.strictEqual(core.validate_temperature(''), undefined);
+    assert.strictEqual(core.validate_temperature('   '), undefined);
+    assert.strictEqual(core.validate_temperature('0'), 0);
+    assert.strictEqual(core.validate_temperature(' 1.5 '), 1.5);
+  });
+
   it('exposes the interval as constants (one owner, never restated)', () => {
     assert.strictEqual(core.TEMPERATURE_MIN, 0);
     assert.strictEqual(core.TEMPERATURE_MAX, 2);

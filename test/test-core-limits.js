@@ -90,6 +90,28 @@ describe('runtime limits: validation fails loudly with the host status', () => {
     );
   });
 
+  it('rejects a blank flag or env value like any invalid explicit value', () => {
+    assert.throws(
+      () => core.parse_runtime_limits({ flags: { max_chain_steps: '' } }),
+      (error) => {
+        assert.ok(error instanceof core.RuntimeLimitError);
+        assert.strictEqual(error.limit, 'max_chain_steps');
+        assert.strictEqual(error.source, 'flag');
+        return true;
+      },
+    );
+    assert.throws(
+      () => core.parse_runtime_limits({ env: { TELL_MAX_CHAIN_STEPS: '' } }),
+      (error) => {
+        assert.ok(error instanceof core.RuntimeLimitError);
+        assert.strictEqual(error.limit, 'max_chain_steps');
+        assert.strictEqual(error.source, 'env:TELL_MAX_CHAIN_STEPS');
+        return true;
+      },
+    );
+    assert.strictEqual(core.validate_tellrc_limit_value('max_chain_steps', ''), undefined);
+  });
+
   it('names the tellrc file that carried the bad value', () => {
     assert.throws(
       () => core.parse_runtime_limits({ project: { source: '/repo/.tellrc', limits: { context_chars: 5 } } }),

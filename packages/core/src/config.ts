@@ -26,13 +26,18 @@ export const TEMPERATURE_MAX = 2;
  * @returns The temperature, or undefined when invalid.
  */
 export function validate_temperature(raw: unknown): number | undefined {
-  const value = typeof raw === 'string' ? Number(raw) : (raw as number);
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    return undefined;
-  } else if (value < TEMPERATURE_MIN || value > TEMPERATURE_MAX) {
+  if (typeof raw === 'string' && raw.trim() === '') {
+    // A blank string is invalid, never zero (`Number('')` is 0).
     return undefined;
   } else {
-    return value;
+    const value = typeof raw === 'string' ? Number(raw) : (raw as number);
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      return undefined;
+    } else if (value < TEMPERATURE_MIN || value > TEMPERATURE_MAX) {
+      return undefined;
+    } else {
+      return value;
+    }
   }
 }
 

@@ -410,7 +410,7 @@ export function parse_runtime_limits(input: ParseRuntimeLimitsInput = {}): Runti
       // No flag value — fall through to env.
     }
     const env_raw = input.env?.[spec.env_key];
-    if (env_raw !== undefined && String(env_raw).trim() !== '') {
+    if (env_raw !== undefined) {
       const parsed = to_limit_int(env_raw);
       if (parsed === undefined) {
         throw new RuntimeLimitError(
