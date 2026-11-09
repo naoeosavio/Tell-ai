@@ -522,6 +522,7 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
     let stderr_bytes = 0;
     let settled = false;
     let timed_out = false;
+    let kill_timer: NodeJS.Timeout | null = null;
 
     const finish = (result: ExecutorResult): void => {
       if (settled) {
@@ -545,10 +546,18 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
 
     const cleanup = (): void => {
       clearTimeout(timeout);
+      if (kill_timer !== null) {
+        clearTimeout(kill_timer);
+        kill_timer = null;
+      }
       unsubscribe_cancel();
     };
 
     const kill_late = (): void => {
+      kill_timer = null;
+      if (child.exitCode !== null || child.signalCode !== null) {
+        return;
+      }
       try {
         if (child.pid !== undefined) {
           process.kill(-child.pid, 'SIGKILL');
@@ -558,6 +567,19 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
       } catch {
         // Already gone — nothing to force.
       }
+    };
+
+    const arm_kill_late = (): void => {
+      if (kill_timer === null) {
+        kill_timer = setTimeout(kill_late, EXEC_KILL_GRACE_MS);
+      }
+    };
+
+    const stop_collecting = (): void => {
+      child.stdout?.removeAllListeners('data');
+      child.stderr?.removeAllListeners('data');
+      child.stdout?.destroy();
+      child.stderr?.destroy();
     };
 
     const on_bytes = (chunk: Buffer, kind: 'stdout' | 'stderr'): void => {
@@ -571,8 +593,9 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
       }
       if (stdout_bytes + stderr_bytes > max_output_bytes) {
         kill_process_group(child.pid);
-        setTimeout(kill_late, EXEC_KILL_GRACE_MS);
+        arm_kill_late();
         const truncated = cut_to_bytes(`${stdout}\n${stderr}`, max_output_bytes);
+        stop_collecting();
         finish({ stdout: truncated, stderr: `output exceeded ${max_output_bytes} bytes`, exit_code: 1 });
       } else {
         // Within budget — keep collecting.
@@ -583,7 +606,8 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
       () => {
         timed_out = true;
         kill_process_group(child.pid);
-        setTimeout(kill_late, EXEC_KILL_GRACE_MS);
+        arm_kill_late();
+        stop_collecting();
         finish({
           stdout,
           stderr: format_timeout_message(script, timeout_ms),
@@ -596,7 +620,8 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
     const unsubscribe_cancel: () => void =
       token?.on_cancel(() => {
         kill_process_group(child.pid);
-        setTimeout(kill_late, EXEC_KILL_GRACE_MS);
+        arm_kill_late();
+        stop_collecting();
         fail(new Error('cancelled'));
       }) ?? (() => {});
 

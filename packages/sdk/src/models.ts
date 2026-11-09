@@ -27,7 +27,7 @@ export interface ModelHandle {
 }
 
 const MODEL_TABLE: Record<string, string> = {
-  'g--': 'openai:gpt-6.1-sol:low',
+  'g--': 'openai:gpt-6.1-sol:none',
   'g-': 'openai:gpt-6.1-sol:low',
   g: 'openai:gpt-6.1-sol:medium',
   'g+': 'openai:gpt-6.1-sol:high',
@@ -53,14 +53,14 @@ const MODEL_TABLE: Record<string, string> = {
   'c++': 'openai:gpt-6-luna:max',
   C: 'openai:gpt-6-luna:high',
 
-  'e--': 'openai:gpt-6-astra:low',
+  'e--': 'openai:gpt-6-astra:none',
   'e-': 'openai:gpt-6-astra:low',
   e: 'openai:gpt-6-astra:medium',
   'e+': 'openai:gpt-6-astra:high',
   'e++': 'openai:gpt-6-astra:max',
   E: 'openai:gpt-6-astra:high',
 
-  'r--': 'openai:gpt-6-astra-pro:low',
+  'r--': 'openai:gpt-6-astra-pro:none',
   'r-': 'openai:gpt-6-astra-pro:low',
   r: 'openai:gpt-6-astra-pro:medium',
   'r+': 'openai:gpt-6-astra-pro:high',
@@ -594,10 +594,16 @@ function get_wire_provider(spec: WireProviderSpec): (model: string) => any {
     const provider = createOpenAICompatible({
       name: spec.name,
       ...(spec.key_header
-        ? { ...(spec.api_key ? { headers: { [spec.key_header]: spec.api_key } } : {}) }
+        ? {
+            ...(spec.api_key
+              ? { headers: { ...spec.headers, [spec.key_header]: spec.api_key } }
+              : spec.headers
+                ? { headers: spec.headers }
+                : {}),
+          }
         : { apiKey: injected_api_key(spec.api_key) }),
       baseURL: spec.base_url,
-      ...(spec.headers ? { headers: spec.headers } : {}),
+      ...(!spec.key_header && spec.headers ? { headers: spec.headers } : {}),
     });
     factory = (model) => provider(model);
   }
@@ -620,6 +626,9 @@ function get_openai_wire_factory(vendor: string, config: SDKConfig): (model: str
     base_url: (url_key ? config.urls[url_key] : undefined) ?? wire?.default_url ?? '',
     api_key: get_api_key(vendor, config),
     ...(wire?.key_header ? { key_header: wire.key_header } : {}),
+    ...(config.headers?.[vendor as keyof typeof config.headers]
+      ? { headers: config.headers[vendor as keyof typeof config.headers] }
+      : {}),
   });
 }
 

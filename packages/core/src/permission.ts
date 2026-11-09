@@ -622,6 +622,11 @@ function touches_outside_cwd(statement: string, cwd: string): boolean {
       continue;
     }
     if (/[*?$[\]{}()|;&<>"'`]/.test(token)) {
+      // shortcut: unresolvable $VAR could point outside — fail closed to outside.
+      // Revisit when variable tracking exists.
+      if (/^\$[A-Za-z_0-9{*?@#]/.test(token) && !token.startsWith('$(') && !token.startsWith('${HOME}')) {
+        return true;
+      }
       if (/^(~|\$HOME|\$\{HOME\})/.test(token)) {
         return true;
       } else {
