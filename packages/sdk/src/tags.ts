@@ -64,11 +64,14 @@ function find_run_blocks(text: string): RunBlock[] {
 /**
  * Removes every markdown code fence from a text.
  *
+ * A fence starts with three backticks. Text after an unclosed fence
+ * also gets removed. The rest of the text does not change.
+ *
  * @param text - Text to clean.
  * @returns The text without fenced blocks.
  */
 export function strip_markdown_code_blocks(text: string): string {
-  return text.replace(/```[\s\S]*?```/g, '');
+  return text.replace(/```[\s\S]*?(?:```|$)/g, '');
 }
 
 /**
@@ -110,9 +113,11 @@ export function sanitize_reasoning(text: string): string {
 /**
  * Extracts every command a model asked to run.
  *
- * Fenced code blocks are ignored (a command inside a fence is documentation,
- * not an instruction). Every `<RUN>` block yields one script — the array is
- * empty only when the answer asked for no command at all.
+ * Fenced code blocks are ignored. A command inside a fence is
+ * documentation, not an instruction. Both outputs use the same clean
+ * text. Scripts come from text without fences. Visible text also
+ * comes from text without fences and without command blocks.
+ * The array is empty only when the answer asks for no command.
  *
  * @param text - Model answer.
  * @returns The requested scripts and the answer without them.
@@ -122,5 +127,5 @@ export function extract_runs(text: string): { scripts: string[]; visible: string
   const scripts = find_run_blocks(sanitized)
     .map((block) => block.body.trim())
     .filter((body) => body.length > 0);
-  return { scripts, visible: strip_run_tags(text) };
+  return { scripts, visible: strip_run_tags(sanitized) };
 }
