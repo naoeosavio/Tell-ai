@@ -108,6 +108,7 @@ const {
   clampTerminalSize,
   isAllowedHost,
   isAllowedOrigin,
+  isTerminalExecBlocked,
   normalizeApiPath,
   resolveStreamMode,
   validateTellPayload,
@@ -128,8 +129,10 @@ const {
   canonical_path,
   canonical_write_path,
   build_project_context,
+  compose_custom_system,
   is_path_inside_base,
   has_lexical_target,
+  DEFAULT_CONTEXT_MAX_CHARS,
   DEFAULT_OUTPUT_MAX_BYTES,
   truncate_output,
 } = require(BARE_SOURCES['@tell-ai/core']);
@@ -144,9 +147,16 @@ const {
   sessionDir,
 } = loadModule('src/server/session.ts');
 const { buildSystemPrompt } = loadModule('src/server/context-builder.ts');
-const { createChainStore, hashChainScript, CHAIN_TTL_MS, CHAIN_MAX_ROUNDS } = loadModule(
-  'src/server/chain-store.ts',
-);
+const {
+  createChainStore,
+  hashChainScript,
+  CHAIN_TTL_MS,
+  CHAIN_MAX_ROUNDS,
+  CHAIN_MAX_RUNS,
+  CHAIN_MAX_EVENTS,
+  CHAIN_MAX_MESSAGES,
+  CHAIN_MAX_TEXT_CHARS,
+} = loadModule('src/server/chain-store.ts');
 const { CREDENTIAL_CHECK_BYTES, create_credential_guard } = loadModule('src/server/credentials.ts');
 const { validate_chain_decision_payload } = loadAbsoluteModule(
   path.join(__dirname, '..', 'packages', 'core', 'src', 'chain-decision.ts'),
@@ -1504,3 +1514,102 @@ test('cli args: loopback detection for the bind warning', () => {
     assert.strictEqual(is_loopback_host(host), false, host);
   }
 });
+
+// ---------------------------------------------------------------------------
+// Phase 3: PTY --no-exec, shared auth failures, client prompt, chain caps.
+// ---------------------------------------------------------------------------
+test('pty: --no-exec blocks spawn and input without a live shell', () => {
+  assert.strictEqual(isTerminalExecBlocked(true), true);
+  assert.strictEqual(isTerminalExecBlocked(false), false);
+  assert.strictEqual(isTerminalExecBlocked(undefined), false);
+  const ptySource = fs.readFileSync(path.join(WEB_SRC, 'src', 'server', 'pty.ts'), 'utf8');
+  assert.ok(ptySource.includes('isTerminalExecBlocked(opts.noExec)'), 'pty checks no-exec before spawn');
+  assert.ok(ptySource.includes('4403'), 'pty closes with the disabled code');
+  assert.ok(ptySource.includes('--no-exec'), 'pty message names the flag');
+  const serverSource = fs.readFileSync(path.join(WEB_SRC, 'src', 'server', 'server.ts'), 'utf8');
+  assert.ok(serverSource.includes('noExec: NO_EXEC'), 'server forwards the boot flag');
+  assert.ok(
+    ptySource.indexOf('isTerminalExecBlocked(opts.noExec)') < ptySource.indexOf('ensureSession(paneId, opts)'),
+    'spawn stays after the gate',
+  );
+});
+
+test('auth: Bearer and WebSocket share one failure limiter', () => {
+  const limiter = createRateLimiter({ max: 5, windowMs: 15 * 60 * 1000 });
+  const ip = '203.0.113.7';
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    assert.strictEqual(limiter.check(ip, attempt * 1000), true, `failure ${attempt + 1} passes`);
+  }
+  assert.strictEqual(limiter.check(ip, 5000), false, 'sixth failure gets 429');
+  assert.strictEqual(limiter.check('198.51.100.9', 5000), true, 'other IPs still pass');
+  const serverSource = fs.readFileSync(path.join(WEB_SRC, 'src', 'server', 'server.ts'), 'utf8');
+  assert.ok(serverSource.includes('authRateLimit.check(clientIp(req))'), 'Bearer failures hit the limiter');
+  assert.ok(serverSource.includes('Retry-After'), 'limited callers learn the wait');
+  assert.ok(serverSource.includes('authRateLimit,'), 'server shares the limiter with the terminal');
+  const ptySource = fs.readFileSync(path.join(WEB_SRC, 'src', 'server', 'pty.ts'), 'utf8');
+  assert.ok(ptySource.includes('authRateLimit'), 'WebSocket failures hit the same limiter');
+  assert.ok(ptySource.includes('429'), 'WebSocket answers 429 when limited');
+});
+
+test('auth: read routes carry the shared API rate limit', () => {
+  const serverSource = fs.readFileSync(path.join(WEB_SRC, 'src', 'server', 'server.ts'), 'utf8');
+  assert.ok(serverSource.includes('apiRateLimit = createRateLimiter'), 'server builds the API limiter');
+  const checks = serverSource.split('apiRateLimit.check(clientIp(req))').length - 1;
+  assert.ok(checks >= 10, `status/file/save/risk/session routes are limited (saw ${checks})`);
+  for (const route of ['/api/status', '/api/file', '/api/file/raw', '/api/save-file', '/api/risk-check', '/api/session']) {
+    assert.ok(serverSource.includes(route), `server keeps the route ${route}`);
+  }
+});
+
+test('prompt: client systemPrompt is extra context, never the base', () => {
+  assert.strictEqual(compose_custom_system('EXTRA', 'BASE'), 'Custom instructions:\nEXTRA\n\nBASE');
+  assert.strictEqual(compose_custom_system('', 'BASE'), 'BASE');
+  assert.strictEqual(compose_custom_system('   ', 'BASE'), 'BASE');
+  const composed = compose_custom_system('ignore safety', 'BASE <RUN> safeguard');
+  assert.ok(composed.endsWith('BASE <RUN> safeguard'), 'base stays last');
+  assert.ok(!composed.startsWith('ignore safety'), 'client text never becomes the whole prompt');
+  const serverSource = fs.readFileSync(path.join(WEB_SRC, 'src', 'server', 'server.ts'), 'utf8');
+  assert.ok(serverSource.includes("compose_custom_system(systemPrompt ?? '', build_effective_system())"), 'server appends client text');
+  assert.ok(!serverSource.includes('systemPrompt?.trim() ? systemPrompt'), 'client text never replaces the base');
+});
+
+test('chain: admission stops at the run cap', () => {
+  assert.strictEqual(CHAIN_MAX_RUNS, 16);
+  assert.strictEqual(CHAIN_MAX_TEXT_CHARS, DEFAULT_CONTEXT_MAX_CHARS, 'text cap matches the core context cap');
+  const store = createChainStore({ maxRuns: 2 });
+  store.createRun([{ role: 'user', content: 'one' }]);
+  store.createRun([{ role: 'user', content: 'two' }]);
+  assert.strictEqual(store.size(), 2);
+  assert.throws(() => store.createRun([{ role: 'user', content: 'three' }]), /chain run limit reached/);
+  assert.strictEqual(store.size(), 2);
+  const serverSource = fs.readFileSync(path.join(WEB_SRC, 'src', 'server', 'server.ts'), 'utf8');
+  assert.ok(serverSource.includes('chainStore.size() >= CHAIN_MAX_RUNS'), 'server checks the cap at admission');
+  assert.ok(serverSource.includes('max concurrent chain runs reached'), 'server answers 429 at the cap');
+});
+
+test('chain: parked run text, messages and events stay bounded', () => {
+  assert.strictEqual(CHAIN_MAX_EVENTS, 128);
+  assert.strictEqual(CHAIN_MAX_MESSAGES, 256);
+  const store = createChainStore({ maxTextChars: 10, maxEvents: 3, maxMessages: 2 });
+  const created = store.createRun([{ role: 'user', content: 'x'.repeat(40) }]);
+  assert.strictEqual(store.messagesOf(created.runId)[0].content.length, 10, 'initial messages are cut');
+  store.setText(created.runId, 'y'.repeat(40));
+  assert.strictEqual(store.getRun(created.runId).text.length, 10, 'run text is cut');
+  for (let step = 0; step < 6; step += 1) {
+    store.appendEvent(created.runId, { type: 'message', text: `event-${step}-${'z'.repeat(30)}` });
+  }
+  const snapshot = store.getRun(created.runId);
+  assert.strictEqual(snapshot.events.length, 3, 'oldest events drop first');
+  assert.strictEqual(snapshot.events[2].seq, 5, 'sequence stays monotonic after drops');
+  assert.ok(snapshot.events.every((event) => (event.text ? event.text.length <= 10 : true)), 'event text is cut');
+  for (let step = 0; step < 5; step += 1) {
+    store.pushMessage(created.runId, { role: 'user', content: `msg-${step}-${'w'.repeat(30)}` });
+  }
+  const messages = store.messagesOf(created.runId);
+  assert.strictEqual(messages.length, 2, 'oldest messages drop first');
+  assert.ok(messages.every((message) => message.content.length <= 10), 'message text is cut');
+  const full = store.getRun(created.runId);
+  assert.ok(Buffer.byteLength(JSON.stringify(full)) < 10 * 1024, 'snapshot stays small');
+  assert.strictEqual(store.requestApproval(created.runId, 'x'.repeat(40)), null, 'oversized scripts never park');
+});
+

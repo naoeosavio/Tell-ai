@@ -28,6 +28,18 @@ export const CHAIN_TTL_MS = 15 * 60 * 1000;
  */
 export const CHAIN_MAX_ROUNDS = 8;
 
+/** Max live chain runs kept in memory (admission ceiling, 15 min TTL each). */
+export const CHAIN_MAX_RUNS = 16;
+
+/** Max events kept per run (oldest replay entries drop first). */
+export const CHAIN_MAX_EVENTS = 128;
+
+/** Max stored messages per run (oldest model context drops first). */
+export const CHAIN_MAX_MESSAGES = 256;
+
+/** Max stored chars per run text, message or event field (same as the core context cap). */
+export const CHAIN_MAX_TEXT_CHARS = 64 * 1024;
+
 /** Run ids are server-generated UUIDs, never client-supplied paths. */
 export const CHAIN_RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -118,6 +130,14 @@ export type ChainStoreOptions = {
   ttlMs?: number;
   /** Clock in ms (defaults to `Date.now`, injectable for TTL tests). */
   now?: () => number;
+  /** Max live runs (defaults to `CHAIN_MAX_RUNS`). */
+  maxRuns?: number;
+  /** Max events per run (defaults to `CHAIN_MAX_EVENTS`). */
+  maxEvents?: number;
+  /** Max stored messages per run (defaults to `CHAIN_MAX_MESSAGES`). */
+  maxMessages?: number;
+  /** Max stored chars per text field (defaults to `CHAIN_MAX_TEXT_CHARS`). */
+  maxTextChars?: number;
 };
 
 type DecidedEntry = {
@@ -135,6 +155,8 @@ type ChainRun = {
   text: string;
   messages: ChainMessage[];
   events: ChainEvent[];
+  /** Next event sequence (survives oldest-event drops, never reused). */
+  nextSeq: number;
   pending: ChainPending | null;
   childPending: ChainPending | null;
   decided: Record<string, DecidedEntry>;
@@ -195,7 +217,51 @@ export function createChainStore(options: ChainStoreOptions = {}): {
 } {
   const ttlMs = options.ttlMs ?? CHAIN_TTL_MS;
   const now = options.now ?? Date.now;
+  const maxRuns = options.maxRuns ?? CHAIN_MAX_RUNS;
+  const maxEvents = options.maxEvents ?? CHAIN_MAX_EVENTS;
+  const maxMessages = options.maxMessages ?? CHAIN_MAX_MESSAGES;
+  const maxTextChars = options.maxTextChars ?? CHAIN_MAX_TEXT_CHARS;
   const runs = new Map<string, ChainRun>();
+
+  /**
+   * Cuts one stored text field to its budget (fail-closed memory bound).
+   *
+   * @param value - Text to bound.
+   * @returns The text, or its prefix when it exceeds the budget.
+   */
+  function clampText(value: string): string {
+    if (value.length > maxTextChars) {
+      return value.slice(0, maxTextChars);
+    } else {
+      return value;
+    }
+  }
+
+  /**
+   * Bounds the free-text fields of one event before it is stored.
+   *
+   * @param event - Event as passed to `appendEvent` or `finishConfirm`.
+   * @returns The event with every long field cut to the budget.
+   */
+  function clampEvent(event: Omit<ChainEvent, 'seq' | 'at'>): Omit<ChainEvent, 'seq' | 'at'> {
+    let bounded = event;
+    if (event.text !== undefined) {
+      bounded = { ...bounded, text: clampText(event.text) };
+    } else {
+      // No text to bound.
+    }
+    if (event.script !== undefined) {
+      bounded = { ...bounded, script: clampText(event.script) };
+    } else {
+      // No script to bound.
+    }
+    if (event.output !== undefined) {
+      bounded = { ...bounded, output: clampText(event.output) };
+    } else {
+      // No output to bound.
+    }
+    return bounded;
+  }
 
   function isExpired(run: ChainRun, at: number): boolean {
     return at - run.updatedAt > ttlMs;
@@ -267,11 +333,17 @@ export function createChainStore(options: ChainStoreOptions = {}): {
   }
 
   function stamp(run: ChainRun, event: Omit<ChainEvent, 'seq' | 'at'>): ChainEvent {
+    if (run.events.length >= maxEvents) {
+      run.events.shift();
+    } else {
+      // Room for one more event.
+    }
     const stamped: ChainEvent = {
-      ...event,
-      seq: run.events.length,
+      ...clampEvent(event),
+      seq: run.nextSeq,
       at: new Date(now()).toISOString(),
     };
+    run.nextSeq += 1;
     run.events.push(stamped);
     run.version += 1;
     run.updatedAt = now();
@@ -281,6 +353,11 @@ export function createChainStore(options: ChainStoreOptions = {}): {
   return {
     createRun(messages: ChainMessage[]): ChainRunSnapshot {
       pruneExpired();
+      if (runs.size >= maxRuns) {
+        throw new Error(`chain run limit reached (${maxRuns})`);
+      } else {
+        // Admission under the cap — keep the run below.
+      }
       const at = now();
       const run: ChainRun = {
         runId: crypto.randomUUID(),
@@ -288,8 +365,9 @@ export function createChainStore(options: ChainStoreOptions = {}): {
         version: 0,
         rounds: 0,
         text: '',
-        messages: messages.map((message) => ({ ...message })),
+        messages: messages.map((message) => ({ ...message, content: clampText(message.content) })).slice(-maxMessages),
         events: [],
+        nextSeq: 0,
         pending: null,
         childPending: null,
         decided: {},
@@ -333,7 +411,12 @@ export function createChainStore(options: ChainStoreOptions = {}): {
       if (run === null) {
         return false;
       } else {
-        run.messages.push({ ...message });
+        if (run.messages.length >= maxMessages) {
+          run.messages.shift();
+        } else {
+          // Room for one more message.
+        }
+        run.messages.push({ ...message, content: clampText(message.content) });
         run.updatedAt = now();
         return true;
       }
@@ -344,7 +427,7 @@ export function createChainStore(options: ChainStoreOptions = {}): {
       if (run === null) {
         return false;
       } else {
-        run.text = text;
+        run.text = clampText(text);
         run.updatedAt = now();
         return true;
       }
@@ -382,6 +465,8 @@ export function createChainStore(options: ChainStoreOptions = {}): {
     ): ChainPending | null {
       const run = live(runId);
       if (run === null) {
+        return null;
+      } else if (script.length > maxTextChars) {
         return null;
       } else if (level === 'child') {
         if ((run.status !== 'running' && run.status !== 'awaiting_approval') || run.childPending !== null) {
@@ -557,7 +642,7 @@ export function createChainStore(options: ChainStoreOptions = {}): {
         return null;
       } else {
         if (text !== undefined) {
-          run.text = text;
+          run.text = clampText(text);
         } else {
           // Keep the last assistant text.
         }
@@ -575,8 +660,8 @@ export function createChainStore(options: ChainStoreOptions = {}): {
       if (run === null) {
         return null;
       } else {
-        run.text = text;
-        stamp(run, { type: 'error', text });
+        run.text = clampText(text);
+        stamp(run, { type: 'error', text: clampText(text) });
         run.status = 'failed';
         run.pending = null;
         run.childPending = null;

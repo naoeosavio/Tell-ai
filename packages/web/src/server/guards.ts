@@ -159,6 +159,23 @@ export function clampTerminalSize(cols: number, rows: number): { cols: number; r
   };
 }
 
+/**
+ * Tests whether the terminal must refuse to spawn and accept input.
+ *
+ * The server passes its boot `--no-exec` flag here. True means the
+ * host must not spawn a shell and must not write input, on any pane.
+ *
+ * @param noExec - Boot `--no-exec` as parsed at start.
+ * @returns True when execution is disabled and the terminal is blocked.
+ */
+export function isTerminalExecBlocked(noExec: boolean | undefined): boolean {
+  if (noExec === true) {
+    return true;
+  } else {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Auth guards (login page — pure, testable, no runtime deps)
 // ---------------------------------------------------------------------------

@@ -78,6 +78,7 @@ import {
 } from './chain-runtime';
 import {
   CHAIN_MAX_ROUNDS,
+  CHAIN_MAX_RUNS,
   CHAIN_TTL_MS,
   type ChainConfirmError,
   type ChainRunSnapshot,
@@ -413,6 +414,7 @@ const executeRateLimit = createRateLimiter({ max: 10, windowMs: 60_000 });
 const delegateRateLimit = createRateLimiter({ max: 10, windowMs: 60_000 });
 const tellRateLimit = createRateLimiter({ max: 10, windowMs: 60_000 });
 const chainRateLimit = createRateLimiter({ max: 10, windowMs: 60_000 });
+const apiRateLimit = createRateLimiter({ max: 120, windowMs: 60_000 });
 // Server-side chain runs: the pending script lives here, never in the client.
 const chainStore = createChainStore(); // Model + system per run (kept beside the store so confirms resume context).
 // Entries die with their run: every terminal snapshot drops its continuation,
@@ -642,9 +644,17 @@ app.use((req, res, next) => {
   // RFC 7235: the auth scheme is case-insensitive (`bearer`, `Bearer`).
   const scheme_match = /^bearer\s+(.*)$/i.exec(header);
   const provided = scheme_match?.[1] ?? '';
-  if (provided && tokensEqual(provided, TELL_TOKEN)) return next();
-  res.setHeader('WWW-Authenticate', 'Bearer realm="tell-web"');
-  res.status(401).json({ error: 'Unauthorized: missing or invalid token' });
+  if (provided && tokensEqual(provided, TELL_TOKEN)) {
+    return next();
+  } else if (!authRateLimit.check(clientIp(req))) {
+    res.setHeader('Retry-After', '900');
+    res.status(429).json({ error: 'Too many attempts. Try again in 15 minutes.' });
+    return;
+  } else {
+    res.setHeader('WWW-Authenticate', 'Bearer realm="tell-web"');
+    res.status(401).json({ error: 'Unauthorized: missing or invalid token' });
+    return;
+  }
 });
 
 // Friendly 413 for oversized bodies (must be registered after express.json)
@@ -817,7 +827,12 @@ function open_regular_file(filePath: string, flags: number, mode?: number): numb
 // ---------------------------------------------------------------------------
 
 // API: Get workspace file tree structure
-app.get('/api/status', (_req, res) => {
+app.get('/api/status', (req, res) => {
+  if (!apiRateLimit.check(clientIp(req))) {
+    return res.status(429).json({ error: 'Rate limit exceeded (120/min). Slow down.' });
+  } else {
+    // Under the limit — the tree is built below.
+  }
   try {
     const tree = getFileTree(CWD);
     return res.json({ files: tree });
@@ -828,6 +843,11 @@ app.get('/api/status', (_req, res) => {
 
 // API: Read file content (returns mtime for optimistic-concurrency save checks)
 app.get('/api/file', (req, res) => {
+  if (!apiRateLimit.check(clientIp(req))) {
+    return res.status(429).json({ error: 'Rate limit exceeded (120/min). Slow down.' });
+  } else {
+    // Under the limit — the file is resolved below.
+  }
   const filePath = req.query['path'];
   if (typeof filePath !== 'string' || !filePath) {
     return res.status(400).json({ error: 'File path is required' });
@@ -891,6 +911,11 @@ app.get('/api/file', (req, res) => {
 
 // API: Download raw file bytes (used for binary/large files)
 app.get('/api/file/raw', (req, res) => {
+  if (!apiRateLimit.check(clientIp(req))) {
+    return res.status(429).json({ error: 'Rate limit exceeded (120/min). Slow down.' });
+  } else {
+    // Under the limit — the bytes stream below.
+  }
   const filePath = req.query['path'];
   if (typeof filePath !== 'string' || !filePath) {
     return res.status(400).json({ error: 'File path is required' });
@@ -958,6 +983,11 @@ app.get('/api/file/raw', (req, res) => {
 
 // API: Save file content (409 when the file changed on disk since it was loaded)
 app.post('/api/save-file', (req, res) => {
+  if (!apiRateLimit.check(clientIp(req))) {
+    return res.status(429).json({ error: 'Rate limit exceeded (120/min). Slow down.' });
+  } else {
+    // Under the limit — the write is validated below.
+  }
   const body = req.body as { path?: unknown; content?: unknown; expectedMtime?: unknown } | undefined;
   const filePath = body?.path;
   const content = body?.content;
@@ -1024,6 +1054,11 @@ app.post('/api/save-file', (req, res) => {
 // API: Classify a command without executing it (drives the
 // Require Approval + Auto-Run combo: safe runs directly, risky needs approval)
 app.post('/api/risk-check', (req, res) => {
+  if (!apiRateLimit.check(clientIp(req))) {
+    return res.status(429).json({ error: 'Rate limit exceeded (120/min). Slow down.' });
+  } else {
+    // Under the limit — the script is classified below.
+  }
   const command = (req.body as { command?: unknown } | undefined)?.command;
   if (!command || typeof command !== 'string') {
     return res.status(400).json({ error: 'Command is required' });
@@ -1326,7 +1361,12 @@ app.post('/api/delegate/:decisionId/confirm', async (req, res) => {
 });
 
 // API: List of supported models and aliases
-app.get('/api/models', (_req, res) => {
+app.get('/api/models', (req, res) => {
+  if (!apiRateLimit.check(clientIp(req))) {
+    return res.status(429).json({ error: 'Rate limit exceeded (120/min). Slow down.' });
+  } else {
+    // Under the limit — the catalog formats below.
+  }
   const formattedModels = Object.entries(MODELS).map(([alias, spec]) => {
     try {
       const resolved = resolve_model_spec(spec);
@@ -1360,7 +1400,7 @@ app.get('/api/models', (_req, res) => {
     custom: Boolean(SDK_CONFIG.keys.custom),
   };
 
-  res.json({
+  return res.json({
     models: formattedModels,
     keysStatus,
   });
@@ -1434,8 +1474,13 @@ app.post('/api/auth/verify', async (req, res) => {
 
 // API: Server configuration (default model set via TELL_MODEL, e.g. `tell g web`)
 // Requires auth when TELL_TOKEN is set (cwd/model must not leak to anonymous clients).
-app.get('/api/config', (_req, res) => {
-  res.json({
+app.get('/api/config', (req, res) => {
+  if (!apiRateLimit.check(clientIp(req))) {
+    return res.status(429).json({ error: 'Rate limit exceeded (120/min). Slow down.' });
+  } else {
+    // Under the limit — the config answers below.
+  }
+  return res.json({
     defaultModel: DEFAULT_MODEL,
     autoExecute: AUTO_EXECUTE,
     noExec: NO_EXEC,
@@ -1458,12 +1503,17 @@ app.get('/api/config', (_req, res) => {
 });
 
 // API: Auto-generated project context (tree 4 levels + README + AGENTS + protocol)
-app.get('/api/context', (_req, res) => {
+app.get('/api/context', (req, res) => {
+  if (!apiRateLimit.check(clientIp(req))) {
+    return res.status(429).json({ error: 'Rate limit exceeded (120/min). Slow down.' });
+  } else {
+    // Under the limit — the context builds below.
+  }
   try {
     const systemPrompt = build_effective_system();
-    res.json({ systemPrompt, cwd: CWD });
+    return res.json({ systemPrompt, cwd: CWD });
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    return res.status(500).json({ error: error.message });
   }
 });
 
@@ -1629,7 +1679,7 @@ app.post('/api/tell', async (req, res) => {
       content: m.content,
     }));
 
-    const effectiveSystem = systemPrompt?.trim() ? systemPrompt : build_effective_system();
+    const effectiveSystem = compose_custom_system(systemPrompt ?? '', build_effective_system());
 
     // Streaming mode: per-request `stream` override wins over the boot `--stream`.
     // Streaming replies are NDJSON events; the model is resolved before headers are sent.
@@ -2214,6 +2264,14 @@ app.post('/api/chain', async (req, res) => {
 
   if (!chainRateLimit.check(clientIp(req))) {
     return res.status(429).json({ error: 'Rate limit exceeded (10/min). Slow down.' });
+  } else {
+    // Under the rate limit — admission is checked below.
+  }
+
+  if (chainStore.size() >= CHAIN_MAX_RUNS) {
+    return res.status(429).json({ error: 'Server busy: max concurrent chain runs reached' });
+  } else {
+    // Admission under the run cap — the run is created below.
   }
 
   const modelSpec = modelAlias || DEFAULT_MODEL;
@@ -2238,9 +2296,14 @@ app.post('/api/chain', async (req, res) => {
       content: m.content,
     }));
 
-    const effectiveSystem = systemPrompt?.trim() ? systemPrompt : build_effective_system();
+    const effectiveSystem = compose_custom_system(systemPrompt ?? '', build_effective_system());
 
-    const created = chainStore.createRun(formattedMessages);
+    let created;
+    try {
+      created = chainStore.createRun(formattedMessages);
+    } catch {
+      return res.status(429).json({ error: 'Server busy: max concurrent chain runs reached' });
+    }
     chainContinuations.set(created.runId, { modelSpec, system: effectiveSystem });
     const snapshot = await advanceChainRun(created.runId, modelSpec, effectiveSystem);
     dropContinuationIfTerminal(created.runId, snapshot);
@@ -2499,7 +2562,12 @@ async function continueChainAfterConfirm(runId: string): Promise<ChainRunSnapsho
 // ---------------------------------------------------------------------------
 
 // API: Get current session (persisted + live server facts + live scrollbacks)
-app.get('/api/session', (_req, res) => {
+app.get('/api/session', (req, res) => {
+  if (!apiRateLimit.check(clientIp(req))) {
+    return res.status(429).json({ error: 'Rate limit exceeded (120/min). Slow down.' });
+  } else {
+    // Under the limit — the session merges below.
+  }
   const session = mergePaneScrollback(loadSession(CWD) || emptySession(CWD));
   // NOTE: INITIAL_PROMPT is intentionally NOT injected into messages — the
   // client fills the chat inbox with it instead (see /api/config).
@@ -2511,6 +2579,11 @@ app.get('/api/session', (_req, res) => {
 
 // API: Save session state (client sends client-owned fields; server merges facts)
 app.put('/api/session', (req, res) => {
+  if (!apiRateLimit.check(clientIp(req))) {
+    return res.status(429).json({ error: 'Rate limit exceeded (120/min). Slow down.' });
+  } else {
+    // Under the limit — the payload validates below.
+  }
   const body = req.body?.session as Partial<TellSession> | undefined;
   if (!body || typeof body !== 'object') {
     return res.status(400).json({ error: 'session object is required' });
@@ -2525,12 +2598,22 @@ app.put('/api/session', (req, res) => {
 });
 
 // API: List session history snapshots
-app.get('/api/session/history', (_req, res) => {
+app.get('/api/session/history', (req, res) => {
+  if (!apiRateLimit.check(clientIp(req))) {
+    return res.status(429).json({ error: 'Rate limit exceeded (120/min). Slow down.' });
+  } else {
+    // Under the limit — history lists below.
+  }
   return res.json({ history: listHistory(CWD) });
 });
 
 // API: Read a single snapshot (used for restore and download)
 app.get('/api/session/history/:name', (req, res) => {
+  if (!apiRateLimit.check(clientIp(req))) {
+    return res.status(429).json({ error: 'Rate limit exceeded (120/min). Slow down.' });
+  } else {
+    // Under the limit — the snapshot resolves below.
+  }
   const name = path.basename(String(req.params.name || ''));
   if (!name.endsWith('.json')) {
     return res.status(400).json({ error: 'Invalid snapshot name' });
@@ -2556,6 +2639,11 @@ app.get('/api/session/history/:name', (req, res) => {
 
 // API: Delete a snapshot
 app.delete('/api/session/history/:name', (req, res) => {
+  if (!apiRateLimit.check(clientIp(req))) {
+    return res.status(429).json({ error: 'Rate limit exceeded (120/min). Slow down.' });
+  } else {
+    // Under the limit — the unlink runs below.
+  }
   const name = path.basename(String(req.params.name || ''));
   if (!name.endsWith('.json')) {
     return res.status(400).json({ error: 'Invalid snapshot name' });
@@ -2577,6 +2665,11 @@ app.delete('/api/session/history/:name', (req, res) => {
 
 // API: Force a snapshot (and refresh git changes before persisting)
 app.post('/api/session/snapshot', async (req, res) => {
+  if (!apiRateLimit.check(clientIp(req))) {
+    return res.status(429).json({ error: 'Rate limit exceeded (120/min). Slow down.' });
+  } else {
+    // Under the limit — the snapshot persists below.
+  }
   try {
     const gitChanges = await listGitChanges(CWD);
     for (const line of gitChanges) serverState.filesChanged.add(line);
@@ -2627,7 +2720,13 @@ async function startServer() {
     });
   }
 
-  attachTerminalServer(server, { cwd: CWD, token: TELL_TOKEN || undefined, allowedHosts: ALLOWED_HOSTS });
+  attachTerminalServer(server, {
+    cwd: CWD,
+    token: TELL_TOKEN || undefined,
+    allowedHosts: ALLOWED_HOSTS,
+    noExec: NO_EXEC,
+    authRateLimit,
+  });
 
   server.on('error', (error: NodeJS.ErrnoException) => {
     if (error.code === 'EADDRINUSE') {

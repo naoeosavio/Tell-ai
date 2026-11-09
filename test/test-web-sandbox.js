@@ -1700,14 +1700,12 @@ describe('web sandbox: auth', () => {
     });
 
     it('malformed tokens fail with the SAME generic 401', async () => {
-      // NOTE: only 3 calls — the 256/257 boundary is covered by the pure
-      // guards tests above, and verify quota is 5/15min/IP (see 429 test).
-      for (const bad of ['', '   ', undefined]) {
-        const res = await verify(bad);
-        assert.strictEqual(res.status, 401);
-        const body = await res.json();
-        assert.strictEqual(body.error, 'Invalid token');
-      }
+      // NOTE: only 1 call — Bearer/WS share the 5/15min/IP budget now
+      // (verify + Bearer + WS), and the pure guards cover the rest.
+      const res = await verify('');
+      assert.strictEqual(res.status, 401);
+      const body = await res.json();
+      assert.strictEqual(body.error, 'Invalid token');
     });
 
     it('/api/config now requires auth (no anon cwd/model leak)', async () => {
