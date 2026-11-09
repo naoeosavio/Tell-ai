@@ -155,13 +155,19 @@ function split_trailing_punct(raw: string): { token: string; suffix: string } {
  * Reads at most `limit + 1` bytes so truncation is detectable without
  * loading huge files fully into memory.
  *
+ * The open does not block. A pipe or device fails this check at
+ * once and the caller leaves the token as-is.
+ *
  * @param file - Absolute file path.
  * @param limit - Max bytes to keep.
  * @returns The prefix bytes and whether the file is longer than `limit`.
  */
 function read_bounded_bytes(file: string, limit: number): { data: Buffer; truncated: boolean } {
-  const fd = fs.openSync(file, 'r');
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   try {
+    if (!fs.fstatSync(fd).isFile()) {
+      throw new Error('not a regular file');
+    }
     const chunks: Buffer[] = [];
     const CHUNK_SIZE = 16 * 1024;
     let remaining = limit + 1;

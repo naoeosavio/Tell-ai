@@ -426,6 +426,57 @@ async function test_fifo_is_not_read() {
   }
 }
 
+async function test_device_never_blocks_or_expands() {
+  // A device node is not a file. The read must end at once
+  // with the token as-is, never with a block or file content.
+  if (!fs.existsSync('/dev/null')) return;
+  const dir = make_work_dir();
+  try {
+    const guard = silence_stderr();
+    try {
+      const expanded = await Promise.race([
+        mentions.expand_mentions('leia @/dev/null', dir, { yes: true }),
+        new Promise((_resolve, reject) => setTimeout(() => reject(new Error('device read blocked')), 5000)),
+      ]);
+      assert_includes(expanded, '@/dev/null');
+      assert_not_includes(expanded, 'File: /dev/null');
+      assert_includes(guard.captured(), 'not a regular file or directory');
+    } finally {
+      guard.restore();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function test_symlink_to_fifo_is_not_read() {
+  // A symlink to a pipe is a pipe too. The read must end at
+  // once with the token as-is, never with a block.
+  const dir = make_work_dir();
+  try {
+    try {
+      require('node:child_process').spawnSync('mkfifo', [path.join(dir, 'pipe')], { stdio: 'ignore' });
+      fs.symlinkSync(path.join(dir, 'pipe'), path.join(dir, 'link'));
+    } catch {
+      return;
+    }
+    if (!fs.existsSync(path.join(dir, 'link'))) return;
+    const guard = silence_stderr();
+    try {
+      const expanded = await Promise.race([
+        mentions.expand_mentions('leia @link', dir, { yes: true }),
+        new Promise((_resolve, reject) => setTimeout(() => reject(new Error('fifo symlink read blocked')), 5000)),
+      ]);
+      assert_includes(expanded, '@link');
+      assert_not_includes(expanded, 'File: link');
+    } finally {
+      guard.restore();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // ---------------------------------------------------------------------
 // Layer B — integration through run_tell (vm sandbox, non-TTY stdin)
 // ---------------------------------------------------------------------
@@ -755,6 +806,8 @@ describe('tell mentions unit (layer A)', () => {
   it('symlink inside pointing outside counts as outside', test_symlink_inside_pointing_outside_counts_as_outside);
   it('absolute outside path denied without tty', test_absolute_outside_path_denied_without_tty);
   it('fifo is not read', test_fifo_is_not_read);
+  it('device never blocks or expands', test_device_never_blocks_or_expands);
+  it('symlink to fifo is not read', test_symlink_to_fifo_is_not_read);
 });
 describe('tell mentions sensitive files', () => {
   it('sensitive file mention denied without tty', test_sensitive_file_mention_denied_without_tty);
