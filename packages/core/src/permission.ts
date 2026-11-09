@@ -12,6 +12,7 @@
  */
 
 import { has_file_redirect, is_token_inside_cwd, script_path_tokens } from './read-only';
+import { MAX_SCRIPT_CHARS } from './runtime-limits';
 
 /** Graded class of one script (maximum over its parts). */
 export type PermissionClass = 'low' | 'medium' | 'high' | 'forbidden';
@@ -1467,7 +1468,9 @@ function classify_script_depth(
 /**
  * Classifies one script into low, medium, high or forbidden.
  *
- * The class is the maximum over statements and nested substitutions. An
+ * A script longer than the limit gets a high class at once.
+ * The code does not read the rest of the script. The class is
+ * the maximum over statements and nested substitutions. An
  * unknown command is medium. A write outside `cwd` is high, a read outside
  * is medium. `/tmp` counts as inside. With `strict`, system reads are
  * forbidden.
@@ -1480,7 +1483,11 @@ export function classify_script(
   script: string,
   options?: ClassifyPermissionOptions,
 ): { class: PermissionClass; rule: string } {
-  return classify_script_depth(script, options, 0);
+  if (script.length > MAX_SCRIPT_CHARS) {
+    return { class: 'high', rule: 'script-too-large' };
+  } else {
+    return classify_script_depth(script, options, 0);
+  }
 }
 
 /** Token charset for an `always` prefix (no shell syntax). */

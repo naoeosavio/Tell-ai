@@ -1,7 +1,15 @@
 import { RESEARCH_HEADER, SUBTASK_HEADER } from './loop-feedback';
 
 /** Chars of accumulated conversation context (mirrors the CLI baseline). */
-export const DEFAULT_CONTEXT_MAX_CHARS = 64 * 1024; /** Stdin deadline in milliseconds (zero disables the deadline). */
+export const DEFAULT_CONTEXT_MAX_CHARS = 64 * 1024;
+/**
+ * Max chars of one command script before classification.
+ *
+ * A longer script gets a high class at once. The code does not
+ * read past this size.
+ */
+export const MAX_SCRIPT_CHARS = DEFAULT_CONTEXT_MAX_CHARS;
+/** Stdin deadline in milliseconds (zero disables the deadline). */
 export const DEFAULT_STDIN_TIMEOUT_MS = 30_000;
 /** Stdin byte cap (active even when the timeout is disabled). */
 export const DEFAULT_STDIN_MAX_BYTES = 1_048_576;
@@ -563,29 +571,19 @@ export function split_context_turns(text: string): string[] {
 /**
  * Counts balanced tag pairs without matching across kinds.
  *
+ * Space inside the tag does not change the count. Case does
+ * not change the count.
+ *
  * @param text - Text to inspect.
  * @param open - Opening tag.
  * @param close - Closing tag.
  * @returns Open and close counts.
  */
 function count_tag_pair(text: string, open: string, close: string): { open: number; close: number } {
-  const lower = text.toLowerCase();
-  const lower_open = open.toLowerCase();
-  const lower_close = close.toLowerCase();
-  let open_count = 0;
-  let close_count = 0;
-  let index = 0;
-  while (index < lower.length) {
-    if (lower.startsWith(lower_open, index)) {
-      open_count += 1;
-      index += lower_open.length;
-    } else if (lower.startsWith(lower_close, index)) {
-      close_count += 1;
-      index += lower_close.length;
-    } else {
-      index += 1;
-    }
-  }
+  const open_name = open.replace(/[<>/]/g, '').trim();
+  const close_name = close.replace(/[<>/]/g, '').trim();
+  const open_count = text.match(new RegExp(`<\\s*${open_name}\\s*>`, 'gi'))?.length ?? 0;
+  const close_count = text.match(new RegExp(`<\\s*/\\s*${close_name}\\s*>`, 'gi'))?.length ?? 0;
   return { open: open_count, close: close_count };
 }
 
@@ -694,16 +692,16 @@ function drop_orphan_closers(text: string): string {
   let delegate = count_tag_pair(tail, '<delegate>', '</delegate>');
   let subtask = count_tag_pair(tail, '<subtask>', '</subtask>');
   for (let index = 0; index < think.close - think.open; index += 1) {
-    tail = tail.replace(/<\/think>/i, '');
+    tail = tail.replace(/<\s*\/\s*think\s*>/i, '');
   }
   for (let index = 0; index < run.close - run.open; index += 1) {
-    tail = tail.replace(/<\/RUN>/i, '');
+    tail = tail.replace(/<\s*\/\s*RUN\s*>/i, '');
   }
   for (let index = 0; index < delegate.close - delegate.open; index += 1) {
-    tail = tail.replace(/<\/DELEGATE>/i, '');
+    tail = tail.replace(/<\s*\/\s*DELEGATE\s*>/i, '');
   }
   for (let index = 0; index < subtask.close - subtask.open; index += 1) {
-    tail = tail.replace(/<\/SUBTASK>/i, '');
+    tail = tail.replace(/<\s*\/\s*SUBTASK\s*>/i, '');
   }
   think = count_tag_pair(tail, '<think>', '</think>');
   run = count_tag_pair(tail, '<run>', '</run>');

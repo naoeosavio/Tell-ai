@@ -209,14 +209,15 @@ export function extract_delegation(text: string): {
  * Removes every `<DELEGATE>` and `<SUBTASK>` block from a text.
  *
  * Fenced code blocks are kept verbatim (documentation, not instructions) —
- * the same rule detection uses in `extract_delegation`. Without this, a
- * fenced example would be detected as nothing but still deleted here.
+ * the same rule detection uses in `extract_delegation`. An unclosed fence
+ * keeps text to the end, the same as `<RUN>`. Without this, a fenced
+ * example would be detected as nothing but still deleted here.
  *
  * @param text - Text to clean.
  * @returns The text without delegation blocks outside fences.
  */
 export function strip_delegation_tags(text: string): string {
-  const fence_re = /(```[\s\S]*?```)/g;
+  const fence_re = /(```[\s\S]*?(?:```|$))/g;
   let out = '';
   let cursor = 0;
   for (;;) {

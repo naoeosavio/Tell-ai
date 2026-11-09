@@ -197,6 +197,7 @@ export {
   has_balanced_tags,
   MAX_CHAIN_STEPS,
   MAX_EXEC_TIMEOUT_MS,
+  MAX_SCRIPT_CHARS,
   MIN_EXEC_TIMEOUT_MS,
   max_delegations_for_chain,
   OUTPUT_TRUNCATE_MARKER_PREFIX,

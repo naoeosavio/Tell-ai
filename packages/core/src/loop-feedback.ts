@@ -7,6 +7,7 @@
  * entry, so the Web fallback loop can never drift from the server wording.
  */
 
+import { strip_markdown_code_blocks } from '@tell-ai/sdk/pure';
 import { find_blocks } from './delegation-tags';
 
 /** Follow-up instruction for rounds that may still request a command. */
@@ -248,7 +249,7 @@ export function format_escalation_request(script: string, justification: string)
  * @returns The trimmed justification, or null when absent.
  */
 export function extract_escalation_justification(text: string): string | null {
-  const sanitized = text.replace(/```[\s\S]*?```/g, '');
+  const sanitized = strip_markdown_code_blocks(text);
   const blocks = find_blocks(sanitized, '<ESCALATE>', '</ESCALATE>', true);
   for (const block of blocks) {
     const justification = block.body.trim();

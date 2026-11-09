@@ -45,6 +45,35 @@ export const EXEC_CANCELLED_EXIT_CODE = 130;
 /** Grace delay before SIGKILL after SIGTERM, in milliseconds. */
 export const EXEC_KILL_GRACE_MS = 2_000;
 
+/**
+ * Waits `ms` milliseconds, or rejects when `signal` aborts.
+ *
+ * Module export for the tmp conformity test only — not re-exported in
+ * `index.ts`, so it stays out of the public API. The timer handle is
+ * inferred, never annotated.
+ *
+ * @param ms - Delay in milliseconds.
+ * @param signal - AbortSignal cancelling the wait.
+ * @returns Resolves after the delay; rejects with `cancelled` on abort.
+ */
+export const delay = (ms: number, signal: AbortSignal): Promise<void> =>
+  new Promise<void>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error('cancelled'));
+      return;
+    }
+    const timer = setTimeout(done, ms);
+    function done(): void {
+      signal.removeEventListener('abort', cancel);
+      resolve();
+    }
+    function cancel(): void {
+      clearTimeout(timer);
+      reject(new Error('cancelled'));
+    }
+    signal.addEventListener('abort', cancel, { once: true });
+  });
+
 /** Marker replacing redacted secret values in scripts and outputs. */
 export const EXEC_REDACTED_MARKER = '[redacted]';
 
@@ -522,7 +551,7 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
     let stderr_bytes = 0;
     let settled = false;
     let timed_out = false;
-    let kill_timer: NodeJS.Timeout | null = null;
+    const kill_ctrl = new AbortController();
 
     const finish = (result: ExecutorResult): void => {
       if (settled) {
@@ -546,15 +575,10 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
 
     const cleanup = (): void => {
       clearTimeout(timeout);
-      if (kill_timer !== null) {
-        clearTimeout(kill_timer);
-        kill_timer = null;
-      }
       unsubscribe_cancel();
     };
 
     const kill_late = (): void => {
-      kill_timer = null;
       if (child.exitCode !== null || child.signalCode !== null) {
         return;
       }
@@ -570,9 +594,12 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
     };
 
     const arm_kill_late = (): void => {
-      if (kill_timer === null) {
-        kill_timer = setTimeout(kill_late, EXEC_KILL_GRACE_MS);
+      if (kill_ctrl.signal.aborted) {
+        return;
       }
+      void delay(EXEC_KILL_GRACE_MS, kill_ctrl.signal).then(kill_late, () => {
+        // Aborted in cleanup — the process already settled, nothing to force.
+      });
     };
 
     const stop_collecting = (): void => {
@@ -634,6 +661,9 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
         fail(error);
       });
       child.on('close', (code: number | null) => {
+        // shortcut: the child is dead, so a pending grace kill is pointless —
+        // disarm it here instead of holding the loop until it fires.
+        kill_ctrl.abort();
         if (timed_out) {
           return;
         } else if (code === null) {
