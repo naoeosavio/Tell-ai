@@ -98,6 +98,7 @@ import {
   list_sessions,
   print_history_list,
   print_search_results,
+  sanitize_approval_text,
   sanitize_label,
   search_contexts,
   search_sessions,
@@ -125,6 +126,61 @@ const STDIN_TIMEOUT = DEFAULT_STDIN_TIMEOUT_MS;
 // Single owner of the value lives in `@tell-ai/core`; this alias keeps
 // historical references working without a second constant.
 const MAX_CONTEXT_CHARS = DEFAULT_CONTEXT_MAX_CHARS;
+/** Shell exit status for a child killed by a signal: `128 + signal number`. */
+const SIGNAL_EXIT_NUMBERS: Record<string, number> = {
+  SIGHUP: 1,
+  SIGINT: 2,
+  SIGQUIT: 3,
+  SIGILL: 4,
+  SIGTRAP: 5,
+  SIGABRT: 6,
+  SIGBUS: 7,
+  SIGFPE: 8,
+  SIGKILL: 9,
+  SIGUSR1: 10,
+  SIGSEGV: 11,
+  SIGUSR2: 12,
+  SIGPIPE: 13,
+  SIGALRM: 14,
+  SIGTERM: 15,
+  SIGCHLD: 17,
+  SIGCONT: 18,
+  SIGSTOP: 19,
+  SIGTSTP: 20,
+  SIGTTIN: 21,
+  SIGTTOU: 22,
+  SIGURG: 23,
+  SIGXCPU: 24,
+  SIGXFSZ: 25,
+  SIGVTALRM: 26,
+  SIGPROF: 27,
+  SIGWINCH: 28,
+  SIGIO: 29,
+  SIGPWR: 30,
+  SIGSYS: 31,
+};
+
+/**
+ * Maps a child exit to an exit code (shell `128 + signal` convention).
+ *
+ * A killed child reports a null code plus its signal; a spawn failure
+ * reports null with no signal and keeps the error handler's status.
+ *
+ * @param exit_code - Child exit code (null when killed by a signal).
+ * @param signal - Signal that killed the child (null on normal exit).
+ * @returns The exit code, or null to keep the current status.
+ */
+function exit_code_for_child(exit_code: number | null, signal: string | null): number | null {
+  if (exit_code !== null) {
+    return exit_code;
+  } else if (signal !== null && SIGNAL_EXIT_NUMBERS[signal] !== undefined) {
+    return 128 + SIGNAL_EXIT_NUMBERS[signal];
+  } else if (signal !== null) {
+    return 130;
+  } else {
+    return null;
+  }
+}
 
 type CliOptions = {
   model?: string;
@@ -794,7 +850,7 @@ function save_incremental_context(contextPath: string, previousContext: string, 
 // Risk classification and outside-cwd path checks moved to
 // `./core-adapters` (core-owned ports); the prompt below only renders them.
 
-async function confirm_command(script: string, justification?: string): Promise<boolean | 'always'> {
+async function confirm_command(script: string, justification?: string, redact?: Redactor): Promise<boolean | 'always'> {
   // Display-only labels: the approval port already decided (allow runs, deny
   // stops); this prompt only renders for ask effects. The class comes from
   // the one permission table with the host cwd, so an outside write labels
@@ -817,9 +873,10 @@ async function confirm_command(script: string, justification?: string): Promise<
     : touches_outside
       ? 'Command touches paths outside the working directory'
       : 'Command requested';
-  process.stderr.write(`${label}:\n${script}\n`);
+  const safe_script = sanitize_approval_text(script, redact);
+  process.stderr.write(`${label}:\n${safe_script}\n`);
   if (justification !== undefined && justification.trim() !== '') {
-    process.stderr.write(`Justification:\n${justification.trim()}\n`);
+    process.stderr.write(`Justification:\n${sanitize_approval_text(justification.trim(), redact)}\n`);
   } else {
     // No escalation justification to show.
   }
@@ -901,14 +958,19 @@ function conversation_text(state: ConversationState): string {
 }
 
 function wants_model_help(argv: string[]): boolean {
-  return argv.some((arg, index) => (arg === '-m' || arg === '--model') && argv[index + 1] === '--help');
+  const end = argv.indexOf('--');
+  const search = end === -1 ? argv : argv.slice(0, end);
+  return search.some((arg, index) => (arg === '-m' || arg === '--model') && search[index + 1] === '--help');
 }
 
 // `-t/--task` is extracted before commander: an optional value would swallow
 // the first prompt word (`tell -t fix the build`). Only a `%ref` token is a
-// value; every other token stays prompt text.
+// value; every other token stays prompt text. Both scans stop at `--`:
+// tokens after it are positional prompt text, never flags.
 function extract_task_flag(argv: string[]): { argv: string[]; task?: boolean | string } {
-  const index = argv.findIndex((arg) => arg === '-t' || arg === '--task');
+  const end = argv.indexOf('--');
+  const search = end === -1 ? argv : argv.slice(0, end);
+  const index = search.findIndex((arg) => arg === '-t' || arg === '--task');
   if (index === -1) {
     return { argv };
   } else {
@@ -1177,7 +1239,7 @@ async function run_response_loop(
     state.exec_input,
     (pending, justification) => {
       clear_delegation_line();
-      return confirm_command(pending, justification);
+      return confirm_command(pending, justification, redact);
     },
     undefined,
     undefined,
@@ -1577,12 +1639,22 @@ async function launch_web(opts: {
       // A failed spawn emits `error` and `close`, never `exit` — without the
       // `close` listener the promise would never settle and the temp file
       // would leak.
-      child.on('close', (exit_code: number | null) => {
-        if (exit_code !== null) process.exitCode = exit_code;
+      child.on('close', (exit_code: number | null, signal: string | null) => {
+        const mapped = exit_code_for_child(exit_code, signal);
+        if (mapped !== null) {
+          process.exitCode = mapped;
+        } else {
+          // Spawn failure already set the status in `error` — keep it.
+        }
         settle();
       });
-      child.on('exit', (exit_code: number | null) => {
-        if (exit_code !== null) process.exitCode = exit_code;
+      child.on('exit', (exit_code: number | null, signal: string | null) => {
+        const mapped = exit_code_for_child(exit_code, signal);
+        if (mapped !== null) {
+          process.exitCode = mapped;
+        } else {
+          // No code or signal — keep the current status.
+        }
         settle();
       });
     });
@@ -1677,7 +1749,7 @@ function resolve_invocation_tellrc(opts: CliOptions, cwd: string, quiet = false)
   if (opts.systemFile) flags.system_file = opts.systemFile;
   if (opts.profile) flags.profile = opts.profile;
   if (opts.temperature !== undefined) {
-    const value = validate_temperature(Number(opts.temperature));
+    const value = validate_temperature(opts.temperature);
     if (value !== undefined) {
       flags.temperature = value;
     } else {
@@ -1954,6 +2026,11 @@ async function main() {
     early_tellrc.aliases,
   );
   const effective_model = resolve_model_input(input.model, early_tellrc.aliases, MODELS);
+  if (!process.stdin.isTTY && !input.readStdin) {
+    process.stderr.write('\x1b[33mWarning: piped stdin ignored (use -i/--input to include it)\x1b[0m\n');
+  } else {
+    // Stdin is a TTY or will be read — nothing to warn.
+  }
   let stdin_text = '';
   if (input.readStdin) {
     try {

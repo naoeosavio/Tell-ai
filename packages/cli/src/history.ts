@@ -53,6 +53,28 @@ export function sanitize_label(text: string): string {
   return sanitize_text(text).replace(/[\t\n]/g, '');
 }
 
+/**
+ * Masks secrets and strips terminal escapes before an approval is echoed.
+ *
+ * The approval prompt shows a model script and its justification.
+ * Both are untrusted: a secret value must never reach the screen,
+ * and escape sequences must never forge the prompt. The redactor
+ * runs first, the escape strip second, carriage returns last.
+ *
+ * @param text - Script or justification to display.
+ * @param redact - Secret redactor (undefined skips masking).
+ * @returns The text, safe to print on a terminal.
+ */
+export function sanitize_approval_text(text: string, redact?: (value: string) => string): string {
+  let masked = text;
+  if (redact === undefined) {
+    masked = text;
+  } else {
+    masked = redact(text);
+  }
+  return sanitize_text(masked).replace(/\r/g, '');
+}
+
 function read_text(file: string): string {
   try {
     return sanitize_text(fs.readFileSync(file, 'utf8').trim());

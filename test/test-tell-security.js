@@ -74,6 +74,24 @@ const tellrcSource = ts.transpileModule(
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
 ).outputText;
 
+// Loads the compiled `./history` module outside the Tell sandbox, for the
+// approval display helper's unit tests (no `main()` runs on import).
+function loadHistoryUnit() {
+  const moduleObj = { exports: {} };
+  const sandbox = {
+    Buffer,
+    process,
+    console,
+    require,
+    module: moduleObj,
+    exports: moduleObj.exports,
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(historySource, sandbox, { filename: 'history.js' });
+  return moduleObj.exports;
+}
+
 function fakeStdin(text) {
   const stdin = new EventEmitter();
   stdin.isTTY = false;
@@ -157,7 +175,8 @@ async function runTell(args, response, opts = {}) {
     spawnCalls.push({ cmd, args, options });
     setImmediate(() => {
       if (opts.spawnError) child.emit('error', opts.spawnError);
-      else child.emit('exit', opts.spawnExitCode ?? 0);
+      else if (opts.spawnSignal) child.emit('exit', null, opts.spawnSignal);
+      else child.emit('exit', opts.spawnExitCode ?? 0, null);
     });
     return child;
   }
@@ -211,6 +230,15 @@ async function runTell(args, response, opts = {}) {
             tellMessages.push(message);
             tellCalls.push({ message, options });
             return responses.length > 1 ? responses.shift() : responses[0];
+          },
+          ask_stream: (message, options = {}) => {
+            tellMessages.push(message);
+            tellCalls.push({ message, options });
+            const next = responses.length > 1 ? responses.shift() : responses[0];
+            const text = String(next ?? '');
+            return (async function* () {
+              if (text) yield { type: 'text', text };
+            })();
           },
         }),
       };
@@ -963,3 +991,74 @@ describe('tell security chain limit notice', () => {
   assert.match(cap_with_empty.stderr, /Chain limit reached \(2\); ignoring further requested commands/);
   });
 }); // chain limit notice
+
+describe('tell security approval display', () => {
+  it('masks secrets and strips escapes before echoing the approval', () => {
+    const history = loadHistoryUnit();
+    assert.strictEqual(typeof history.sanitize_approval_text, 'function');
+    const redact = (text) => text.replace('CANARY42', '[redacted]');
+    const script = 'echo CANARY42 \x1b[2K hidden \x1b]52;c=QUJD\x07 \r echo done';
+    const safe = history.sanitize_approval_text(script, redact);
+    assert.ok(!safe.includes('CANARY42'), safe);
+    assert.ok(safe.includes('[redacted]'), safe);
+    assert.ok(!safe.includes('\x1b'), safe);
+    assert.ok(!safe.includes('\r'), safe);
+    assert.ok(!safe.includes('\x07'), safe);
+    assert.ok(safe.includes('echo done'), safe);
+    const plain = history.sanitize_approval_text('echo hello');
+    assert.strictEqual(plain, 'echo hello');
+    const justification = history.sanitize_approval_text('need CANARY42 \x1b[31mred\x1b[0m', redact);
+    assert.ok(!justification.includes('CANARY42'), justification);
+    assert.ok(!justification.includes('\x1b'), justification);
+  });
+
+  it('wires the redactor into the approval prompt in Tell.ts', () => {
+    const tellSource = fs.readFileSync(path.join(__dirname, '..', 'packages', 'cli', 'src', 'Tell.ts'), 'utf8');
+    assert.ok(tellSource.includes('sanitize_approval_text'), 'Tell.ts sanitizes before printing');
+    assert.ok(tellSource.includes('confirm_command(pending, justification, redact)'), 'approval passes the redactor');
+    assert.ok(!/process\.stderr\.write\(`\$\{label\}:\n\$\{script\}\\n`\)/.test(tellSource), 'raw script never prints');
+  });
+});
+
+describe('tell security stdin and flags', () => {
+  it('warns when piped stdin is ignored without -i', async () => {
+    const ignored = await runTell(['d', 'hello there'], 'hi answer', { stdin: 'piped secret data\n' });
+    assert.match(ignored.stderr, /piped stdin ignored/);
+    assert.match(ignored.stderr, /-i\/--input/);
+    assert.strictEqual(ignored.stdout, 'hi answer\n');
+    const included = await runTell(['-i', 'd', 'hello there'], 'hi answer', { stdin: 'piped secret data\n' });
+    assert.ok(!included.stderr.includes('piped stdin ignored'), included.stderr);
+    assert.match(included.tellMessages[0], /piped secret data/);
+  });
+
+  it('stops the task flag scan at --', async () => {
+    const afterDashdash = await runTell(['--', '--task', 'fix the build'], 'dash answer');
+    assert.strictEqual(afterDashdash.stdout, 'dash answer\n');
+    assert.ok(afterDashdash.tellMessages[0].includes('--task'), afterDashdash.tellMessages[0]);
+    assert.ok(!afterDashdash.stderr.includes('Created task'), afterDashdash.stderr);
+    assert.ok(!afterDashdash.stderr.includes('Using task'), afterDashdash.stderr);
+    const afterDashdashShort = await runTell(['--', '-t', '%foo', 'do it'], 'short answer');
+    assert.ok(afterDashdashShort.tellMessages[0].includes('-t'), afterDashdashShort.tellMessages[0]);
+    assert.ok(!afterDashdashShort.stderr.includes('Created task'), afterDashdashShort.stderr);
+  });
+
+  it('still extracts -t before -- as a task', async () => {
+    const beforeDashdash = await runTell(['-t', '%foo', '--', 'do it'], 'task answer');
+    assert.match(beforeDashdash.stderr, /Created task: task-/);
+    assert.ok(beforeDashdash.tellMessages[0].includes('do it') || beforeDashdash.stdout === 'task answer\n', beforeDashdash.tellMessages[0]);
+  });
+});
+
+describe('tell security web exit on signal', () => {
+  it('maps a killed sandbox to 128 plus the signal number', async () => {
+    const term = await runTell(['-w', '-m', 'd'], 'unused response', { spawnSignal: 'SIGTERM' });
+    assert.strictEqual(term.exitCode, 143);
+    const int = await runTell(['-w', '-m', 'd'], 'unused response', { spawnSignal: 'SIGINT' });
+    assert.strictEqual(int.exitCode, 130);
+    const kill = await runTell(['-w', '-m', 'd'], 'unused response', { spawnSignal: 'SIGKILL' });
+    assert.strictEqual(kill.exitCode, 137);
+    const normal = await runTell(['-w', '-m', 'd'], 'unused response', { spawnExitCode: 3 });
+    assert.strictEqual(normal.exitCode, 3);
+  });
+});
+
