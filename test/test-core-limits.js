@@ -189,6 +189,16 @@ describe('runtime limits: turn-atomic context truncation', () => {
     assert.ok(core.has_balanced_tags(out));
   });
 
+  it('counts spaced tags the same as the scanners do', () => {
+    assert.ok(core.has_balanced_tags('< DELEGATE >x</ DELEGATE >'));
+    assert.ok(core.has_balanced_tags('< SUBTASK >x</ SUBTASK >'));
+    assert.ok(core.has_balanced_tags('< RUN >x</ RUN >'));
+    assert.ok(!core.has_balanced_tags('< DELEGATE >x'), 'a spaced opener alone is not balanced');
+    const out = core.truncate_context(`User:\n${'z'.repeat(800)}\n</ DELEGATE >`, 300);
+    assert.ok(core.has_balanced_tags(out), 'an orphan spaced closer is dropped');
+    assert.ok(!out.includes('</ DELEGATE >'), 'no orphan closer survives the cut');
+  });
+
   it('caps delivered output by bytes with a marker', () => {
     const out = core.truncate_output('q'.repeat(1000), 200);
     assert.ok(Buffer.byteLength(out, 'utf8') <= 200);

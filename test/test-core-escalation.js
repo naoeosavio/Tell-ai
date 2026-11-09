@@ -120,6 +120,7 @@ describe('escalation tag protocol (reuse, no new parser)', () => {
 
   it('ignores fenced blocks like <RUN> does', () => {
     assert.strictEqual(core.extract_escalation_justification('```\n<ESCALATE>fenced</ESCALATE>\n```'), null);
+    assert.strictEqual(core.extract_escalation_justification('```\n<ESCALATE>fenced</ESCALATE>'), null, 'unclosed fence hides the tag');
   });
 
   it('strips the tag from the visible text', () => {

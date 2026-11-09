@@ -183,6 +183,16 @@ describe('create_node_executor limits', () => {
     assert.match(result.stderr, /exceeded 64 bytes/);
     assert.ok(result.stdout.length <= 64);
   });
+
+  it('stops collecting after the cap on a burst writer', async () => {
+    // shortcut: guards the OOM shape (yes floods after finish).
+    const executor = core.create_node_executor();
+    const start = Date.now();
+    const result = await executor({ script: 'yes x | head -c 200000', max_output_bytes: 8192 });
+    assert.strictEqual(result.exit_code, 1);
+    assert.ok(result.stdout.length <= 8192, `cap held, got ${result.stdout.length}`);
+    assert.ok(Date.now() - start < 15000, 'burst resolves without buffering forever');
+  });
 });
 
 describe('redaction boundary and denied approvals', () => {

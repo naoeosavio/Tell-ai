@@ -205,6 +205,13 @@ describe('Phase 1 scope rule', () => {
       'forbidden',
     );
   });
+
+  it('fails closed on unresolvable $VAR reads, keeps $(...) low', () => {
+    // shortcut: $F could point outside — never auto-run as low.
+    assert.strictEqual(core.classify_script('cat $F', { cwd: '/work' }).class, 'medium');
+    assert.strictEqual(core.classify_script('cat "$F"', { cwd: '/work' }).class, 'medium');
+    assert.strictEqual(core.classify_script('echo $(date)', { cwd: '/work' }).class, 'low');
+  });
 });
 
 describe('Phase 1 flag matrix', () => {
@@ -263,6 +270,21 @@ describe('Phase 1 flag matrix', () => {
     assert.strictEqual(core.classify_script(`node -e "require('https')"`).rule, 'forbidden-eval');
     assert.strictEqual(core.classify_script(`lua -e "os.execute('id')"`).rule, 'forbidden-eval');
     assert.strictEqual(core.classify_script(`python3 -c "import subprocess"`).rule, 'forbidden-eval');
+  });
+});
+
+describe('Script size limit', () => {
+  it('classifies an oversized script as high at once', () => {
+    assert.strictEqual(core.MAX_SCRIPT_CHARS, 64 * 1024);
+    const at_limit = `echo ${'x'.repeat(core.MAX_SCRIPT_CHARS - 5)}`;
+    assert.strictEqual(at_limit.length, core.MAX_SCRIPT_CHARS);
+    assert.strictEqual(core.classify_script(at_limit).class, 'low');
+    const over = `echo ${'x'.repeat(core.MAX_SCRIPT_CHARS + 1)}`;
+    const verdict = core.classify_script(over);
+    assert.strictEqual(verdict.class, 'high');
+    assert.strictEqual(verdict.rule, 'script-too-large');
+    assert.strictEqual(core.decide_permission({ script: over }).effect, 'deny');
+    assert.strictEqual(core.decide_permission({ script: over, approve_high: true }).effect, 'ask');
   });
 });
 

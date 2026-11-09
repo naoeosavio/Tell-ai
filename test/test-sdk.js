@@ -72,7 +72,9 @@ describe('sdk model resolution', () => {
   assert.strictEqual(dot.fast, true);
   assert.strictEqual(dot.vendor, 'openai');
   assert.strictEqual(sdk.resolve_model_spec('g+').thinking, 'high');
-  assert.strictEqual(sdk.resolve_model_spec('g--').thinking, 'low');
+  assert.strictEqual(sdk.resolve_model_spec('g--').thinking, 'none');
+  assert.strictEqual(sdk.resolve_model_spec('e--').thinking, 'none');
+  assert.strictEqual(sdk.resolve_model_spec('r--').thinking, 'none');
   });
 
   it('resolves every documented alias', async () => {
@@ -261,6 +263,57 @@ describe('sdk custom models listing', () => {
   } finally {
     models_mock.close();
   }
+  });
+
+  it('honors the CUSTOM_API pin for every listed id', async () => {
+    // The listing uses the same wire for each call. Without the
+    // pin, the id prefix decides the wire (see the test above).
+    const pin_mock = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'kimi-k3' }, { id: 'grok-4.7' }] }));
+      });
+    });
+    await new Promise((resolve) => pin_mock.listen(0, '127.0.0.1', resolve));
+    try {
+      const listed = await sdk.list_custom_models({
+        keys: { custom: 'KEY' },
+        urls: { custom: `http://127.0.0.1:${pin_mock.address().port}/v1` },
+        wires: { custom: 'messages' },
+      });
+      assert.deepStrictEqual(listed, [
+        { id: 'grok-4.7', wire: 'messages' },
+        { id: 'kimi-k3', wire: 'messages' },
+      ]);
+    } finally {
+      pin_mock.close();
+    }
+  });
+
+  it('times out a slow model list', async () => {
+    // The request has a short timeout in the test. A silent server
+    // never answers, so the call fails with a clear timeout error.
+    // The socket keeps the event loop alive until the abort fires;
+    // the timeout timer alone would not.
+    const slow_mock = http.createServer(() => {
+      // Never answer.
+    });
+    await new Promise((resolve) => slow_mock.listen(0, '127.0.0.1', resolve));
+    const real_timeout = AbortSignal.timeout;
+    try {
+      AbortSignal.timeout = (_ms) => real_timeout.call(AbortSignal, 100);
+      await assert.rejects(
+        sdk.list_custom_models({
+          keys: { custom: 'KEY' },
+          urls: { custom: `http://127.0.0.1:${slow_mock.address().port}/v1` },
+        }),
+        /timed out/,
+      );
+    } finally {
+      AbortSignal.timeout = real_timeout;
+      slow_mock.close();
+    }
   });
 });
 
@@ -943,6 +996,43 @@ describe('sdk vendor wire details', () => {
   assert.strictEqual(xiaomi_body.model, 'mimo-v2.6-pro');
   assert.strictEqual(xiaomi_body.reasoning_effort, 'high');
   });
+
+  it('keeps xiaomi api-key when custom headers are set', async () => {
+  // Regression: extra headers must merge, not overwrite the auth header.
+  let seen_key = null;
+  let seen_tenant = null;
+  const mock = http.createServer((req, res) => {
+    seen_key = req.headers['api-key'];
+    seen_tenant = req.headers['x-tenant'];
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'mock',
+          object: 'chat.completion',
+          created: 0,
+          model: 'mimo-v2.6-pro',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+      );
+    });
+  });
+  await new Promise((resolve) => mock.listen(0, '127.0.0.1', resolve));
+  try {
+    const ai = await sdk.create_ask_ai('xiaomi:mimo-v2.6-pro:high', {
+      keys: { xiaomi: 'k123' },
+      urls: { xiaomi: `http://127.0.0.1:${mock.address().port}/v1` },
+      headers: { xiaomi: { 'x-tenant': 't1' } },
+    });
+    assert.strictEqual(await ai.ask('hi', { system: 't', stream: false }), 'hi');
+  } finally {
+    mock.close();
+  }
+  assert.strictEqual(seen_key, 'k123');
+  assert.strictEqual(seen_tenant, 't1');
+  });
 });
 
 describe('sdk prompts and tags', () => {
@@ -989,5 +1079,22 @@ describe('sdk prompts and tags', () => {
   assert.strictEqual(sdk.strip_run_tags('a< RUN >x</RUN>b').trim(), 'ab');
   assert.strictEqual(sdk.extract_runs('<RUNNING>not a tag</RUNNING>').scripts.length, 0);
   assert.strictEqual(sdk.strip_markdown_code_blocks('a```js\nx\n```b'), 'ab');
+  });
+
+  it('treats an unclosed fence as fenced and uses one clean text', async () => {
+    // An unclosed fence removes text to the end, so a command
+    // inside it stays documentation and never runs.
+    assert.strictEqual(sdk.strip_markdown_code_blocks('keep\n```js\n<RUN>evil</RUN>\nrest'), 'keep\n');
+    const unclosed = sdk.extract_runs('keep\n```js\n<RUN>evil</RUN>\nrest');
+    assert.deepStrictEqual(unclosed.scripts, []);
+    assert.strictEqual(unclosed.visible.trim(), 'keep');
+    // Scripts and visible text use the same clean text: a closed
+    // fence has no script and no visible code, a real command
+    // outside the fence has both.
+    const mixed = sdk.extract_runs('keep ```doc\n``` after <RUN>ls -la</RUN> end');
+    assert.deepStrictEqual(mixed.scripts, ['ls -la']);
+    assert.ok(!mixed.visible.includes('```'), 'visible must not keep fence text');
+    assert.ok(!mixed.visible.includes('ls -la'), 'visible must not keep the command');
+    assert.ok(mixed.visible.includes('keep') && mixed.visible.includes('after'), 'visible keeps prose');
   });
 });

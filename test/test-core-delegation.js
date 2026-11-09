@@ -58,6 +58,17 @@ describe('core delegation parser', () => {
     assert.strictEqual(out.objective, 'real-goal');
   });
 
+  it('treats an unclosed fence as fenced', () => {
+    const unclosed = '```\n<DELEGATE>\nnot real\n</DELEGATE>';
+    assert.strictEqual(core.extract_delegation(unclosed).kind, null, 'unclosed fence hides the tag');
+    assert.strictEqual(core.strip_delegation_tags(unclosed), unclosed, 'unclosed fence stays verbatim');
+    const mixed = `<DELEGATE>\nreal\n</DELEGATE>\n${unclosed}`;
+    const out = core.extract_delegation(mixed);
+    assert.strictEqual(out.kind, 'research');
+    assert.strictEqual(out.objective, 'real');
+    assert.strictEqual(out.extras, 0, 'the fenced tag is not an extra request');
+  });
+
   it('accepts spaces inside the delegation tags (like <RUN>)', () => {
     const spaced = core.extract_delegation('< DELEGATE >\nlist\n</ DELEGATE >');
     assert.strictEqual(spaced.kind, 'research');
