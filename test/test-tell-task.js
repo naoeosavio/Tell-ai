@@ -41,6 +41,7 @@ function transpile(relative) {
 }
 
 const tell_source = transpile('packages/cli/src/Tell.ts');
+const delegation_display_source = transpile('packages/cli/src/delegation-display.ts');
 const mentions_source = transpile('packages/cli/src/mentions.ts');
 const history_source = transpile('packages/cli/src/history.ts');
 const core_adapters_source = transpile('packages/cli/src/core-adapters.ts');
@@ -163,6 +164,15 @@ async function run_tell(args, response, opts = {}) {
         name === './mentions' ? mentions_source : name === './history' ? history_source : tellrc_source;
       const loaded = { exports: {} };
       const factory = vm.runInContext(`(function(require, module, exports) {${source}\n})`, active_context);
+      factory(mock_require, loaded, loaded.exports);
+      return loaded.exports;
+    }
+    if (name === './delegation-display') {
+      const loaded = { exports: {} };
+      const factory = vm.runInContext(
+        `(function(require, module, exports) {${delegation_display_source}\n})`,
+        active_context,
+      );
       factory(mock_require, loaded, loaded.exports);
       return loaded.exports;
     }
@@ -463,9 +473,10 @@ async function test_task_delegation_flag_shows_indicator_and_record() {
   try {
     const responses = ['<DELEGATE>list the files</DELEGATE>', '<RUN>ls</RUN>', 'found: hello.txt', 'done'];
     const hidden = await run_tell(['-t', '%Quiet', '-y', 'look'], responses, { dir });
-    // The minimal indicator behaves like Thinking...; details and the result
-    // record stay hidden.
-    assert_includes(hidden.stderr, 'Delegando pesquisa… (research: list the files)');
+    // The minimal display is one live line plus one summary line; details and
+    // the result record stay hidden.
+    assert_includes(hidden.stderr, '⋮ research — list the files');
+    assert_includes(hidden.stderr, '✓ research — list the files · ');
     assert_not_includes(hidden.stderr, 'Research result (DONE):');
     assert_not_includes(hidden.stderr, '│ $ ls');
 
@@ -474,9 +485,10 @@ async function test_task_delegation_flag_shows_indicator_and_record() {
       ['<DELEGATE>list the files</DELEGATE>', '<RUN>ls</RUN>', 'found: hello.txt', 'done'],
       { dir },
     );
-    assert_includes(shown.stderr, 'Delegando pesquisa… (research: list the files)');
+    assert_includes(shown.stderr, '⋮ research — list the files');
+    assert_includes(shown.stderr, '✓ research — list the files · ');
     assert_includes(shown.stderr, '│ $ ls');
-    assert_includes(shown.stderr, 'Research result (DONE):');
+    assert_includes(shown.stderr, '  └ Research result (DONE):');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

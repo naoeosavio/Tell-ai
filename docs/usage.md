@@ -253,14 +253,15 @@ tell --stream --think "why does this race condition happen?"
 it, a live `Thinking...` indicator shows until the first answer token.
 
 By default the live output is quiet: `<RUN>`/`<DELEGATE>`/`<SUBTASK>` blocks,
-executed-command output and the child's activity/result are hidden. The
-minimal `Delegando pesquisa… (research: …)` / `Delegando sub-tarefa… (build: …)`
-indicator remains, like `Thinking...`. Opt in, like `--think`:
+executed-command output and the child's activity/result are hidden. A delegated
+child keeps one live line (`⋮ research — <objective>`) and leaves one summary
+line (`✓ research — <objective> · 2 rounds · 3 commands · 12.4s`). Opt in, like
+`--think`:
 
 ```bash
 tell --stream --tags "..."        # show the protocol markup
-tell --stream --output "..."      # show executed command output
-tell -t --delegation "..."        # show the child acting live + result record
+tell --stream --output "..."      # show executed command output (child included)
+tell -t --delegation "..."        # show the child tree + the result record
 tell -t -y "..."                  # auto-run safe commands (default task mode asks)
 ```
 

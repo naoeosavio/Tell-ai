@@ -111,13 +111,15 @@ saved to the context.
 
 By default the live output is quiet: `<RUN>`/`<DELEGATE>`/`<SUBTASK>` blocks,
 executed-command output and the child's activity/result are hidden (the saved
-log/context and execution are unchanged). The minimal `Delegando …` indicator
-remains, like `Thinking...`. Opt in per surface, like `--think`:
+log/context and execution are unchanged). A delegated child keeps one live line
+(`⋮ research — <objective>`) and leaves one summary line
+(`✓ research — <objective> · 2 rounds · 3 commands · 12.4s`). Opt in per surface,
+like `--think`:
 
 ```bash
 tell --stream --tags "..."        # show the protocol markup
-tell --stream --output "..."      # show executed command output
-tell -t --delegation "..."        # show the child acting live + result record
+tell --stream --output "..."      # show executed command output (child included)
+tell -t --delegation "..."        # show the child tree + the result record
 tell -t -y "..."                  # auto-run safe commands (task mode asks by default)
 ```
 

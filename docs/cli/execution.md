@@ -24,12 +24,12 @@ Per command (single `<RUN>` block per round; only the first block runs):
 
 ## Confirmation (`confirm_command` + approval port)
 
-* Risk labels come from the core permission table (`classify_script` in `Tell.ts` with the host cwd): high or forbidden → `High-risk command requested`, outside-cwd → `Command touches paths outside the working directory`, else `Command requested`; script echoed to stderr. Authorization flows through `create_cli_approval` (allow effects run without prompting; declines record `skipped`).
+* Risk labels come from the core permission table (`classify_script` in `Tell.ts` with the host cwd): high or forbidden → `High-risk command requested`, outside-cwd → `Command touches paths outside the working directory`, else `Command requested`. The prompt header starts with `? `; a one-line script shares the header row (`? Command requested: echo hi`), a multi-line script keeps its own block. Authorization flows through `create_cli_approval` (allow effects run without prompting; declines record `skipped`).
 * `-y` approves only non-high-risk scripts that stay inside the working directory. High-risk with `-y` still prompts.
 * Outside-cwd gate (`script_touches_outside_cwd`): with `-y`, any command referencing a path that resolves outside the working directory (reads included, mirroring the `@path` mention gate) needs confirmation. Tokens matched: absolute `/…`, `~/…`, `$HOME/…`, `../…`, `./…`, bare `..`/`~`, after `=`, inside quotes; resolution reuses `is_outside_cwd` from `mentions.ts` (lexical + symlink/realpath). When cwd IS `$HOME`, `~/x` resolves inside and stays allowed.
 * `--require-approval` makes the approval posture explicit: combined with `-y` the behavior is unchanged (safe commands auto-run, high-risk asks); alone every command asks, same as the default. It never weakens the gate and is forwarded by `-w`/`--web` to seed the sandbox's Require Approval toggle.
 * Non-TTY stdin: always reject (return `false`) — automation cannot be tricked into approving.
-* TTY prompt `Execute this command? [y/N]` accepts `y`/`yes` (case-insensitive); anything else rejects. Auto-rejects after `EXEC_TIMEOUT` (120s).
+* TTY prompt `Execute this command? [o]nce / [a]lways / [N]o` accepts `o`/`once`/`y`/`yes` (case-insensitive), `a`/`always`, and anything else rejects. Auto-rejects after `EXEC_TIMEOUT` (120s).
 
 ```bash
 tell d "run ls -la"        # asks before executing

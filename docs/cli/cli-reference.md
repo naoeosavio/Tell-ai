@@ -42,8 +42,8 @@ Full spec format: `vendor:model[:thinking]` with thinking in `none|low|medium|hi
 | `--require-approval` | boolean | Explicit Require Approval mode: with `-y`, safe commands run directly and high-risk ones still ask; without `-y`, every command asks (same as default). Never weakens the high-risk gate. Forwarded by `-w`/`--web` to seed the web sandbox toggle. |
 | `--chain` | boolean | Loop up to `--max-chain` model turns (default 8, max 128), feeding output back to the model. |
 | `--tags` | boolean | Show `<RUN>`/`<DELEGATE>`/`<SUBTASK>` tag blocks on stdout. Hidden by default (the live stream is filtered; the saved text is always tag-free). |
-| `--output` | boolean | Show the output of executed commands (parent and delegation child); hidden by default. Approval prompts still show the script. |
-| `--delegation` | boolean | Show the child acting live (commands, outputs, text) until it returns the `Research/Task result` record. Hidden by default: only a compact `Delegando pesquisa… (research: <20>)` / `Delegando sub-tarefa… (build: <20>)` indicator remains (like `Thinking...`). |
+| `--output` | boolean | Show the output of executed commands (parent and delegation child); hidden by default. Child output appears in the tree under the live line. Approval prompts still show the script. |
+| `--delegation` | boolean | Show the delegated child as a tree (commands, capped outputs, text) plus the `Research/Task result` record, indented under the summary line. Hidden by default: one live line (`⋮ research — <objective>`, rewritten in place on a TTY) and one summary line (`✓ research — <objective> · 2 rounds · 3 commands · 12.4s`). |
 | `-i, --input` | boolean | Force stdin capture and wrap as `User request:` + `Input:` sections. |
 | `--no-exec` | boolean | Never execute; report `Command execution disabled` per script. Overrides `-y`. |
 | `--models` | boolean | List the models the `custom` endpoint exposes (`GET {CUSTOM_BASE_URL}/models`), grouped by the wire each would use, with a copy-pasteable `custom:<model>` spec. No model call, no prompt needed. Requires `CUSTOM_BASE_URL` + `CUSTOM_API_KEY`. |

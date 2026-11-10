@@ -25,6 +25,7 @@ npm run test:mentions  # build SDK + core, then node test/test-tell-mentions.js
 npm run test:core      # core contract + config/paths/context/decision/runtime/risk/exec suites
 npm run test:web       # web backend harness + web build, then packages/web suite (live servers boot dist/server.js)
 npm run test           # test:sdk + test:core-api + test:env + test:runtime + test:tellrc + test:security + test:context + test:stream + test:mentions + test:cli-adapters + test:fuzz + test:core + test:web
+npm run test:display  # node --test test/test-cli-delegation-display.js (pure display module)
 npm run test:fuzz     # seeded fuzz/differential suite (41 checks, in test/ci)
 npm run test:live-model # live validation with a real model (7 checks, opt-in, skips without OPENROUTER_API_KEY)
 npm run ci             # build + lint + format check + test

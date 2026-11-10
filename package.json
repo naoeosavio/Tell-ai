@@ -17,6 +17,7 @@
     "test:task": "node test/test-tell-task.js",
     "test:mentions": "node test/test-tell-mentions.js",
     "test:cli-adapters": "node --test test/test-cli-core-adapters.js",
+    "test:display": "node --test test/test-cli-delegation-display.js",
     "test:fuzz": "node --test test/test-fuzz-coverage.js",
     "test:live-model": "node test/test-live-model.js",
     "test:sdk": "node test/test-sdk.js",
@@ -28,7 +29,7 @@
     "test:env": "node test/test-tell-env.js",
     "test:runtime": "node test/test-tell-runtime-limits.js",
     "test:web": "node test/test-web-backend.js && node test/test-web-chain-runtime.js && node test/test-web-sandbox.js",
-    "test:all": "bun run test:sdk && bun run test:core-api && bun run test:env && bun run test:runtime && bun run test:tellrc && bun run test:security && bun run test:context && bun run test:stream && bun run test:mentions && bun run test:task && bun run test:cli-adapters && bun run test:fuzz && bun run test:core && bun run test:web",
+    "test:all": "bun run test:sdk && bun run test:core-api && bun run test:env && bun run test:runtime && bun run test:tellrc && bun run test:security && bun run test:context && bun run test:stream && bun run test:mentions && bun run test:task && bun run test:cli-adapters && bun run test:display && bun run test:fuzz && bun run test:core && bun run test:web",
     "test": "bun run build && bun run test:all",
     "ci": "bun run build && bun run lint && bun run check && bun run test:all"
   },

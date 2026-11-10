@@ -15,7 +15,6 @@ import {
   collect_sensitive_file_secrets,
   create_base_risk_port,
   create_delegation_runner,
-  type DelegationChildEvent,
   create_secret_redactor,
   DEFAULT_CONTEXT_MAX_CHARS,
   DEFAULT_EXEC_TIMEOUT_MS,
@@ -92,6 +91,7 @@ import {
   script_touches_outside_cwd,
   type TellResult,
 } from './core-adapters';
+import { create_delegation_display, type DelegationDisplay, indent_record } from './delegation-display';
 import { load_sdk_config } from './env';
 import {
   type ContextEntry,
@@ -873,10 +873,16 @@ async function confirm_command(script: string, justification?: string, redact?: 
     : touches_outside
       ? 'Command touches paths outside the working directory'
       : 'Command requested';
+  // One-line scripts share the header row; a multi-line script keeps its own
+  // indented block. The full script always stays visible for review.
   const safe_script = sanitize_approval_text(script, redact);
-  process.stderr.write(`${label}:\n${safe_script}\n`);
+  if (safe_script.includes('\n')) {
+    process.stderr.write(`? ${label}:\n${safe_script}\n`);
+  } else {
+    process.stderr.write(`? ${label}: ${safe_script}\n`);
+  }
   if (justification !== undefined && justification.trim() !== '') {
-    process.stderr.write(`Justification:\n${sanitize_approval_text(justification.trim(), redact)}\n`);
+    process.stderr.write(`Justification: ${sanitize_approval_text(justification.trim(), redact)}\n`);
   } else {
     // No escalation justification to show.
   }
@@ -1008,7 +1014,7 @@ function build_program(argv: string[]): Command {
     .option('--think', 'show the model reasoning on stderr (works with and without --stream)')
     .option('--tags', 'show <RUN>/<DELEGATE>/<SUBTASK> tag text on stdout (hidden by default)')
     .option('--output', 'show the output of executed commands (hidden by default)')
-    .option('--delegation', 'show delegation indicators and result records (hidden by default)')
+    .option('--delegation', 'show the delegated child activity and the result record')
     .option('-i, --input', 'read stdin and include it with the prompt')
     .option('-w, --web', 'launch the interactive Tell Web sandbox')
     .option('--cwd <path>', 'working directory for the sandbox (created if missing)')
@@ -1074,39 +1080,8 @@ function print_command_output(output: string): void {
   }
 }
 
-// Prints one live child event when `--delegation` is active (never by default).
-function print_child_event(event: DelegationChildEvent): void {
-  if (event.type === 'text') {
-    const text = event.text.trim();
-    if (text !== '') {
-      const indented = text
-        .split('\n')
-        .map((line) => `  │ ${line}`)
-        .join('\n');
-      process.stderr.write(`\x1b[2m${indented}\x1b[0m\n`);
-    }
-  } else if (event.type === 'command') {
-    process.stderr.write(`\x1b[2m  │ $ ${event.script}\x1b[0m\n`);
-    const output = event.output.trim();
-    if (output !== '') {
-      const indented = output
-        .split('\n')
-        .map((line) => `  │ ${line}`)
-        .join('\n');
-      process.stderr.write(`\x1b[2m${indented}\x1b[0m\n`);
-    }
-  } else if (event.type === 'skipped') {
-    // Show the real status (`denied`, `skipped`) and the rule id when present.
-    const reason = event.reason !== undefined && event.reason.trim() !== '' ? ` (${event.reason.trim()})` : '';
-    process.stderr.write(`\x1b[2m  │ ${event.status}${reason}: ${event.script}\x1b[0m\n`);
-  } else if (event.type === 'error') {
-    process.stderr.write(`\x1b[2m  │ error: ${event.script}: ${event.error}\x1b[0m\n`);
-  } else if (event.type === 'approval_request') {
-    process.stderr.write(`\x1b[2m  │ waiting approval: ${event.script}\x1b[0m\n`);
-  } else {
-    process.stderr.write(`\x1b[2m  │ approval ${event.verdict}: ${event.script}\x1b[0m\n`);
-  }
-}
+// Child activity rendering lives in `./delegation-display` (one live line, the
+// summary line and the optional `--delegation` tree).
 
 // Follow-up instruction for resumed chain rounds (legacy wording, kept
 // verbatim: the pinned suites match on it and forbid `Conversation so far:`).
@@ -1223,22 +1198,13 @@ async function run_response_loop(
       return base_model.ask(message, options);
     },
   };
-  // The child is silent, so the wrapper prints a transient line while it
-  // works. The child can ask for approval mid-run: clear the line before
-  // every prompt, or the prompt text lands on the indicator line.
-  let is_delegation_line_active = false;
-  function clear_delegation_line(): void {
-    if (is_delegation_line_active) {
-      process.stderr.write('\r\x1b[K');
-      is_delegation_line_active = false;
-    } else {
-      // No delegation line on screen.
-    }
-  }
+  // The child is silent, so the display writes for it. One display is active
+  // at a time; the approval prompt clears its line before it renders.
+  let active_display: DelegationDisplay | null = null;
   const approval = create_cli_approval(
     state.exec_input,
     (pending, justification) => {
-      clear_delegation_line();
+      active_display?.close();
       return confirm_command(pending, justification, redact);
     },
     undefined,
@@ -1280,7 +1246,9 @@ async function run_response_loop(
           executor,
           approval: child_approval,
           risk: create_base_risk_port('permissive'),
-          ...(state.showDelegation ? { on_child_event: print_child_event } : {}),
+          on_child_event: (event) => {
+            active_display?.event(event);
+          },
           ...(redact !== undefined ? { redact } : {}),
           cwd: process.cwd(),
           platform: `${os.platform()} ${os.release()}`,
@@ -1293,31 +1261,40 @@ async function run_response_loop(
           max_rounds: state.limits.delegation_max_rounds,
         })
       : undefined;
-  // UX line for the silent child (the child never writes): a transient line
-  // that clears itself before an approval prompt and when the child finishes.
-  // Child commands are audited to the run log (marked, never the parent
-  // timeline) so a delegation stays debuggable.
-  const delegation_with_indicator =
+  // UX for the silent child (the child never writes): one live line while it
+  // works and one summary line with the host facts; `--delegation` adds the
+  // child tree. Child commands are audited to the run log (marked, never the
+  // parent timeline) so a delegation stays debuggable.
+  const delegation_with_display =
     delegation_runner === undefined
       ? undefined
       : async (request: { kind: 'research' | 'build'; objective: string }): Promise<DelegationResult> => {
-          const label = request.kind === 'research' ? 'Delegando pesquisa…' : 'Delegando sub-tarefa…';
-          const objective = request.objective.replace(/\s+/g, ' ').trim();
-          const short = objective.length > 20 ? `${objective.slice(0, 20)}…` : objective;
-          if (state.showDelegation) {
-            process.stderr.write(`\x1b[2m${label} (${request.kind}: ${short})\x1b[0m\n`);
-          } else {
-            process.stderr.write(`\x1b[2m${label} (${request.kind}: ${short})\x1b[0m`);
-            is_delegation_line_active = true;
-          }
+          const objective = sanitize_label(request.objective);
+          const display = create_delegation_display({
+            write: (text) => {
+              process.stderr.write(text);
+            },
+            is_tty: process.stderr.isTTY === true,
+            is_verbose: state.showDelegation,
+            is_show_output: state.showOutput && !state.showDelegation,
+          });
+          active_display = display;
+          display.begin(request.kind, objective);
+          const started_ms = Date.now();
           try {
             const delegation_result: DelegationResult = await delegation_runner({
               ...request,
               ...(last_raw.trim() !== '' ? { context: last_raw } : {}),
             });
-            clear_delegation_line();
             if ('outcome' in delegation_result) {
               const outcome: DelegationOutcome = delegation_result.outcome;
+              display.finish({
+                status: outcome.status,
+                kind: request.kind,
+                objective,
+                elapsed_ms: Date.now() - started_ms,
+                facts: outcome.facts,
+              });
               if (outcome.status === 'SUPERSEDED') {
                 // Dedup hit — no child ran, so no new record file and no
                 // command audit; the reuse itself is logged.
@@ -1325,15 +1302,6 @@ async function run_response_loop(
               } else {
                 for (const command of outcome.commands) {
                   append_log(log, `Child command (${command.status}):\n${command.script}`);
-                  if (
-                    state.showOutput &&
-                    !state.showDelegation &&
-                    typeof command.output === 'string' &&
-                    command.output.trim() !== ''
-                  ) {
-                    process.stderr.write(`\x1b[2m[${request.kind}:${command.status}] ${command.script}\x1b[0m\n`);
-                    print_command_output(command.output);
-                  }
                 }
                 if (state.task !== undefined) {
                   write_delegation_record(state.task, request, outcome, conversation_text(state), redact);
@@ -1342,15 +1310,18 @@ async function run_response_loop(
                 }
               }
             } else if (delegation_result.refused === 'budget') {
+              display.close();
               const warning = `Delegation budget exceeded (${delegation_budget}); ignoring delegation tag.`;
               process.stderr.write(`\x1b[33m${warning}\x1b[0m\n`);
               append_log(log, warning);
             } else {
+              display.close();
               // Empty objective — silent, the tag stays stripped.
             }
             return delegation_result;
           } finally {
-            clear_delegation_line();
+            display.close();
+            active_display = null;
           }
         };
   const runtime_callbacks: RuntimeCallbacks = {
@@ -1368,7 +1339,7 @@ async function run_response_loop(
         // Every tag was consumed.
       }
       if (state.showDelegation) {
-        process.stderr.write(`\x1b[2m${event.record}\x1b[0m\n`);
+        process.stderr.write(`\x1b[2m${indent_record(event.record)}\x1b[0m`);
       }
       remember_delegation(state, log, event.record);
       if (state.saveContext) save_incremental_context(contextPath, previousContext, state);
@@ -1427,7 +1398,7 @@ async function run_response_loop(
       // core default) or `--max-buffer` would never apply.
       max_output_bytes: exec_options.max_buffer_bytes,
       ...(redact !== undefined ? { redact } : {}),
-      ...(delegation_with_indicator !== undefined ? { delegation: delegation_with_indicator } : {}),
+      ...(delegation_with_display !== undefined ? { delegation: delegation_with_display } : {}),
       ...(delegation_budget > 0 ? { max_delegations: delegation_budget } : {}),
     });
   }

@@ -84,6 +84,13 @@ const tell_source = ts.transpileModule(
   { compilerOptions: COMMON_COMPILER_OPTIONS },
 ).outputText;
 
+// `./delegation-display` is required by Tell.js at load time (pure
+// strings, no host access); compile it into the same vm sandbox on demand.
+const delegation_display_source = ts.transpileModule(
+  fs.readFileSync(path.join(__dirname, '..', 'packages', 'cli', 'src', 'delegation-display.ts'), 'utf8'),
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+
 function load_mentions_outer() {
   const module_obj = { exports: {} };
   new Function('require', 'module', 'exports', mentions_source)(require, module_obj, module_obj.exports);
@@ -569,6 +576,15 @@ async function run_tell(args, response, opts = {}) {
       const factory = vm.runInContext(`(function(require, module, exports) {${history_source}\n})`, active_context);
       factory(mock_require, history_module, history_module.exports);
       return history_module.exports;
+    }
+    if (name === './delegation-display') {
+      const delegation_display_module = { exports: {} };
+      const factory = vm.runInContext(
+        `(function(require, module, exports) {${delegation_display_source}\n})`,
+        active_context,
+      );
+      factory(mock_require, delegation_display_module, delegation_display_module.exports);
+      return delegation_display_module.exports;
     }
     if (name === './core-adapters') {
       const adapters_module = { exports: {} };

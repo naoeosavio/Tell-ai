@@ -50,6 +50,13 @@ const tell_source = ts.transpileModule(
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
 ).outputText;
 
+// `./delegation-display` is required by Tell.js at load time (pure
+// strings, no host access); compile it into the same vm sandbox on demand.
+const delegation_display_source = ts.transpileModule(
+  fs.readFileSync(path.join(__dirname, '..', 'packages', 'cli', 'src', 'delegation-display.ts'), 'utf8'),
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+
 // `./mentions` is required by Tell.js at load time; compile it into the same
 // vm sandbox on demand so it binds to the faked process/fs view per test.
 const mentions_source = ts.transpileModule(
@@ -225,6 +232,15 @@ async function run_tell(args, response, opts = {}) {
       const factory = vm.runInContext(`(function(require, module, exports) {${history_source}\n})`, active_context);
       factory(mock_require, history_module, history_module.exports);
       return history_module.exports;
+    }
+    if (name === './delegation-display') {
+      const delegation_display_module = { exports: {} };
+      const factory = vm.runInContext(
+        `(function(require, module, exports) {${delegation_display_source}\n})`,
+        active_context,
+      );
+      factory(mock_require, delegation_display_module, delegation_display_module.exports);
+      return delegation_display_module.exports;
     }
     if (name === './core-adapters') {
       const adapters_module = { exports: {} };
@@ -449,7 +465,7 @@ async function test_chain_tty_decline_skips_and_resumes() {
   ], { tty: true, answers: ['n'] });
   // Base flags ask a low command; the TTY decline records `skipped`
   // (not `denied`) and chain mode resumes with the repeat ban.
-  assert_includes(result.stderr, 'Command requested:');
+  assert_includes(result.stderr, '? Command requested: echo hi');
   assert_includes(result.stderr, 'Command skipped by user.');
   assert.strictEqual(result.tellCalls.length, 2, 'one run plus one resume');
   assert_includes(result.tellMessages[1], 'Skipped by user:');
@@ -464,7 +480,8 @@ async function test_chain_tty_accept_runs_high_with_approval() {
     'Done.',
   ], { tty: true, answers: ['y'], execStdout: 'OK\n' });
   // Supervised mode asks a high command; the TTY accept approves and runs it.
-  assert_includes(result.stderr, 'High-risk command requested');
+  // The label and the one-line script share the prompt header.
+  assert_includes(result.stderr, '? High-risk command requested: sudo ls /');
   assert.deepStrictEqual(result.execCalls, ['sudo ls /']);
   assert.strictEqual(result.tellCalls.length, 2, 'one run plus the follow-up turn');
   assert_includes(result.stdout, 'Done.');

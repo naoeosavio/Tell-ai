@@ -17,7 +17,7 @@ npm run build          # SDK (ESM+CJS+dts + 2 browser bundles) + core (ESM+CJS+d
 npm run lint           # tsc --noEmit in all four packages (type-check only)
 npm run format         # biome check --write packages/  (auto-fix formatting)
 npm run check          # biome check packages/  (check only)
-npm test               # build once, then sdk + core-api + env + security + context + stream + mentions + cli-adapters + core + web suites
+npm test               # build once, then sdk + core-api + env + security + context + stream + mentions + task + cli-adapters + display + core + web suites
 npm run test:all      # all suites, no build (run `npm run build` first)
 npm run test:X         # one suite, no build (run `npm run build` first): test:core, test:core-api, test:cli-adapters, test:security, test:stream, test:mentions, test:env, test:web, ...
 npm run test:web       # backend + chain-runtime harnesses, then sandbox suite (live servers boot dist/server.js)
@@ -102,6 +102,7 @@ Files:
 - `src/core-adapters.ts` — core ports for the CLI (risk/env/exec/approval/config/model/storage); the only bridge to `@tell-ai/core`
 - `src/mentions.ts` — `expand_mentions()` + `is_outside_cwd()` read gate, called in `run_tell()` before context/log assembly
 - `src/history.ts` — read-only history module: `list_sessions()`, `search_contexts()`/`search_sessions()`, `print_history_list()`, `show_entry()` (backs `-l/--history`)
+- `src/delegation-display.ts` — pure terminal rendering of one delegation: the live line, the summary line with host facts (`✓ research — <objective> · 2 rounds · 3 commands · 12.4s`), the `--delegation` tree and the `--output` command output; display only, never the parent context or log
 - `src/env.ts` — thin client of the core SDK-config owner: `load_sdk_config()` calls `load_sdk_config_from_env(process.env, { token_files: true })`; the system prompt comes straight from the SDK (`get_system_prompt` in `Tell.ts`)
 
 ### WEB: `packages/web` (`@tell-ai/web` — browser sandbox + `tell-web` server)

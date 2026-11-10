@@ -43,6 +43,13 @@ const tellSource = ts.transpileModule(
   },
 ).outputText;
 
+// `./delegation-display` is required by Tell.js at load time (pure
+// strings, no host access); compile it into the same vm sandbox on demand.
+const delegationDisplaySource = ts.transpileModule(
+  fs.readFileSync(path.join(__dirname, '..', 'packages', 'cli', 'src', 'delegation-display.ts'), 'utf8'),
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+
 // `./mentions` is required by Tell.js at load time; compile it into the same
 // vm sandbox on demand so it binds to the faked process/fs view per test.
 const mentionsSource = ts.transpileModule(
@@ -195,6 +202,15 @@ async function runTell(args, response, opts = {}) {
       const factory = vm.runInContext(`(function(require, module, exports) {${historySource}\n})`, activeContext);
       factory(mockRequire, historyModule, historyModule.exports);
       return historyModule.exports;
+    }
+    if (name === './delegation-display') {
+      const delegationDisplayModule = { exports: {} };
+      const factory = vm.runInContext(
+        `(function(require, module, exports) {${delegationDisplaySource}\n})`,
+        activeContext,
+      );
+      factory(mockRequire, delegationDisplayModule, delegationDisplayModule.exports);
+      return delegationDisplayModule.exports;
     }
     if (name === './core-adapters') {
       const adaptersModule = { exports: {} };
