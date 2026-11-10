@@ -530,7 +530,7 @@ export function split_context_turns(text: string): string[] {
   const turns: string[] = [];
   let current: string[] = [];
   const is_turn_start = (line: string): boolean => {
-    if (/^(User|Assistant):\s*$/.test(line)) {
+    if (/^(User|Assistant):/.test(line)) {
       return true;
     } else if (line === RESEARCH_HEADER || line.startsWith(`${RESEARCH_HEADER}\n`)) {
       return true;
@@ -613,13 +613,16 @@ export function has_balanced_tags(text: string): boolean {
 }
 
 /**
- * Removes a trailing partial tag fragment (`<`, `</R`, `<RUN` ...).
+ * Removes a trailing partial tag fragment (`<a`, `</R`, `<RUN` ...).
+ *
+ * Only a `<` that starts a tag (letter or `/`) is cut, so a plain
+ * comparison (`a < b`, `<3`) survives the tail cut intact.
  *
  * @param text - Candidate tail text.
  * @returns The text without a dangling tag opener.
  */
 function strip_trailing_partial_tag(text: string): string {
-  return text.replace(/<[^\n<>]*$/u, '');
+  return text.replace(/<[A-Za-z/][^\n<>]*$/u, '');
 }
 
 /**

@@ -231,6 +231,28 @@ describe('runtime limits: turn-atomic context truncation', () => {
     assert.strictEqual(core.truncate_context('User:\ncurto', 4096), 'User:\ncurto');
     assert.strictEqual(core.truncate_output('curto', 200), 'curto');
   });
+
+  it('splits on inline User:/Assistant: prefixes, not only bare markers', () => {
+    assert.deepStrictEqual(core.split_context_turns('User: hello\nAssistant: hi'), ['User: hello', 'Assistant: hi']);
+    assert.deepStrictEqual(core.split_context_turns('User:\nhello\nAssistant:\nhi'), ['User:\nhello', 'Assistant:\nhi']);
+    assert.deepStrictEqual(core.split_context_turns('User:\nnote User: not a turn\nmore'), [
+      'User:\nnote User: not a turn\nmore',
+    ]);
+    assert.deepStrictEqual(core.split_context_turns(' x User: nope\nUser: yes'), [' x User: nope', 'User: yes']);
+  });
+
+  it('keeps plain comparisons and strips only tag-like tails', () => {
+    const plain = core.truncate_context(`User:\n${'a'.repeat(500)} <3`, 300);
+    assert.ok(plain.includes('<3'), plain.slice(-40));
+    const spaced = core.truncate_context(`User:\n${'a'.repeat(500)} < b`, 300);
+    assert.ok(spaced.includes('< b'), spaced.slice(-40));
+    const tag = core.truncate_context(`User:\n${'a'.repeat(500)} <RUN`, 300);
+    assert.ok(!tag.endsWith('<RUN'), tag.slice(-40));
+    assert.ok(core.has_balanced_tags(tag));
+    const closer = core.truncate_context(`User:\n${'a'.repeat(500)} </`, 300);
+    assert.ok(!closer.endsWith('</'), closer.slice(-40));
+    assert.ok(core.has_balanced_tags(closer));
+  });
 });
 
 describe('runtime limits: env keys are published, never read here', () => {

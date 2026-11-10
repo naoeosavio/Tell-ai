@@ -463,7 +463,7 @@ function reference_run_blocks(text) {
  */
 function reference_split_turns(text) {
   const marker =
-    /^(?:User|Assistant):\s*$|^Executed command:\s*$|^Command failed|^Command cancelled:\s*$|^Command [a-z_]+:\s*$|^Skipped by user:\s*$|^Command execution disabled/;
+    /^(?:User|Assistant):|^Executed command:\s*$|^Command failed|^Command cancelled:\s*$|^Command [a-z_]+:\s*$|^Skipped by user:\s*$|^Command execution disabled/;
   const lines = text.split('\n');
   const turns = [];
   let current = [];
