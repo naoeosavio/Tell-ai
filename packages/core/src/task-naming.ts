@@ -86,6 +86,35 @@ export function split_task_value(value: string): { first: string; rest: string }
 }
 
 /**
+ * Rejects one bare `--task` word that names a saved task instead of a `%ref`.
+ *
+ * `--task fix the build` is prompt text by design, so the guard cannot reject
+ * every bare word. It rejects the surprising case: a single bare word plus a
+ * positional prompt, where that word already names a saved task. The run would
+ * otherwise create a second task from `fix the build` and never touch the
+ * saved one. `--ctx` rejects the same shape for every value.
+ *
+ * @param value - Raw `--task` value (or the bare word that followed the flag).
+ * @param has_positional_prompt - True when prompt text follows the value.
+ * @param ids - Existing context ids (the saved task listing).
+ * @throws Error when a saved task matches the bare word and a prompt follows.
+ */
+export function assert_task_value(value: string, has_positional_prompt: boolean, ids: string[]): void {
+  const trimmed = value.trim();
+  if (trimmed === '' || trimmed.startsWith('%') || /\s/.test(trimmed) || !has_positional_prompt) {
+    return;
+  } else {
+    const name = task_name_from_ref(trimmed);
+    if (name === '' || !resolve_task_id(trimmed, name, ids).resumed) {
+      // No saved task answers this word: it stays prompt text (`-t fix the build`).
+      return;
+    } else {
+      throw new Error(`Invalid task reference "${trimmed}" — naming a task requires %: use --task %${name}`);
+    }
+  }
+}
+
+/**
  * Computes the next free task number.
  *
  * Numbers are never reused: the result is the highest saved number plus one,

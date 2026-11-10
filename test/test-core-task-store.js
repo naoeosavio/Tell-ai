@@ -115,6 +115,31 @@ describe('resolve_task_value (F5)', () => {
     }
   });
 
+  it('rejects a bare word that names a saved task when a prompt follows', () => {
+    const root = tmp_root();
+    try {
+      fs.mkdirSync(path.join(root, 'task-001-repo'), { recursive: true });
+      const ids = core.list_task_ids(root);
+      // A saved task answers the word: the run stops instead of creating a
+      // second task from `repo <prompt>` (task-001-repo would never be touched).
+      assert.throws(
+        () => core.assert_task_value('repo', true, ids),
+        /naming a task requires %: use --task %repo/,
+      );
+      assert.throws(
+        () => core.resolve_task_value('repo', 'entender o repo', cwd, root),
+        /naming a task requires %: use --task %repo/,
+      );
+      // No prompt follows, or no saved task answers the word: prompt text.
+      core.assert_task_value('repo', false, ids);
+      core.assert_task_value('fix', true, ids);
+      // A multi-word value is objective text even when a word matches a task.
+      core.assert_task_value('repo review', true, ids);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('lets a resume continue without a prompt', () => {
     const root = tmp_root();
     try {

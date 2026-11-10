@@ -262,6 +262,7 @@ export type { SummarizeResult, SummarizeUsed } from './summarize-result';
 export { build_summarize_message, SUMMARIZE_SYSTEM, summarize_result } from './summarize-result';
 export type { TaskResolution } from './task-naming';
 export {
+  assert_task_value,
   find_task_id,
   format_task_id,
   is_task_id,

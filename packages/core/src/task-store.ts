@@ -14,6 +14,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { truncate_context } from './runtime-limits';
 import {
+  assert_task_value,
   find_task_id,
   format_task_id,
   is_task_id,
@@ -116,6 +117,7 @@ export function list_task_ids(context_dir: string): string[] {
  * @throws Error without prompt text on a brand-new task, or an empty name.
  */
 export function resolve_task_value(raw: string, prompt: string, cwd: string, context_dir: string): TaskValue {
+  assert_task_value(raw, prompt.trim() !== '', list_task_ids(context_dir));
   const { first, rest } = split_task_value(raw);
   const reference = first.startsWith('%') ? first.slice(1) : null;
   const task_prompt = [rest, prompt].filter(Boolean).join(' ').trim();
