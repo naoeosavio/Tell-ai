@@ -360,6 +360,26 @@ async function test_task_unquoted_prompt_is_not_swallowed() {
   }
 }
 
+async function test_task_bare_word_names_saved_task_errors() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
+  try {
+    const created = await run_tell(['-t', '%repo', 'first'], 'a', { dir });
+    assert_includes(created.stderr, 'Created task: task-001-repo');
+    // `--task repo` is prompt text, but `repo` already names a saved task: the
+    // run stops instead of creating a second task and leaving repo untouched.
+    const bare = await run_tell(['-t', 'repo', 'entender o repo'], 'b', { dir });
+    assert.strictEqual(bare.exitCode, core.EXIT_MODEL_ERROR);
+    assert_includes(bare.stderr, 'Invalid task reference "repo" — naming a task requires %: use --task %repo');
+    assert.deepStrictEqual(list_task_ids(bare.home), ['task-001-repo']);
+    // A bare word that names no saved task keeps every word as prompt text.
+    const plain = await run_tell(['-t', 'fix', 'the', 'build'], 'c', { dir });
+    assert.strictEqual(plain.exitCode, undefined);
+    assert.strictEqual(list_task_ids(plain.home).length, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function test_task_named_create_and_numbering() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
   try {
@@ -1054,6 +1074,7 @@ describe('task flags and validation', () => {
 describe('task create, numbering and resume', () => {
   it('creates a task from prompt text', test_task_create_from_prompt);
   it('keeps unquoted prompt words as prompt text', test_task_unquoted_prompt_is_not_swallowed);
+  it('rejects a bare word that names a saved task', test_task_bare_word_names_saved_task_errors);
   it('numbers named tasks without reuse', test_task_named_create_and_numbering);
   it('resumes without a new prompt', test_task_resume_without_prompt);
   it('saves no assistant turn for an empty reply', test_task_empty_reply_saves_no_assistant_turn);

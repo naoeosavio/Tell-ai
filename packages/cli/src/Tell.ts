@@ -6,6 +6,7 @@ import * as path from 'path';
 import * as readline from 'readline';
 import {
   assess_base_risk,
+  assert_task_value,
   build_execution_options,
   build_project_context,
   chain_limit_notice,
@@ -658,7 +659,11 @@ const TASK_RESUME_INSTRUCTION = 'Continue the task from the saved context. Take 
 // without a ref creates `task-NNN-<hash8>`. A new task needs an objective; a
 // resume without a prompt continues from the saved context.
 function build_task_plan(opts: CliOptions, prompt: string, reserve = true): TaskPlan {
-  const { first, rest } = split_task_value(typeof opts.task === 'string' ? opts.task : '');
+  const raw_value = typeof opts.task === 'string' ? opts.task : '';
+  // A bare word that already names a saved task is a missing `%`, not prompt
+  // text: refuse it instead of creating a second task from the wrong objective.
+  assert_task_value(raw_value, prompt.trim() !== '', list_task_ids(context_dir()));
+  const { first, rest } = split_task_value(raw_value);
   const raw_ref = first.startsWith('%') ? first.slice(1) : null;
   if (raw_ref !== null && sanitize_context_name(raw_ref) === null) {
     throw new Error(`Invalid task reference "${sanitize_label(first)}" — use % followed by a task id`);
@@ -969,11 +974,20 @@ function wants_model_help(argv: string[]): boolean {
   return search.some((arg, index) => (arg === '-m' || arg === '--model') && search[index + 1] === '--help');
 }
 
+// True when a prompt token follows index (option tokens are skipped).
+function has_prompt_token(argv: string[], from: number): boolean {
+  return argv.slice(from).some((arg) => !arg.startsWith('-'));
+}
+
 // `-t/--task` is extracted before commander: an optional value would swallow
 // the first prompt word (`tell -t fix the build`). Only a `%ref` token is a
 // value; every other token stays prompt text. Both scans stop at `--`:
 // tokens after it are positional prompt text, never flags.
-function extract_task_flag(argv: string[]): { argv: string[]; task?: boolean | string } {
+//
+// A bare word that already names a saved task is the one exception: it is a
+// missing `%`, not objective text, so the run stops before it creates a second
+// task from `fix the build` (the saved task would never be touched).
+function extract_task_flag(argv: string[]): { argv: string[]; task?: boolean | string; error?: string } {
   const end = argv.indexOf('--');
   const search = end === -1 ? argv : argv.slice(0, end);
   const index = search.findIndex((arg) => arg === '-t' || arg === '--task');
@@ -983,9 +997,16 @@ function extract_task_flag(argv: string[]): { argv: string[]; task?: boolean | s
     const next = argv[index + 1];
     if (typeof next === 'string' && next.startsWith('%')) {
       return { argv: [...argv.slice(0, index), ...argv.slice(index + 2)], task: next };
+    } else if (typeof next === 'string' && !next.startsWith('-') && has_prompt_token(argv, index + 2)) {
+      try {
+        assert_task_value(next, true, list_task_ids(context_dir()));
+      } catch (error) {
+        return { argv, task: true, error: error instanceof Error ? error.message : String(error) };
+      }
     } else {
-      return { argv: [...argv.slice(0, index), ...argv.slice(index + 1)], task: true };
+      // A bare word with no following prompt is the objective itself.
     }
+    return { argv: [...argv.slice(0, index), ...argv.slice(index + 1)], task: true };
   }
 }
 
@@ -1937,6 +1958,13 @@ async function main() {
   }
 
   const task_flag = extract_task_flag(process.argv);
+  if (task_flag.error !== undefined) {
+    console.error('\x1b[31m%s\x1b[0m', task_flag.error);
+    process.exitCode = EXIT_MODEL_ERROR;
+    return;
+  } else {
+    // The flag is usable; commander parses the clean argv below.
+  }
   const program = build_program(task_flag.argv);
   const opts = {
     ...program.opts<CliOptions>(),
