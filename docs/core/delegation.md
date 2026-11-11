@@ -59,6 +59,8 @@ flowchart TD
 4. The child runs with the system prompt (rules + `cwd`/`platform`/`task`), the
    objective and the context. Its storage is bounded at 64k and it gets at most
    32 rounds (adjustable `0..128`) — whichever comes first stops it at a round boundary.
+   The scope sentence forbids `cd`: the child passes the path as the command
+   argument, so the family table reads the real command and not a `cd` prefix.
 5. A delegation turn spends one parent round like any other model turn. The child pays with its own round cap on top.
 6. The child stops on a denied command: the loop feeds `Command denied:`
    plus a rule reminder back to the child, and the child reports the denial
