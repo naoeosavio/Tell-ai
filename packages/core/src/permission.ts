@@ -335,9 +335,6 @@ function statement_word_spans(statement: string): WordSpan[] {
   return spans;
 }
 
-/** sed commands that write a file, execute a command or read a file. */
-const SED_WRITE_COMMAND = /\b[wWrRe]\b/;
-
 /** awk shapes that write, run a command, read a file or load code. */
 const AWK_WRITE_COMMAND = />|\||@|\bsystem\b|\bgetline\b/;
 
@@ -346,17 +343,83 @@ const SCRIPT_PROGRAM_FLAG = new Set(['-e', '--expression']);
 const SCRIPT_VALUE_FLAG = new Set(['-F', '--field-separator', '-v', '--assign']);
 
 /**
+ * Scans sed program text up to the closing delimiter.
+ *
+ * @param program - Program text.
+ * @param at - Offset to start scanning.
+ * @param delimiter - Delimiter character.
+ * @returns The offset after the delimiter (or the program end).
+ */
+function scan_to_delimiter(program: string, at: number, delimiter: string): number {
+  let index = at;
+  while (index < program.length) {
+    if (program[index] === '\\') {
+      index += 2;
+    } else if (program[index] === delimiter) {
+      return index + 1;
+    } else {
+      index += 1;
+    }
+  }
+  return program.length;
+}
+
+/**
+ * Tests one sed program for a command that writes, executes or reads a file.
+ *
+ * The scanner walks the program, because an address is glued to its command
+ * (`1w out`, `2r /etc/x`, `1e id`), so a word boundary never sees it. An
+ * address regex (`/.../`) and the arguments of `s`/`y` are data, so a `w` or
+ * an `r` inside them never counts. A command letter `w`, `W`, `r`, `R` or `e`
+ * at a command position denies, and so does a `w` or `e` flag after a
+ * substitution.
+ *
+ * @param program - Inline sed program text.
+ * @returns True when the program only reads.
+ */
+function is_read_sed_program(program: string): boolean {
+  let index = 0;
+  while (index < program.length) {
+    const char = program[index] ?? '';
+    if (char === '\\') {
+      index += 2;
+    } else if (char === '/') {
+      index = scan_to_delimiter(program, index + 1, '/');
+    } else if (char === 's' || char === 'y') {
+      const delimiter = program[index + 1] ?? '';
+      if (delimiter === '' || /[A-Za-z0-9\\\n]/.test(delimiter)) {
+        // No delimiter: keep walking, so a hidden command letter still counts.
+        index += 1;
+      } else {
+        index = scan_to_delimiter(program, index + 2, delimiter);
+        index = scan_to_delimiter(program, index, delimiter);
+        const flags = /^[A-Za-z0-9]*/.exec(program.slice(index))?.[0] ?? '';
+        if (/[we]/.test(flags)) {
+          return false;
+        }
+        index += flags.length;
+      }
+    } else if (char === 'w' || char === 'W' || char === 'r' || char === 'R' || char === 'e') {
+      return false;
+    } else {
+      index += 1;
+    }
+  }
+  return true;
+}
+
+/**
  * Tests one inline program for a write, execute or read-file command.
  *
- * The test is conservative: any suspicious token denies the class, so a
- * regex like `s/w/x/` keeps the unknown verdict.
+ * The awk test is conservative: any redirect, pipe, `system`, `getline` or
+ * `@load` denies the class.
  *
  * @param base - Base command.
  * @param program - Inline program text.
  * @returns True when the program only reads.
  */
 function is_read_program(base: string, program: string): boolean {
-  return base === 'sed' ? !SED_WRITE_COMMAND.test(program) : !AWK_WRITE_COMMAND.test(program);
+  return base === 'sed' ? is_read_sed_program(program) : !AWK_WRITE_COMMAND.test(program);
 }
 
 /** Inline `sed`/`awk` program text and the verdict of its commands. */
@@ -364,16 +427,19 @@ type ScriptPrograms = {
   /** Inline program and value spans that are not paths. */
   spans: WordSpan[];
   /** True when no program writes, executes or reads a file. */
+  is_safe: boolean;
+  /** True when the command only reads (`is_safe` plus no `-i`, `-f`). */
   is_read: boolean;
 };
 
 /**
  * Reads the inline program text of one `sed` or `awk` statement.
  *
- * A program operand is text, never a path, so the path check skips it. An
- * in-place flag (`-i`) makes the command a write, and `-f` puts the program
- * in a file this check cannot read; both keep the unknown verdict, but the
- * inline programs still come out for the path check.
+ * A safe program is text, never a path, so the path check skips it. An
+ * unsafe program can name a file after `w` or `r`, so its span stays in the
+ * path check. An in-place flag (`-i`) makes the command a write, and `-f`
+ * puts the program in a file this check cannot read; both keep the unknown
+ * verdict.
  *
  * @param base - Base command (`sed` or `awk`).
  * @param words - Words with spans (the first word is the base).
@@ -381,6 +447,7 @@ type ScriptPrograms = {
  */
 function script_programs(base: string, words: WordSpan[]): ScriptPrograms | null {
   const spans: WordSpan[] = [];
+  let is_safe = true;
   let is_read = true;
   let found = false;
   let index = 1;
@@ -395,21 +462,31 @@ function script_programs(base: string, words: WordSpan[]): ScriptPrograms | null
       index += 1;
     } else if (word.text === '--file' || word.text === '-f') {
       // The program lives in a file: this check cannot read it.
+      is_safe = false;
+      is_read = false;
+      index += 2;
+    } else if (base === 'awk' && (word.text === '-l' || word.text === '--load')) {
+      // A gawk extension is code from a shared library.
+      is_safe = false;
       is_read = false;
       index += 2;
     } else if (SCRIPT_PROGRAM_FLAG.has(word.text)) {
       if (next === undefined) {
-        return found ? { spans, is_read: false } : null;
+        return found ? { spans, is_safe, is_read: false } : null;
       } else {
         spans.push(next);
-        is_read = is_read && is_read_program(base, next.text);
+        const safe = is_read_program(base, next.text);
+        is_safe = is_safe && safe;
+        is_read = is_read && safe;
         found = true;
         index += 2;
       }
     } else if (base === 'sed' && word.text.startsWith('-e') && word.text.length > 2) {
       // `-e'prog'` keeps the flag and the program in one word.
       spans.push(word);
-      is_read = is_read && is_read_program(base, word.text.slice(2));
+      const safe = is_read_program(base, word.text.slice(2));
+      is_safe = is_safe && safe;
+      is_read = is_read && safe;
       found = true;
       index += 1;
     } else if (SCRIPT_VALUE_FLAG.has(word.text)) {
@@ -425,12 +502,14 @@ function script_programs(base: string, words: WordSpan[]): ScriptPrograms | null
     } else {
       // The first plain operand is the program (no `-e`/`-f` given).
       spans.push(word);
-      is_read = is_read && is_read_program(base, word.text);
+      const safe = is_read_program(base, word.text);
+      is_safe = is_safe && safe;
+      is_read = is_read && safe;
       found = true;
       index += 1;
     }
   }
-  return found ? { spans, is_read } : null;
+  return found ? { spans, is_safe, is_read } : null;
 }
 
 /**
@@ -940,12 +1019,13 @@ function touches_outside_cwd(statement: string, cwd: string): boolean {
   if (base === '') {
     return false;
   }
-  // A sed/awk program is text, not a path; its file operands stay checked.
+  // A safe sed/awk program is text, not a path; an unsafe one can name a
+  // file after `w`/`r`, so its span stays in the check.
   const command = base_command_of(statement);
   const programs =
     command === 'sed' || command === 'awk' ? script_programs(command, statement_word_spans(statement)) : null;
   let scanned = statement;
-  for (const span of programs?.spans ?? []) {
+  for (const span of programs?.is_safe === true ? programs.spans : []) {
     scanned = `${scanned.slice(0, span.start)}${' '.repeat(span.end - span.start)}${scanned.slice(span.end)}`;
   }
   for (const raw of script_path_tokens(scanned)) {

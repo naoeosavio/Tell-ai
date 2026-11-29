@@ -321,6 +321,13 @@ describe('sed and awk programs (task 067 follow-up)', () => {
       "sed -e '/x/p' -e '/y/p' notes.txt",
       "sed -e'/x/p' notes.txt",
       "sed 's/x/y/' notes.txt",
+      // A command letter inside an address or a substitution is data.
+      "sed -n '/world/p' notes.txt",
+      "sed 's/world/x/g' notes.txt",
+      "sed -n '/error/p' notes.txt",
+      "sed 's|a|b|g' notes.txt",
+      "sed 'y/abc/xyz/' notes.txt",
+      "sed -n '1~2{/x/p}' notes.txt",
       "awk '/TODO/ {print}' notes.txt",
       "awk -F: '{print $1}' notes.txt",
       "awk -F / '{print $1}' notes.txt",
@@ -335,15 +342,31 @@ describe('sed and awk programs (task 067 follow-up)', () => {
       "sed -n '/x/w out' notes.txt",
       "sed -n 's/a/b/e' notes.txt",
       "sed -n '/x/r /etc/shadow' notes.txt",
+      // Discovery (task 067): an address is glued to its command, so `1w`
+      // and `1e` have no word boundary. Verified with real sed.
+      "sed -n '1w /out' notes.txt",
+      "sed -n '1w/out' notes.txt",
+      "sed -n '1,2w /out' notes.txt",
+      "sed -n '1e echo pwned' notes.txt",
+      "sed -n '1r passwd' notes.txt",
+      "sed 's/hello/x/wout' notes.txt",
+      "sed -n '1W /out' notes.txt",
+      "sed -n '/x/R notes.txt' notes.txt",
+      "sed -n '/x/{p;e id}' notes.txt",
       'sed -f prog.sed notes.txt',
       "awk '{print $1 > \"/out/x\"}' notes.txt",
       "awk 'BEGIN { system(\"id\") }'",
       "awk 'BEGIN { getline line }'",
       "awk 'BEGIN { print 1 | \"cat\" }'",
+      'awk -f prog.awk notes.txt',
+      "awk -l ext '{print}' notes.txt",
     ]) {
       assert.notStrictEqual(core.classify_script(script, { cwd: CWD }).class, 'low', script);
     }
     assert.strictEqual(core.classify_script("sed -i '/x/d' notes.txt", { cwd: CWD }).rule, 'medium-write');
+    // An unsafe program keeps its span in the path check, so the file after
+    // `w` still ranks the script.
+    assert.strictEqual(core.classify_script("sed -i '1w /out' notes.txt", { cwd: CWD }).class, 'high');
     assert.strictEqual(core.classify_script("sed -i.bak 's/a/b/' notes.txt", { cwd: CWD }).rule, 'medium-write');
     assert.strictEqual(core.classify_script("sed --in-place 's/a/b/' notes.txt", { cwd: CWD }).rule, 'medium-write');
     assert.strictEqual(
