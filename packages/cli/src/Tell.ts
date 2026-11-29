@@ -27,6 +27,7 @@ import {
   DELEGATION_MAX_DELEGATIONS,
   DELEGATION_RECORD_CONTEXT_MAX_CHARS,
   DELEGATION_SUMMARY_MAX_CHARS,
+  type DelegationDisplay,
   type DelegationOutcome,
   type DelegationRequest,
   type DelegationResult,
@@ -40,12 +41,14 @@ import {
   format_command_result,
   HOST_DEFAULT_MODEL,
   format_command_skipped,
+  indent_record,
   is_task_id,
   needs_final_answer,
   list_task_ids,
   merge_tell_results,
   missing_vendor_key,
   MAX_CHAIN_STEPS,
+  create_delegation_display,
   delegation_prompt_section,
   parse_runtime_limits,
   type Redactor,
@@ -93,7 +96,6 @@ import {
   script_touches_outside_cwd,
   type TellResult,
 } from './core-adapters';
-import { create_delegation_display, type DelegationDisplay, indent_record } from './delegation-display';
 import { load_sdk_config } from './env';
 import {
   type ContextEntry,

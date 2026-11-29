@@ -6,11 +6,13 @@ import {
   type CoreConfig,
   create_core_runtime,
   create_node_executor,
+  create_text_animation,
   decide_permission,
   DEFAULT_STORAGE_KEY,
   derive_always_prefix,
   EXEC_DEFAULT_TIMEOUT_MS,
   extract_think_content,
+  fit_round_line,
   LOOP_MAX_ROUNDS,
   matches_always_pattern,
   MemoryStorageAdapter,
@@ -20,11 +22,12 @@ import {
   resolve_core_config,
   SENSITIVE_ENV_NAMES,
   SENSITIVE_ENV_SUFFIX,
+  THINKING_FRAMES,
+  THINKING_RATE,
   type StoragePort,
   type TellResult,
 } from '@tell-ai/core';
 import { type AskInstance, sanitize_reasoning } from '@tell-ai/sdk';
-import { create_text_animation, fit_round_line, THINKING_FRAMES, THINKING_RATE } from './delegation-display';
 import { is_outside_cwd } from './mentions';
 
 /** Re-exported core runtime factory so the CLI consumes a single seam. */
