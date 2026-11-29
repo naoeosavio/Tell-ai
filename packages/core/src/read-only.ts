@@ -149,7 +149,7 @@ export function script_path_tokens(script: string): string[] {
  * @param value - Posix path to normalize.
  * @returns The normalized absolute path.
  */
-function normalize_posix_path(value: string): string {
+export function normalize_posix_path(value: string): string {
   const parts = value.split('/');
   const kept: string[] = [];
   for (const part of parts) {

@@ -41,7 +41,7 @@ describe('child research profile', () => {
     assert.strictEqual(decide('rm -rf dist', 'research').allowed, false);
   });
 
-  it('denies fetch as vcs-remote even when low-read', () => {
+  it('denies fetch as vcs-remote (network read, never low-read)', () => {
     const found = decide('git fetch', 'research');
     assert.strictEqual(found.allowed, false);
     assert.strictEqual(found.family, 'vcs-remote');

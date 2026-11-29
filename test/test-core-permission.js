@@ -420,13 +420,51 @@ describe('sed and awk programs (task 067 follow-up)', () => {
       'chmod -Rf 777 src',
       'cat ~evil/notes.txt',
       'grep -r pw /etc/',
+      "printf -v OUT 'x'",
+      'echo hi | (bash)',
+      '{rm,-rf,/}',
+      'rm -rf /./',
+      'rm -rf ${HOME}',
+      'rm -rf /*',
+      'rm -rf ~root',
+      "git -c core.pager='x' log",
+      'git config user.name x',
+      'git bisect run evil.sh',
+      "git submodule foreach 'id'",
+      'npx tsc',
+      'npm exec --package=x foo',
+      'pip install -c c.txt pkg',
+      'pip install --requirement=r.txt pkg',
+      'pip download https://e/x.zip',
+      'go install tool@latest',
+      'cargo add --git https://e/x',
+      'PIP_INDEX_URL=https://e pip install pkg',
     ]) {
       assert.notStrictEqual(core.classify_script(script, { cwd: CWD }).class, 'low', script);
     }
     assert.strictEqual(core.classify_script('(rm -rf /)', { cwd: CWD }).rule, 'forbidden-destroy');
+    assert.strictEqual(core.classify_script('{rm,-rf,/}', { cwd: CWD }).rule, 'forbidden-destroy');
     assert.strictEqual(core.classify_script('docker run --volume=/:/host x', { cwd: CWD }).rule, 'forbidden-privileged-container');
     assert.strictEqual(core.classify_script('touch /etc/cron.d/evil', { cwd: CWD }).rule, 'forbidden-system-write');
     assert.strictEqual(core.classify_script('grep -r pw /etc/', { cwd: CWD, strict: true }).rule, 'strict-system-read');
+    assert.strictEqual(core.classify_script("cat $'\\x2e'$'env'", { cwd: CWD }).rule, 'forbidden-credential');
+    assert.strictEqual(
+      core.classify_script("cat $'\\x2fetc\\x2fpasswd'", { cwd: CWD, strict: true }).rule,
+      'strict-system-read',
+    );
+    assert.strictEqual(core.classify_script("awk 'BEGIN{system(\"id\")}' notes.txt", { cwd: CWD }).rule, 'high-unsafe-program');
+    assert.strictEqual(core.classify_script("sed -n 's/a/b/e' notes.txt", { cwd: CWD }).rule, 'high-unsafe-program');
+    assert.strictEqual(core.classify_script('rm -rf /./', { cwd: CWD }).rule, 'forbidden-destroy');
+    assert.strictEqual(core.classify_script('go install tool@latest', { cwd: CWD }).rule, 'high-remote-install');
+    assert.strictEqual(core.classify_script('sort --compress-program=gzip f', { cwd: CWD }).class, 'medium');
+    assert.strictEqual(core.classify_script('git -c core.quotePath=false status', { cwd: CWD }).class, 'medium');
+    // Benign `git -c` pairs ask instead of denying; unknown `-f` content
+    // stays medium; fixed compressors and registry installs keep working.
+    assert.strictEqual(core.classify_script('git -c core.quotePath=false status', { cwd: CWD }).class, 'medium');
+    assert.strictEqual(core.classify_script('sed -f script.sed notes.txt', { cwd: CWD }).class, 'medium');
+    assert.strictEqual(core.classify_script('pip download pkg', { cwd: CWD }).rule, 'medium-install');
+    assert.strictEqual(core.classify_script("printf '%s' hi", { cwd: CWD }).rule, 'low-read');
+    assert.strictEqual(core.classify_script('echo {a,b}', { cwd: CWD }).rule, 'low-read');
     assert.strictEqual(core.classify_script("sed -i '/x/d' notes.txt", { cwd: CWD }).rule, 'medium-write');
     // An unsafe program keeps its span in the path check, so the file after
     // `w` still ranks the script.
@@ -437,6 +475,42 @@ describe('sed and awk programs (task 067 follow-up)', () => {
       core.classify_script("sed --in-place=.bak 's/a/b/' notes.txt", { cwd: CWD }).rule,
       'medium-write',
     );
+  });
+
+  it('denies hidden exec: eval args, variable commands and interpreter smuggling', () => {
+    // `eval` runs its arguments as shell: a clean string stays low, a
+    // destructive one denies, a dynamic one fails closed as high.
+    assert.strictEqual(core.classify_script('eval "echo hi"', { cwd: CWD }).rule, 'low-read');
+    assert.strictEqual(core.classify_script('eval "rm f"', { cwd: CWD }).class, 'high');
+    assert.strictEqual(core.classify_script('eval "$CMD"', { cwd: CWD }).class, 'high');
+    assert.strictEqual(core.classify_script('eval', { cwd: CWD }).class, 'medium');
+    // A `$VAR` command hides the real binary (rule varies with scope, the
+    // outside check may upgrade it to `high-outside-write` with a cwd).
+    assert.strictEqual(core.classify_script('$TOOL f', { cwd: CWD }).class, 'high');
+    assert.strictEqual(core.classify_script('$TOOL f').rule, 'high-unsafe-program');
+    // Deferred exec runs when the shell exits.
+    assert.strictEqual(core.classify_script("trap 'rm f' DEBUG", { cwd: CWD }).rule, 'high-privilege');
+    // Interpreter flags beyond `-e`/`-c` run the same code strings.
+    assert.strictEqual(core.classify_script('node --print "x"', { cwd: CWD }).rule, 'medium-eval');
+    assert.strictEqual(core.classify_script('perl -ne \'print $_\'', { cwd: CWD }).class, 'high');
+    // Constructor/loaders smuggled past substring checks.
+    assert.strictEqual(core.classify_script('node -e "Function(\'return 1\')()"', { cwd: CWD }).rule, 'forbidden-eval');
+    assert.strictEqual(
+      core.classify_script('node -e "require(\'child\'+\'_process\').execSync(\'id\')"', { cwd: CWD }).rule,
+      'forbidden-eval',
+    );
+    assert.strictEqual(core.classify_script("perl -e 'qx/id/'", { cwd: CWD }).rule, 'forbidden-eval');
+    assert.strictEqual(core.classify_script("ruby -e '%x(id)'", { cwd: CWD }).rule, 'forbidden-eval');
+    assert.strictEqual(core.classify_script('php -r \'passthru("id");\'', { cwd: CWD }).rule, 'forbidden-eval');
+    assert.strictEqual(core.classify_script("python3 -c \"import pickle; pickle.loads(b'x')\"", { cwd: CWD }).rule, 'forbidden-eval');
+    assert.strictEqual(core.classify_script("sqlite3 db '.shell id'", { cwd: CWD }).rule, 'forbidden-eval');
+    // Backticks are shell exec in perl/ruby/php, template literals elsewhere.
+    assert.strictEqual(core.classify_script("perl -e '`id`'", { cwd: CWD }).rule, 'forbidden-eval');
+    assert.strictEqual(core.classify_script('node -e "console.log(`hi`)"', { cwd: CWD }).rule, 'medium-eval');
+    // Sliced ANSI-C still names the secret after decoding.
+    assert.strictEqual(core.classify_script("cat $'\\x2e'$'env'", { cwd: CWD }).rule, 'forbidden-credential');
+    // `git fetch` is a network read, never a low read.
+    assert.strictEqual(core.classify_script('git fetch origin', { cwd: CWD }).rule, 'medium-vcs');
   });
 
   it('skips the program in the path check and keeps the file operands', () => {

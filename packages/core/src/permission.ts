@@ -16,6 +16,7 @@ import {
   has_file_redirect,
   is_cd_inside_root,
   is_token_inside_cwd,
+  normalize_posix_path,
   script_path_tokens,
 } from './read-only';
 import { MAX_SCRIPT_CHARS } from './runtime-limits';
@@ -109,7 +110,7 @@ const LOW_BASE_COMMANDS = new Set([
   'uptime',
 ]);
 
-/** Read-only `git` subcommands. */
+/** Read-only `git` subcommands (everything else, e.g. `checkout`, is denied). */
 const LOW_GIT_SUBCOMMANDS = new Set([
   'log',
   'diff',
@@ -120,7 +121,6 @@ const LOW_GIT_SUBCOMMANDS = new Set([
   'rev-parse',
   'shortlog',
   'grep',
-  'fetch',
 ]);
 
 /** Build directories whose `rm` stays reversible (medium). */
@@ -130,43 +130,82 @@ const BUILD_DIRS = new Set(['node_modules', 'dist', 'build', 'target', 'coverage
 const INTERPRETER_COMMANDS = new Set(['node', 'deno', 'bun', 'python', 'python3', 'perl', 'ruby', 'php', 'lua']);
 
 /** Eval flags that run a code string. */
-const EVAL_FLAGS = new Set(['-e', '-c', '-r', '--eval', 'eval']);
+const EVAL_FLAGS = new Set(['-e', '-c', '-r', '--eval', 'eval', '-p', '--print', '-n', '-pe', '-ne', '-E']);
 
-/** Substrings that make eval code forbidden (network, decode, exec). */
+/** Substrings that make eval code forbidden (network, decode, exec).
+ *
+ * File *writes* are deliberately absent: writing inside the workspace is a
+ * medium local write, like `tee` (`test-tell-security.js` pins
+ * `writeFileSync('pwned')` as runnable under --yes); outside paths and
+ * credential paths are caught by the scope and credential gates instead.
+ * File *deletion* stays forbidden: like `rm`, it destroys instead of writing.
+ */
 const EVAL_FORBIDDEN_SUBSTRINGS = [
   'http://',
   'https://',
-  "'https'",
-  '"https"',
+  // Bare `https` catches `require('https')` / `import('https')`: the TLS
+  // module is always network. (`http` alone stays allowed: too generic.)
+  'https',
   'urllib',
   'requests.',
   'ftplib',
   'socket',
   'base64',
+  'phar://',
+  'expect://',
+  'data://',
+  'php://',
   'eval(',
-  'exec(',
-  'exec "',
-  "exec '",
+  'exec',
   'os.execute',
   'child_process',
   'subprocess',
-  'system(',
-  'system "',
-  "system '",
-  'popen(',
-  'popen "',
-  "popen '",
+  'system',
+  'popen',
   'pty.spawn',
+  'pty.fork',
+  'fork',
+  'spawn',
   'fsockopen',
   'net.connect',
   'connect(',
+  'http.get',
+  'https.get',
+  'http.request',
+  'https.request',
+  'websocket',
+  'fetch(',
+  'deno.run',
+  'deno.command',
+  'bun.spawn',
+  'bun.exec',
+  'bun.$',
   'rmsync',
   'unlink',
   'rmdir',
-  'writefile',
-  'appendfile',
-  'copyfile',
-  'rename',
+  'function(',
+  'reflect.construct',
+  '.constructor(',
+  'compilefunction',
+  'runinnewcontext',
+  'runincontext',
+  'runinthiscontext',
+  'pickle',
+  'yaml.load',
+  '__import__',
+  'marshal',
+  'shelve',
+  'qx/',
+  'qx(',
+  'qx{',
+  '%x(',
+  '"|-',
+  "'|-",
+  'passthru',
+  'proc_open',
+  'pcntl_',
+  'loadstring',
+  'dofile',
 ];
 
 /** Network upload flags (curl and wget). */
@@ -284,6 +323,7 @@ const MEDIUM_GIT_SUBCOMMANDS = new Set([
   'push',
   'checkout',
   'clone',
+  'fetch',
 ]);
 
 /** System paths whose write is forbidden (privileged roots, cron, autostart, units). */
@@ -361,6 +401,52 @@ const DESTROY_BINARIES_PATTERN = /\b(?:mkfs|shutdown|reboot|halt|poweroff)\b/;
 /** Max passes for nested substitution removal (bounds the loop). */
 const MAX_SUBSTITUTION_PASSES = 10;
 
+/** Cap for brace-expansion alternatives from one word (bounds the word list). */
+const BRACE_EXPANSION_CAP = 32;
+
+/**
+ * Expands one shell brace group (`a{b,c}d` becomes `abd` and `acd`).
+ *
+ * Only comma groups expand, innermost first; ranges (`{1..10}`) stay
+ * literal. Quoted braces expand too — fail-closed, since the words feed
+ * permission checks and never execution.
+ * shortcut: cap 32 alternatives per word and no range expansion; revisit if
+ * attackers hide behind ranges or mega-expansions.
+ *
+ * @param word - Single shell word.
+ * @returns The expanded alternatives, or the word when it has no group.
+ */
+function expand_braces(word: string): string[] {
+  let current = [word];
+  for (let pass = 0; pass < MAX_SUBSTITUTION_PASSES; pass += 1) {
+    const next: string[] = [];
+    let changed = false;
+    for (const candidate of current) {
+      const group = /\{([^{}]*)\}/.exec(candidate);
+      const inner = group?.[1] ?? '';
+      if (group === null || !inner.includes(',')) {
+        next.push(candidate);
+      } else {
+        const at = group.index ?? 0;
+        const prefix = candidate.slice(0, at);
+        const suffix = candidate.slice(at + (group[0] ?? '').length);
+        for (const alt of inner.split(',')) {
+          next.push(`${prefix}${alt}${suffix}`);
+          if (next.length > BRACE_EXPANSION_CAP) {
+            return [word];
+          }
+        }
+        changed = true;
+      }
+    }
+    current = next;
+    if (!changed) {
+      return current;
+    }
+  }
+  return current;
+}
+
 /**
  * Splits words like a shell (quotes kept simple).
  *
@@ -374,7 +460,13 @@ function statement_words(statement: string): string[] {
   while ((match = re.exec(statement)) !== null) {
     words.push(match[1] ?? match[2] ?? match[3] ?? '');
   }
-  return words.filter((word) => word.length > 0);
+  const expanded: string[] = [];
+  for (const word of words) {
+    for (const alt of expand_braces(word)) {
+      expanded.push(alt);
+    }
+  }
+  return expanded.filter((word) => word.length > 0);
 }
 
 /**
@@ -395,17 +487,20 @@ function base_command_of(statement: string): string {
       let cleaned = candidate;
       const ansi_single = /^\$'(.*)'$/.exec(cleaned);
       if (ansi_single !== null) {
-        cleaned = ansi_single[1] ?? '';
+        cleaned = decode_ansi_c_body(ansi_single[1] ?? '');
       } else {
         const ansi_double = /^\$"(.*)"$/.exec(cleaned);
         if (ansi_double !== null) {
-          cleaned = ansi_double[1] ?? '';
+          cleaned = decode_ansi_c_body(ansi_double[1] ?? '');
         } else {
           // Not an ANSI-C word — keep the raw text.
         }
       }
       const without_ansi = cleaned.replace(/\$''/g, '').replace(/\$""/g, '');
-      const stripped = without_ansi.replace(/['"\\]/g, '').replace(/^[{([]+/, '');
+      const stripped = without_ansi
+        .replace(/['"\\]/g, '')
+        .replace(/^[{([]+/, '')
+        .replace(/[)\]}]+$/, '');
       const base = (stripped.split('/').pop() ?? '').toLowerCase();
       if (base === '' || base === '{' || base === '(') {
       } else {
@@ -643,6 +738,115 @@ function is_in_place_flag(text: string): boolean {
       return false;
     }
   }
+}
+
+/** Compressor basenames `sort --compress-program` may run (fixed single-purpose tools). */
+const SAFE_COMPRESS_PROGRAMS = new Set([
+  'cat',
+  'gzip',
+  'gunzip',
+  'bzip2',
+  'bunzip2',
+  'xz',
+  'unxz',
+  'lz4',
+  'zstd',
+  'compress',
+  'uncompress',
+]);
+
+/**
+ * Returns the program `sort --compress-program` would run, if any.
+ *
+ * Covers separate, `=` and abbreviated (`--comp=`) forms.
+ *
+ * @param words - Statement words.
+ * @returns The program word, or null when the flag is absent.
+ */
+function sort_compress_program(words: string[]): string | null {
+  for (let index = 1; index < words.length; index += 1) {
+    const word = words[index] ?? '';
+    if (is_long_abbrev('--compress-program', word.split('=')[0] ?? word)) {
+      if (word.includes('=')) {
+        return word.slice(word.indexOf('=') + 1);
+      } else {
+        return words[index + 1] ?? '';
+      }
+    }
+  }
+  return null;
+}
+
+/** `git -c` keys that execute code or redirect trust, matched exactly. */
+const GIT_UNSAFE_CONFIG_EXACT = new Set([
+  'core.pager',
+  'core.editor',
+  'core.fsmonitor',
+  'core.sshcommand',
+  'core.hookspath',
+  'core.askpass',
+  'sequence.editor',
+]);
+
+/** Config sections where any key can execute or redirect trust. */
+const GIT_UNSAFE_CONFIG_SECTIONS = [
+  'pager',
+  'alias',
+  'credential',
+  'url',
+  'include',
+  'includeif',
+  'filter',
+  'diff',
+  'trailer',
+  'protocol',
+  'mergetool',
+  'difftool',
+];
+
+/**
+ * Tests whether `git` gets a dangerous `-c` config override.
+ *
+ * Only flags before the subcommand count (`git switch -c` creates a
+ * branch). A pair without `=` and `--config-env` (value from the
+ * environment) fail closed.
+ *
+ * @param words - Statement words.
+ * @returns True for an exec-capable config override.
+ */
+function is_git_unsafe_config(words: string[]): boolean {
+  const is_dangerous_pair = (pair: string): boolean => {
+    const eq = pair.indexOf('=');
+    if (eq === -1) {
+      return true;
+    }
+    const key = pair.slice(0, eq).toLowerCase();
+    if (GIT_UNSAFE_CONFIG_EXACT.has(key)) {
+      return true;
+    } else {
+      return GIT_UNSAFE_CONFIG_SECTIONS.some((section) => key === section || key.startsWith(`${section}.`));
+    }
+  };
+  for (let index = 1; index < words.length; index += 1) {
+    const word = words[index] ?? '';
+    if (word === '--' || !word.startsWith('-') || word === '-') {
+      return false;
+    } else if (word === '--config-env' || word.startsWith('--config-env=')) {
+      return true;
+    } else if (word === '-c') {
+      if (is_dangerous_pair(words[index + 1] ?? '')) {
+        return true;
+      } else {
+        // Benign pair: skip its value, which is not a flag.
+        index += 1;
+      }
+    } else if (/^-c[^-\s]/.test(word) && !word.startsWith('--')) {
+      if (is_dangerous_pair(word.slice(2))) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -935,6 +1139,8 @@ type ScriptPrograms = {
   is_safe: boolean;
   /** True when the command only reads (`is_safe` plus no `-i`, `-f`). */
   is_read: boolean;
+  /** True when an inline program is known-dangerous (write, exec, read-file). */
+  is_known_bad: boolean;
 };
 
 /**
@@ -954,7 +1160,9 @@ function script_programs(base: string, words: WordSpan[]): ScriptPrograms | null
   const spans: WordSpan[] = [];
   let is_safe = true;
   let is_read = true;
+  let is_known_bad = false;
   let found = false;
+  let saw_file = false;
   let index = 1;
   while (index < words.length) {
     const word = words[index] as WordSpan;
@@ -974,16 +1182,19 @@ function script_programs(base: string, words: WordSpan[]): ScriptPrograms | null
       // The program lives in a file: this check cannot read it.
       is_safe = false;
       is_read = false;
+      saw_file = true;
       index += 2;
     } else if (has_attached_file(word.text)) {
       // `-fprog`, `--file=prog`, `--fi=prog`: same file in one word.
       is_safe = false;
       is_read = false;
+      saw_file = true;
       index += 1;
     } else if (base === 'awk' && is_awk_unsafe_flag(word.text)) {
       // gawk loads code (`-l`) or writes a file (`-d`, `-p`, `-o`).
       is_safe = false;
       is_read = false;
+      is_known_bad = true;
       index += 1;
     } else if (
       SCRIPT_PROGRAM_FLAG.has(word.text) ||
@@ -991,12 +1202,13 @@ function script_programs(base: string, words: WordSpan[]): ScriptPrograms | null
       is_awk_source_flag(word.text)
     ) {
       if (next === undefined) {
-        return found ? { spans, is_safe, is_read: false } : null;
+        return found ? { spans, is_safe, is_read: false, is_known_bad } : null;
       } else {
         spans.push(next);
         const safe = is_read_program(base, next.text);
         is_safe = is_safe && safe;
         is_read = is_read && safe;
+        is_known_bad = is_known_bad || !safe;
         found = true;
         index += 2;
       }
@@ -1007,6 +1219,7 @@ function script_programs(base: string, words: WordSpan[]): ScriptPrograms | null
       const safe = is_read_program(base, program);
       is_safe = is_safe && safe;
       is_read = is_read && safe;
+      is_known_bad = is_known_bad || !safe;
       found = true;
       index += 1;
     } else if (SCRIPT_VALUE_FLAG.has(word.text)) {
@@ -1022,16 +1235,18 @@ function script_programs(base: string, words: WordSpan[]): ScriptPrograms | null
       // The remaining operands are files: the path check keeps them.
       index += 1;
     } else {
-      // The first plain operand is the program (no `-e`/`-f` given).
+      // The first plain operand is the program (no `-e` given). After `-f`
+      // it is a data file, so only an explicit program counts as known-bad.
       spans.push(word);
       const safe = is_read_program(base, word.text);
       is_safe = is_safe && safe;
       is_read = is_read && safe;
+      is_known_bad = is_known_bad || (!saw_file && !safe);
       found = true;
       index += 1;
     }
   }
-  return found ? { spans, is_safe, is_read } : null;
+  return found ? { spans, is_safe, is_read, is_known_bad } : null;
 }
 
 /**
@@ -1460,6 +1675,36 @@ function is_credential_token(token: string): boolean {
 }
 
 /**
+ * Canonicalizes eval code for substring matching.
+ *
+ * Quote/whitespace/`+` splicing (`'child'+'_process'`, `system ("id")`)
+ * rebuilds the marker after stripping, so obfuscation by splitting fails
+ * closed. Markers stay lowercase, quote-free substrings.
+ *
+ * @param code - Raw eval code.
+ * @returns The lowered code without quotes, whitespace or `+`.
+ */
+function canonical_eval_code(code: string): string {
+  return code.toLowerCase().replace(/['"`\s+]/g, '');
+}
+
+/**
+ * Tests whether eval code names a forbidden primitive.
+ *
+ * @param code - Raw eval code.
+ * @returns True when any marker matches the raw or canonical form.
+ */
+function has_forbidden_eval(code: string): boolean {
+  if (/\bFunction\s*\(/.test(code)) {
+    return true;
+  } else {
+    const lowered = code.toLowerCase();
+    const canonical = canonical_eval_code(code);
+    return EVAL_FORBIDDEN_SUBSTRINGS.some((marker) => lowered.includes(marker) || canonical.includes(marker));
+  }
+}
+
+/**
  * Decodes ANSI-C escape sequences (`\xNN`, `\NNN`, `\uNNNN`).
  *
  * @param body - Raw `$'...'` body without the quotes.
@@ -1470,6 +1715,21 @@ function decode_ansi_c_body(body: string): string {
     .replace(/\\x([0-9a-fA-F]{2})/g, (_whole: string, hex: string): string => String.fromCharCode(parseInt(hex, 16)))
     .replace(/\\u([0-9a-fA-F]{4})/g, (_whole: string, hex: string): string => String.fromCharCode(parseInt(hex, 16)))
     .replace(/\\([0-7]{1,3})/g, (_whole: string, oct: string): string => String.fromCharCode(parseInt(oct, 8)));
+}
+
+/**
+ * Decodes every ANSI-C `$'...'` body in a script.
+ *
+ * Sliced credentials (`$'\x2e'$'env'`) concatenate to `.env` in the shell,
+ * but no single body names it — whole-script decoding closes that wash.
+ *
+ * @param script - Raw command script.
+ * @returns The script with each `$'...'` body decoded.
+ */
+function decode_ansi_c_script(script: string): string {
+  return script.replace(/\$'((?:[^'\\]|\\.)*)'/g, (_whole: string, body: string): string =>
+    decode_ansi_c_body(body ?? ''),
+  );
 }
 
 /**
@@ -1511,8 +1771,10 @@ function touches_credential_path(script: string): boolean {
   if (touches_ansi_c_credential(script)) {
     return true;
   }
+  // Sliced ANSI-C (`$'\x2e'$'env'`) only names the secret after decoding.
+  const decoded = decode_ansi_c_script(script);
   // `find -path '*/x/*'` and `grep --exclude-dir=x` name patterns, not paths.
-  const without_patterns = script.replace(PATH_PREDICATE_PATTERN, ' ');
+  const without_patterns = decoded.replace(PATH_PREDICATE_PATTERN, ' ');
   const dequoted = without_patterns.replace(/['"]/g, '').replace(/\\/g, '');
   for (const raw of script_path_tokens(dequoted)) {
     // Brace expansion never runs here: `{a.txt,.env}` names `.env`.
@@ -1653,6 +1915,10 @@ function is_low_read(statement: string, words: string[]): boolean {
   } else {
     // Every other command keeps the allowlist and the named checks below.
   }
+  if (base === 'printf') {
+    // `printf -v` writes a variable instead of printing.
+    return !words.slice(1).some((word) => word === '-v' || (/^-v./.test(word) && !word.startsWith('--')));
+  }
   if (LOW_BASE_COMMANDS.has(base)) {
     return true;
   }
@@ -1779,7 +2045,8 @@ function is_medium_install(statement: string, words: string[]): boolean {
     return sub === 'run';
   }
   if (base === 'pip' || base === 'pip3') {
-    return (words[1] ?? '').toLowerCase() === 'install' && !has_remote;
+    const sub = (words[1] ?? '').toLowerCase();
+    return (sub === 'install' || sub === 'download') && !has_remote;
   }
   if (base === 'cargo') {
     return (words[1] ?? '').toLowerCase() === 'add';
@@ -1854,9 +2121,9 @@ function is_medium_eval(statement: string, words: string[]): boolean {
   const code = eval_code_of(words);
   if (code === null) {
     return false;
+  } else {
+    return !has_forbidden_eval(code);
   }
-  const lowered = code.toLowerCase();
-  return !EVAL_FORBIDDEN_SUBSTRINGS.some((marker) => lowered.includes(marker));
 }
 
 /**
@@ -2004,6 +2271,7 @@ function is_high_privilege(statement: string, words: string[]): boolean {
     base === 'timeout' ||
     base === 'time' ||
     base === 'coproc' ||
+    base === 'trap' ||
     base === 'su' ||
     base === 'runuser' ||
     base === 'chroot' ||
@@ -2013,6 +2281,7 @@ function is_high_privilege(statement: string, words: string[]): boolean {
     base === 'parallel' ||
     base === 'watch'
   ) {
+    // Wrappers run something else; `trap` runs code when the shell exits.
     return true;
   } else if (STDIN_EXEC_COMMANDS.has(base) && has_input_redirect(words)) {
     return true;
@@ -2127,11 +2396,22 @@ function is_high_orchestrator(statement: string, words: string[]): boolean {
  */
 function is_high_remote_install(statement: string, words: string[]): boolean {
   const base = base_command_of(statement);
+  if (
+    /\b(PIP_INDEX_URL|PIP_EXTRA_INDEX_URL|PIP_TRUSTED_HOST|NPM_CONFIG_REGISTRY|GOPROXY|CARGO_REGISTRIES_[A-Z_]+)\b/i.test(
+      statement,
+    )
+  ) {
+    if (base === 'pip' || base === 'pip3' || base === 'npm' || base === 'bun' || base === 'cargo' || base === 'go') {
+      return true;
+    } else {
+      // Registry override without an installer — not an install.
+    }
+  }
   const sub = (words[1] ?? '').toLowerCase();
   if (base === 'pip' || base === 'pip3') {
-    if (sub !== 'install') {
+    if (sub !== 'install' && sub !== 'download') {
       return false;
-    } else if (words.slice(1).some((word) => word === '-r' || word === '--requirement')) {
+    } else if (words.slice(1).some(is_pip_req_file_flag)) {
       return true;
     } else {
       const args = words.slice(2).join(' ');
@@ -2139,22 +2419,36 @@ function is_high_remote_install(statement: string, words: string[]): boolean {
     }
   }
   if (base === 'npm' || base === 'bun') {
-    if (sub !== 'install' && sub !== 'ci') {
+    if (sub === 'exec') {
+      return words
+        .slice(2)
+        .some((word) => word === '--package' || word.startsWith('--package=') || word === '-y' || word === '--yes');
+    } else if (sub !== 'install' && sub !== 'ci') {
       return false;
     } else {
       const args = words.slice(2).join(' ');
       return /git\+|:\/\//.test(args);
     }
   }
+  if (base === 'npx') {
+    return !words.slice(1).some((word) => word === '-v' || word === '--version');
+  }
   if (base === 'cargo') {
-    if (sub !== 'add') {
+    if (sub !== 'add' && sub !== 'install' && sub !== 'update' && sub !== 'fetch') {
       return false;
+    } else if (words.slice(1).some((word) => word === '--git')) {
+      return true;
     } else {
-      return words.slice(1).some((word) => word === '--git') || /git\+|:\/\//.test(words.slice(2).join(' '));
+      return /git\+|:\/\//.test(words.slice(2).join(' '));
     }
   }
   if (base === 'go') {
-    return sub === 'get';
+    if (sub !== 'install' && sub !== 'run') {
+      return false;
+    } else {
+      const args = words.slice(2).join(' ');
+      return /git\+|:\/\//.test(args) || /@/.test(args);
+    }
   } else {
     return false;
   }
@@ -2237,6 +2531,82 @@ function is_high_shell_string(statement: string, words: string[]): boolean {
 }
 
 /**
+ * Tests whether one pip word selects a requirements or constraints file.
+ *
+ * The file content is invisible to the classifier and may pin a remote URL,
+ * so `-r`, `-c` and their `=`/attached forms count as remote.
+ *
+ * @param word - Raw word text.
+ * @returns True for a requirements or constraints flag.
+ */
+function is_pip_req_file_flag(word: string): boolean {
+  if (word === '-r' || word === '-c') {
+    return true;
+  } else if (/^-[rc]./.test(word) && !word.startsWith('--')) {
+    return true;
+  } else if (!word.startsWith('--')) {
+    return false;
+  } else {
+    const name = (word.split('=')[0] ?? word).toLowerCase();
+    return name === '--requirement' || name === '--constraint';
+  }
+}
+
+/**
+ * Tests one statement whose real effect hides behind program text, config, or a fetch wrapper.
+ *
+ * `sed`/`awk` inline programs already failed `is_safe` (a `-f` file alone
+ * stays `medium`: unknown content, not known-bad), `sort` runs an external
+ * compressor, and `git -c`/config/bisect/submodule smuggle exec or persistence.
+ * Each would otherwise stay `medium-unknown`.
+ *
+ * @param statement - Outer statement text.
+ * @param words - Statement words.
+ * @returns True when the statement hides exec or write.
+ */
+function is_high_unsafe_program(statement: string, words: string[]): boolean {
+  const base = base_command_of(statement);
+  if (/^\$[A-Za-z_{]/.test(words[0] ?? '')) {
+    // A variable command (`$TOOL f`, `${RUN} f`) hides the real binary.
+    return true;
+  } else if (base === 'sed' || base === 'awk') {
+    return script_programs(base, statement_word_spans(statement))?.is_known_bad === true;
+  } else if (base === 'sort') {
+    const program = sort_compress_program(words);
+    if (program === null) {
+      return false;
+    } else {
+      const bin = (program.split(/\s+/)[0] ?? '').split('/').pop() ?? '';
+      return !SAFE_COMPRESS_PROGRAMS.has(bin.toLowerCase());
+    }
+  } else if (base === 'git') {
+    // `git switch -c` creates a branch and is judged by the subcommand rules
+    // below; only pre-subcommand `-c` injects config.
+    if (is_git_unsafe_config(words)) {
+      return true;
+    }
+    const sub = (words[1] ?? '').replace(/^-+/, '').toLowerCase();
+    if (sub === 'config') {
+      const operands = words.slice(2).filter((word) => word !== '--' && !word.startsWith('-'));
+      return operands.length >= 2;
+    } else if (sub === 'bisect') {
+      return (words[2] ?? '').toLowerCase() === 'run';
+    } else if (sub === 'submodule') {
+      const verb = (words[2] ?? '').toLowerCase();
+      return (
+        verb === 'foreach' ||
+        verb === 'add' ||
+        (verb === 'update' && words.slice(3).some((word) => word === '--remote'))
+      );
+    } else {
+      return false;
+    }
+  } else {
+    return false;
+  }
+}
+
+/**
  * Tests one forbidden eval statement.
  *
  * @param statement - Outer statement text.
@@ -2244,15 +2614,22 @@ function is_high_shell_string(statement: string, words: string[]): boolean {
  * @returns True when eval code names network, decode, exec or secrets.
  */
 function is_forbidden_eval(statement: string, words: string[]): boolean {
-  if (!INTERPRETER_COMMANDS.has(base_command_of(statement))) {
+  const base = base_command_of(statement);
+  if (base === 'sqlite3' && /\.(shell|system)\b/.test(statement)) {
+    // Dot-commands execute shell or read files; the program is data otherwise.
+    return true;
+  }
+  if (!INTERPRETER_COMMANDS.has(base)) {
     return false;
   }
   const code = eval_code_of(words);
   if (code === null) {
     return false;
   }
-  const lowered = code.toLowerCase();
-  if (EVAL_FORBIDDEN_SUBSTRINGS.some((marker) => lowered.includes(marker))) {
+  if (has_forbidden_eval(code)) {
+    return true;
+  } else if ((base === 'perl' || base === 'ruby' || base === 'php') && code.includes('`')) {
+    // Backticks run shell in these languages (template literals elsewhere).
     return true;
   } else {
     return touches_credential_path(code);
@@ -2293,8 +2670,14 @@ function is_forbidden_destroy(statement: string, words: string[]): boolean {
   if (base === 'rm') {
     const targets = words.slice(1).filter((word) => word !== '--' && !word.startsWith('-'));
     return targets.some((target) => {
-      const cleaned = target.replace(/\/+$/, '').replace(/[);\]}]+$/, '') || '/';
-      return cleaned === '/' || cleaned === '~' || cleaned.toLowerCase() === '$home';
+      const unbraced = target.replace(/^\$\{([^}]+)\}$/, '$$$1');
+      const bare = unbraced.replace(/\/+$/, '').replace(/[);\]}]+$/, '');
+      if (bare === '~' || bare === '~root' || bare.toLowerCase() === '$home') {
+        return true;
+      } else {
+        const cleaned = normalize_posix_path(bare === '' ? '/' : bare);
+        return cleaned === '/' || cleaned === '/*';
+      }
     });
   }
   if (base === 'dd') {
@@ -2407,6 +2790,7 @@ const PERMISSION_RULES: readonly PermissionRule[] = [
   { id: 'high-system', class: 'high', test: (statement) => is_high_system(statement) },
   { id: 'high-proc-access', class: 'high', test: (statement) => is_high_proc_access(statement) },
   { id: 'high-shell-string', class: 'high', test: (statement, words) => is_high_shell_string(statement, words) },
+  { id: 'high-unsafe-program', class: 'high', test: (statement, words) => is_high_unsafe_program(statement, words) },
   { id: 'forbidden-eval', class: 'forbidden', test: (statement, words) => is_forbidden_eval(statement, words) },
   {
     id: 'forbidden-privileged-container',
@@ -2431,7 +2815,8 @@ const PERMISSION_RULES: readonly PermissionRule[] = [
  * `env FOO=bar rm -rf /` runs `rm`, so the base-word checks must see `rm`.
  * Bare `env` (no command) returns null; the caller keeps its own verdict.
  * The tail recurses via `classify_outer`, so `env FOO=bar env rm` reveals
- * `rm` in two steps. `command rm` reveals `rm` the same way.
+ * `rm` in two steps. `command rm` reveals `rm` the same way. `eval "rm f"`
+ * reveals `rm f`: eval runs its arguments as shell.
  *
  * @param outer - Statement text without substitutions.
  * @returns The launched command text, or null when there is none.
@@ -2446,6 +2831,16 @@ export function launcher_tail(outer: string): string | null {
       return null;
     } else {
       return trimmed_command;
+    }
+  }
+  const eval_match = /^\s*eval(?=\s|$)/.exec(rest);
+  if (eval_match !== null) {
+    rest = rest.slice(eval_match[0].length);
+    const trimmed_eval = rest.trim();
+    if (trimmed_eval === '' || trimmed_eval === outer.trim()) {
+      return null;
+    } else {
+      return trimmed_eval;
     }
   }
   const env_match = /^\s*(?:\/[^\s]*\/)?env\b/.exec(rest);
@@ -2503,15 +2898,37 @@ export function launcher_tail(outer: string): string | null {
  * @returns The class and the last matching rule id.
  */
 function classify_outer(outer: string): { class: PermissionClass; rule: string } {
-  const words = statement_words(outer);
+  // `eval` runs its arguments as shell: judge the joined code instead, so
+  // `eval "echo hi"` stays low while `eval "rm f"` destroys.
+  let statement = outer;
+  for (;;) {
+    if (base_command_of(statement) !== 'eval') {
+      break;
+    }
+    const inner_words = statement_words(statement.trim());
+    if (inner_words.length <= 1) {
+      break;
+    }
+    const inner = inner_words.slice(1).join(' ');
+    if (inner === '' || inner === statement.trim()) {
+      break;
+    } else if (/[$`]|<\(/.test(inner)) {
+      // Dynamic arguments (`$(...)`, backticks, `<(...)`) are opaque to
+      // static checks and fail closed.
+      return { class: 'high', rule: 'high-shell-string' };
+    } else {
+      statement = inner;
+    }
+  }
+  const words = statement_words(statement);
   let found: { class: PermissionClass; rule: string } = { class: 'medium', rule: 'medium-unknown' };
   for (const rule of PERMISSION_RULES) {
-    if (rule.test(outer, words)) {
+    if (rule.test(statement, words)) {
       found = { class: rule.class, rule: rule.id };
     }
   }
   // An env launcher hides the real command from base-word checks.
-  const tail = launcher_tail(outer);
+  const tail = launcher_tail(statement);
   if (tail !== null) {
     const tail_found = classify_outer(tail);
     if (CLASS_RANK[tail_found.class] >= CLASS_RANK[found.class]) {
@@ -2587,6 +3004,18 @@ function classify_script_depth(
   // must use that directory. Without a root the scope never changes.
   let scope = cwd;
   for (const part of split.parts) {
+    // Backticks inside single quotes are literal shell but code for
+    // perl/ruby/php. The substitution scanner strips them either way,
+    // so check the raw part first. Template literals (`node`, `python`)
+    // stay allowed.
+    if (['perl', 'ruby', 'php'].includes(base_command_of(part)) && part.includes('`')) {
+      if (!seen || CLASS_RANK.forbidden >= CLASS_RANK[best]) {
+        best = 'forbidden';
+        best_rule = 'forbidden-eval';
+        seen = true;
+      }
+      continue;
+    }
     const sub = extract_substitutions(part);
     if (sub.opaque) {
       if (!seen || CLASS_RANK.high >= CLASS_RANK[best]) {
@@ -2637,7 +3066,7 @@ function classify_script_depth(
       scope = cd_target_path(sub.outer, scope ?? '') ?? scope;
     }
     if (strict && STRICT_READ_VERBS.has(base_command_of(sub.outer))) {
-      const dequoted = sub.outer.replace(/['"\\]/g, '');
+      const dequoted = decode_ansi_c_script(sub.outer).replace(/['"\\]/g, '');
       if (STRICT_SYSTEM_READ_PATTERN.test(dequoted)) {
         outer_found = { class: 'forbidden', rule: 'strict-system-read' };
       } else {
