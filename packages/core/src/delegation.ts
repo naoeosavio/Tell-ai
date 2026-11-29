@@ -246,6 +246,8 @@ function child_statement_words(statement: string): string[] {
 /**
  * Returns the base command of one statement (`/bin/ls` becomes `ls`).
  *
+ * Strips quotes and backslashes so `r'm'` and `\rm` read as `rm`.
+ *
  * @param statement - Single statement text.
  * @returns The lowercase basename, or empty when absent.
  */
@@ -255,7 +257,9 @@ function child_base_command(statement: string): string {
   if (first === '') {
     return '';
   } else {
-    return (first.split('/').pop() ?? '').toLowerCase();
+    const without_ansi = first.replace(/\$''/g, '').replace(/\$""/g, '');
+    const stripped = without_ansi.replace(/['"\\]/g, '');
+    return (stripped.split('/').pop() ?? '').toLowerCase();
   }
 }
 

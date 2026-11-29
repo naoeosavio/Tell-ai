@@ -272,6 +272,10 @@ function statement_words(statement: string): string[] {
 /**
  * Returns the base command of a statement (`/bin/ls` becomes `ls`).
  *
+ * Quote splicing (`r'm'`) and backslash escapes (`\rm`) hide the real
+ * command from a naive split, so quotes and backslashes are stripped
+ * before the basename. `$''`/`$""` (empty ANSI-C) are removed too.
+ *
  * @param statement - Single statement text.
  * @returns The lowercase basename, or empty when absent or env-prefixed.
  */
@@ -281,7 +285,9 @@ function base_command_of(statement: string): string {
   if (first === '' || first.includes('=')) {
     return '';
   }
-  return (first.split('/').pop() ?? '').toLowerCase();
+  const without_ansi = first.replace(/\$''/g, '').replace(/\$""/g, '');
+  const stripped = without_ansi.replace(/['"\\]/g, '');
+  return (stripped.split('/').pop() ?? '').toLowerCase();
 }
 
 /** One shell word with its source span (quotes removed from `text`). */
@@ -603,6 +609,68 @@ function is_sort_output_flag(text: string): boolean {
       return false;
     }
   }
+}
+
+/**
+ * Tests whether a word is an unsafe `sort` flag (exec or temp write).
+ *
+ * Covers `--compress-program` (exec, plus `--comp*` abbrev), `-T` and
+ * `--temporary-directory` (write, plus `--temp*`), and `--files0-from`
+ * (scope bypass, plus `--files*`). Short `-T` attached (`-Tdir`) counts.
+ *
+ * @param text - Raw word text.
+ * @returns True for an exec/temp/list flag.
+ */
+function is_sort_unsafe_flag(text: string): boolean {
+  if (text === '-T') {
+    return true;
+  } else if (text.startsWith('-T') && !text.startsWith('--')) {
+    return true;
+  } else if (!text.startsWith('--')) {
+    return false;
+  } else {
+    const { name } = split_long_option(text);
+    if (is_long_abbrev('--compress-program', name) || is_long_abbrev('--temporary-directory', name)) {
+      return true;
+    } else if (is_long_abbrev('--files0-from', name)) {
+      return true;
+    } else {
+      return false;
+    }
+  }
+}
+
+/**
+ * Tests whether a `git` invocation carries an exec/write flag.
+ *
+ * Covers `--output` (write), `-O`/`--open-files-in-pager` (exec),
+ * `--textconv` and `--ext-diff` (exec via drivers). Long `=` and
+ * unambiguous prefixes (`--out*`, `--open*`, `--text*`, `--ext*`) count.
+ *
+ * @param words - Statement words.
+ * @returns True for an exec/write flag.
+ */
+function has_git_unsafe_flag(words: string[]): boolean {
+  for (const word of words.slice(1)) {
+    if (word === '-O' || (word.startsWith('-O') && !word.startsWith('--'))) {
+      return true;
+    } else if (!word.startsWith('-')) {
+    } else if (!word.startsWith('--')) {
+    } else {
+      const { name } = split_long_option(word);
+      if (is_long_abbrev('--output', name)) {
+        return true;
+      } else if (is_long_abbrev('--open-files-in-pager', name)) {
+        return true;
+      } else if (is_long_abbrev('--textconv', name)) {
+        return true;
+      } else if (is_long_abbrev('--ext-diff', name)) {
+        return true;
+      } else {
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -1271,7 +1339,7 @@ function touches_credential_path(script: string): boolean {
   }
   // `find -path '*/x/*'` and `grep --exclude-dir=x` name patterns, not paths.
   const without_patterns = script.replace(PATH_PREDICATE_PATTERN, ' ');
-  const dequoted = without_patterns.replace(/['"]/g, '');
+  const dequoted = without_patterns.replace(/['"]/g, '').replace(/\\/g, '');
   for (const raw of script_path_tokens(dequoted)) {
     // Brace expansion never runs here: `{a.txt,.env}` names `.env`.
     for (const piece of raw.split(/[{,}]/)) {
@@ -1288,7 +1356,9 @@ function touches_credential_path(script: string): boolean {
  * Returns true when a path token escapes the working directory.
  *
  * `/tmp` counts as inside. `~` and `$HOME` count as outside (fail-closed).
- * Tokens with globs or variables are skipped, except `~` and `$HOME`.
+ * Relative globs are skipped (inside); absolute globs are checked lexically
+ * so `/etc/*.conf` counts as outside. A `$` inside an absolute token fails
+ * closed to outside.
  *
  * @param statement - Statement text without substitutions.
  * @param cwd - Working directory.
@@ -1328,6 +1398,10 @@ function touches_outside_cwd(statement: string, cwd: string): boolean {
       }
       if (/^(~|\$HOME|\$\{HOME\})/.test(token)) {
         return true;
+      } else if (token.startsWith('/') && token.includes('$')) {
+        return true;
+      } else if (token.startsWith('/')) {
+        // Absolute glob: check lexically below instead of skipping.
       } else {
         continue;
       }
@@ -1412,11 +1486,15 @@ function is_low_read(statement: string, words: string[]): boolean {
     return !/\s-(delete|execdir|exec|okdir|ok|fprintf|fprint|fls)\b/.test(` ${statement} `);
   }
   if (base === 'sort') {
-    return !words.some((word) => is_sort_output_flag(word));
+    return !words.some((word) => is_sort_output_flag(word) || is_sort_unsafe_flag(word));
   }
   if (base === 'git') {
     const sub = (words[1] ?? '').replace(/^-+/, '').toLowerCase();
-    return LOW_GIT_SUBCOMMANDS.has(sub);
+    if (!LOW_GIT_SUBCOMMANDS.has(sub)) {
+      return false;
+    } else {
+      return !has_git_unsafe_flag(words);
+    }
   }
   if (base === 'gh') {
     return (words[1] ?? '').toLowerCase() === 'pr' && (words[2] ?? '').toLowerCase() === 'view';
@@ -1463,7 +1541,10 @@ function is_medium_write(statement: string, words: string[]): boolean {
   if (base === 'sed' && words.slice(1).some((word) => is_in_place_flag(word))) {
     return true;
   }
-  if ((base === 'chmod' || base === 'chown') && !words.slice(1).some((word) => word === '-R' || word === '-r')) {
+  if (
+    (base === 'chmod' || base === 'chown') &&
+    !words.slice(1).some((word) => word === '-R' || word === '-r' || word === '--recursive')
+  ) {
     return true;
   }
   if (base === 'sort' && words.some((word) => is_sort_output_flag(word))) {
@@ -1701,13 +1782,26 @@ function is_high_privilege(statement: string, words: string[]): boolean {
   if (base === 'systemctl' || base === 'service' || base === 'crontab' || base === 'at') {
     return true;
   }
-  if ((base === 'chmod' || base === 'chown') && words.slice(1).some((word) => word === '-R' || word === '-r')) {
+  if (
+    (base === 'chmod' || base === 'chown') &&
+    words.slice(1).some((word) => word === '-R' || word === '-r' || word === '--recursive')
+  ) {
     return true;
   }
   if (base === 'kill' || base === 'pkill' || base === 'killall' || base === 'ssh') {
     return true;
   }
-  if (base === 'exec' || base === 'xargs') {
+  if (
+    base === 'exec' ||
+    base === 'xargs' ||
+    base === 'command' ||
+    base === 'nice' ||
+    base === 'nohup' ||
+    base === 'setsid' ||
+    base === 'stdbuf' ||
+    base === 'timeout' ||
+    base === 'time'
+  ) {
     return true;
   } else {
     return false;
@@ -1841,7 +1935,15 @@ function is_high_shell_string(statement: string, words: string[]): boolean {
   if (base !== 'sh' && base !== 'bash' && base !== 'dash' && base !== 'zsh' && base !== 'ksh') {
     return false;
   } else {
-    return words.slice(1).some((word) => word === '-c' || word === '--command');
+    return words.slice(1).some((word) => {
+      if (word === '-c' || word === '--command' || word.startsWith('--command=')) {
+        return true;
+      } else if (word.startsWith('-') && !word.startsWith('--') && word.includes('c')) {
+        return true;
+      } else {
+        return false;
+      }
+    });
   }
 }
 
@@ -1908,7 +2010,10 @@ function is_forbidden_destroy(statement: string, words: string[]): boolean {
   if (DESTROY_BINARIES_PATTERN.test(` ${statement} `)) {
     return true;
   }
-  if ((base === 'chmod' || base === 'chown') && words.slice(1).some((word) => word === '-R' || word === '-r')) {
+  if (
+    (base === 'chmod' || base === 'chown') &&
+    words.slice(1).some((word) => word === '-R' || word === '-r' || word === '--recursive')
+  ) {
     return words.slice(1).some((word) => (word.replace(/\/+$/, '') || '/') === '/');
   } else {
     return false;
@@ -1925,10 +2030,13 @@ function is_forbidden_system_write(statement: string): boolean {
   // `/dev/null` (and the standard streams) discard output: not a system write.
   const probe = statement.replace(DISCARD_DEVICE_PATTERN, ' ');
   // A sudo/doas wrapper does not hide the write verb (`sudo tee ...`).
+  // An `env`/`command` launcher inside does not either (`sudo env X tee ...`).
   const words = statement_words(statement.trim());
   const first = (words[0] ?? '').toLowerCase();
   const inner = first === 'sudo' || first === 'doas' || first === 'pkexec' ? words.slice(1) : words;
-  const base = ((inner[0] ?? '').split('/').pop() ?? '').toLowerCase();
+  const tail = launcher_tail(inner.join(' ')) ?? inner.join(' ');
+  const tail_words = statement_words(tail);
+  const base = ((tail_words[0] ?? '').split('/').pop() ?? '').toLowerCase();
   const verbs = ['tee', 'cp', 'mv', 'ln', 'sed', 'install', 'chmod', 'chown', 'rm', 'truncate'];
   if (SYSTEM_PATH_PATTERN.test(probe)) {
     if (has_file_redirect(probe)) {
@@ -2012,12 +2120,24 @@ const PERMISSION_RULES: readonly PermissionRule[] = [
  *
  * `env FOO=bar rm -rf /` runs `rm`, so the base-word checks must see `rm`.
  * Bare `env` (no command) returns null; the caller keeps its own verdict.
+ * The tail recurses via `classify_outer`, so `env FOO=bar env rm` reveals
+ * `rm` in two steps. `command rm` reveals `rm` the same way.
  *
  * @param outer - Statement text without substitutions.
  * @returns The launched command text, or null when there is none.
  */
 export function launcher_tail(outer: string): string | null {
   let rest = outer;
+  const command_match = /^\s*command\b/.exec(rest);
+  if (command_match !== null) {
+    rest = rest.slice(command_match[0].length);
+    const trimmed_command = rest.trim();
+    if (trimmed_command === '' || trimmed_command === outer.trim()) {
+      return null;
+    } else {
+      return trimmed_command;
+    }
+  }
   const env_match = /^\s*env\b/.exec(rest);
   if (env_match === null) {
     const assign_only = /^(\s*[A-Za-z_][A-Za-z0-9_]*=(?:[^\s'"]+|'[^']*'|"[^"]*"))+\s+/.exec(rest);
@@ -2033,12 +2153,20 @@ export function launcher_tail(outer: string): string | null {
         rest = rest.slice(unset[0].length);
         continue;
       }
+      const end_opts = /^\s+--(?=\s|$)/.exec(rest);
+      if (end_opts !== null) {
+        rest = rest.slice(end_opts[0].length);
+        continue;
+      }
       const flag = /^\s+(?:-[A-Za-z0-9]+|--[a-z][a-z-]*)(?=\s|$)/.exec(rest);
       if (flag !== null) {
         rest = rest.slice(flag[0].length);
         continue;
       }
-      const assign = /^\s*[A-Za-z_][A-Za-z0-9_]*=(?:[^\s'"]+|'[^']*'|"[^"]*")/.exec(rest);
+      const assign =
+        /^\s*(?:"[A-Za-z_][A-Za-z0-9_]*=(?:[^"]*)"|'[A-Za-z_][A-Za-z0-9_]*=(?:[^']*)'|[A-Za-z_][A-Za-z0-9_]*=(?:[^\s'"]+|'[^']*'|"[^"]*"))/.exec(
+          rest,
+        );
       if (assign !== null) {
         rest = rest.slice(assign[0].length);
         continue;
@@ -2051,7 +2179,7 @@ export function launcher_tail(outer: string): string | null {
   if (trimmed === '' || trimmed === outer.trim()) {
     return null;
   }
-  if (trimmed === 'env' || trimmed.startsWith('env ')) {
+  if (trimmed === 'env' || trimmed === 'command') {
     return null;
   } else {
     return trimmed;
@@ -2104,7 +2232,7 @@ function classify_script_depth(
   const scanned = strip_heredoc_bodies(script) ?? script;
   // `${IFS}` is shell whitespace: normalize it before any check, or
   // `rm${IFS}-rf /` hides the destroy rule like a quote splice would.
-  const text = scanned.replace(/\$\{IFS\}|\$IFS(?![A-Za-z0-9_])/g, ' ');
+  const text = scanned.replace(/\$\{IFS[^}]*\}|\$IFS(?![A-Za-z0-9_])/g, ' ');
   const trimmed = text.trim();
   if (trimmed === '') {
     return { class: 'medium', rule: 'medium-unknown' };
@@ -2169,6 +2297,10 @@ function classify_script_depth(
         outer_found = { class: 'medium', rule: 'medium-outside-read' };
       } else if (outer_found.class === 'medium') {
         outer_found = { class: 'high', rule: 'high-outside-write' };
+      } else if (outer_found.class === 'high') {
+        outer_found = { class: 'high', rule: 'high-outside-write' };
+      } else {
+        // Forbidden stays forbidden; the credential/exfil gate already ran.
       }
     }
     // A plain `cd` inside the repo root only moves the shell. The class table

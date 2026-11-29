@@ -388,8 +388,22 @@ describe('sed and awk programs (task 067 follow-up)', () => {
       'sort -oout notes.txt',
       'sort --out=out notes.txt',
       'sort --o=out notes.txt',
+      'sort --compress-program=cat notes.txt',
+      'sort --comp=cat notes.txt',
+      'sort -T /tmp notes.txt',
+      'sort --temporary-directory=tmp notes.txt',
+      'sort --files0-from=list notes.txt',
+      'git diff --output=out',
+      "git grep -O'cat' foo",
+      'git grep --open-files-in-pager=cat foo',
+      'git show --textconv HEAD:f',
       'find . -okdir rm {} \\;',
       "find . -fprintf out '%p'",
+      "r'm' notes.txt",
+      "bash -ec 'echo hi'",
+      'command rm notes.txt',
+      'chmod --recursive src',
+      "cat .en\\v",
     ]) {
       assert.notStrictEqual(core.classify_script(script, { cwd: CWD }).class, 'low', script);
     }

@@ -75,23 +75,38 @@ export function is_sensitive_rel_path(rel_path: string): boolean {
   if (normalized.startsWith('/') || normalized.includes('\0')) {
     return true;
   }
+  if (normalized.includes('.aws/credentials')) {
+    return true;
+  }
   const segments = normalized.split('/');
   for (const segment of segments) {
     if (segment === '.env.example') {
       continue;
     }
-    if (segment === '.env' || segment.startsWith('.env.')) {
+    if (segment === '.env' || segment.startsWith('.env.') || segment.endsWith('.env')) {
       return true;
     }
     if (segment === '.tell' || segment === '.git') {
       return true;
     }
-    if (segment === 'id_rsa' || segment === 'id_dsa' || segment === 'id_ecdsa' || segment === 'id_ed25519') {
+    if (
+      segment === 'id_rsa' ||
+      segment === 'id_dsa' ||
+      segment === 'id_ecdsa' ||
+      segment === 'id_ed25519' ||
+      segment.startsWith('id_')
+    ) {
       return true;
     }
   }
   const base = segments[segments.length - 1] ?? '';
-  if (base.endsWith('.key') || base.endsWith('.pem') || base.endsWith('.p12') || base.endsWith('.pfx')) {
+  if (
+    base.endsWith('.key') ||
+    base.endsWith('.pem') ||
+    base.endsWith('.p12') ||
+    base.endsWith('.pfx') ||
+    base.endsWith('.token')
+  ) {
     return true;
   }
   return false;
@@ -276,6 +291,8 @@ function script_words(script: string): string[] {
 /**
  * Returns the base command of a script (`/bin/ls` → `ls`).
  *
+ * Strips quotes and backslashes so `r'm'` and `\rm` read as `rm`.
+ *
  * @param script - Command script.
  * @returns The lowercase basename, or empty when absent.
  */
@@ -285,7 +302,9 @@ function base_command(script: string): string {
   if (first.length === 0) {
     return '';
   }
-  const base = first.split('/').pop() ?? '';
+  const without_ansi = first.replace(/\$''/g, '').replace(/\$""/g, '');
+  const stripped = without_ansi.replace(/['"\\]/g, '');
+  const base = stripped.split('/').pop() ?? '';
   return base.toLowerCase();
 }
 
@@ -453,7 +472,8 @@ export function is_read_only_script(script: string, cwd?: string, root?: string)
     trimmed.includes('||') ||
     trimmed.includes('$(') ||
     trimmed.includes('`') ||
-    trimmed.includes('<(')
+    trimmed.includes('<(') ||
+    trimmed.includes('\n')
   ) {
     return false;
   }
@@ -480,13 +500,38 @@ export function is_read_only_script(script: string, cwd?: string, root?: string)
     if (!READ_ONLY_GIT_SUBCOMMANDS.has(sub)) {
       return false;
     } else {
-      // Allowed subcommand — fall through to flag checks below.
+      // Allowed subcommand — unsafe flags (write/exec) still deny below.
+    }
+    for (const word of words.slice(1)) {
+      const lower = word.toLowerCase();
+      if (lower === '-o' || (lower.startsWith('-o') && !lower.startsWith('--'))) {
+        return false;
+      } else if (!lower.startsWith('--')) {
+      } else {
+        const name = lower.split('=')[0] ?? lower;
+        if (
+          name === '--output' ||
+          '--output'.startsWith(name) ||
+          name === '--open-files-in-pager' ||
+          '--open-files-in-pager'.startsWith(name) ||
+          name === '--textconv' ||
+          '--textconv'.startsWith(name) ||
+          name === '--ext-diff' ||
+          '--ext-diff'.startsWith(name)
+        ) {
+          return false;
+        } else {
+        }
+      }
     }
   }
   if (base === 'find') {
     const lowered = ` ${trimmed.toLowerCase()} `;
     for (const flag of ['-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprintf', '-fls']) {
-      if (lowered.includes(` ${flag}`) || lowered.includes(` ${flag}dir`)) {
+      const pattern = new RegExp(`\\s${flag}(\\s|$|;)`);
+      if (pattern.test(lowered)) {
+        return false;
+      } else if (lowered.includes(` ${flag}dir`)) {
         return false;
       } else {
         // This flag is absent — check the next one.
@@ -502,11 +547,23 @@ export function is_read_only_script(script: string, cwd?: string, root?: string)
         return true;
       } else if (/^-[^-]*o/.test(word)) {
         return true;
+      } else if (word === '-t') {
+        return true;
+      } else if (word.startsWith('-t') && !word.startsWith('--')) {
+        return true;
       } else if (!word.startsWith('--')) {
         return false;
       } else {
         const name = word.split('=')[0] ?? word;
-        return name === '--output' || '--output'.startsWith(name);
+        if (name === '--output' || '--output'.startsWith(name)) {
+          return true;
+        } else if ('--compress-program'.startsWith(name) || '--temporary-directory'.startsWith(name)) {
+          return true;
+        } else if ('--files0-from'.startsWith(name)) {
+          return true;
+        } else {
+          return false;
+        }
       }
     });
     if (has_output) {
