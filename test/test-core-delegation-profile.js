@@ -232,6 +232,11 @@ describe('file-operation family (task 067 follow-up)', () => {
     assert.strictEqual(decide_at(write, 'build').family, 'write');
     assert.strictEqual(decide_at(write, 'research').allowed, false);
     assert.strictEqual(decide_at("echo a && cat > f <<'EOF'\nbody\nEOF", 'build').allowed, true);
+    assert.strictEqual(
+      decide_at("cat > a <<'X' && cat > b <<'Y'\nalpha\nX\nbeta\nY", 'build').family,
+      'write',
+      'two heredocs keep the marker order',
+    );
     assert.strictEqual(decide_at("bash <<'EOF'\nrm -rf /\nEOF", 'build').allowed, false, 'the body is code');
   });
 

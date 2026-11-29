@@ -284,18 +284,30 @@ describe('File-operation rules (task 067 follow-up)', () => {
   });
 
   it('keeps an unsafe heredoc opaque', () => {
-    // A shell, an interpreter or a database client runs the body, an
-    // unquoted marker expands it, and two heredocs on one line are not
-    // parsed (documented shortcut).
+    // A shell, an interpreter or a database client runs the body, and an
+    // unquoted marker expands it.
     for (const script of [
       "bash <<'EOF'\nrm -rf /\nEOF",
       "mysql <<'SQL'\nselect 1\nSQL",
       'cat > f <<EOF\nbody\nEOF',
       "cat > f <<'EOF'\nbody",
-      "cat > a <<'X' && cat > b <<'Y'\nbody\nX\nbody\nY",
+      // The second reader runs the second body as shell.
+      "cat > a <<'X' && bash <<'Y'\nbody\nX\nrm -rf /\nY",
     ]) {
       assert.strictEqual(core.classify_script(script, { cwd: CWD }).rule, 'opaque-parse', script.split('\n')[0]);
     }
+  });
+
+  it('reads the bodies of two heredocs in marker order', () => {
+    assert.deepStrictEqual(core.classify_script("cat > a <<'X' && cat > b <<'Y'\nalpha\nX\nbeta\nY", { cwd: CWD }), {
+      class: 'medium',
+      rule: 'medium-write',
+    });
+    // Both bodies are data: their text never ranks the script.
+    assert.strictEqual(
+      core.classify_script("cat > a <<'X' && cat > b <<'Y'\nrm -rf /\nX\nbody\nY", { cwd: CWD }).rule,
+      'medium-write',
+    );
   });
 });
 

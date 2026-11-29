@@ -478,13 +478,11 @@ function heredoc_markers(line: string): HeredocMarker[] {
 /**
  * Removes the heredoc bodies from a script before the class table reads it.
  *
- * Only one writer (`cat`, `tee`) with one quoted marker can own a heredoc.
- * Every other shape returns null, and the caller keeps the fail-closed
- * opaque verdict: a shell, an interpreter or a database client executes the
- * body instead of writing it.
- *
- * shortcut: two heredocs on one line stay opaque (valid shell, denied);
- * teach the parser a marker queue when a task needs it.
+ * Every marker on a line must name a writer (`cat`, `tee`) that reads data,
+ * and the bodies follow in marker order, as the shell reads them. Any other
+ * shape returns null, and the caller keeps the fail-closed opaque verdict: a
+ * shell, an interpreter or a database client executes the body instead of
+ * writing it.
  *
  * @param script - Command script to strip.
  * @returns The script without the bodies, or null for an unsafe heredoc.
@@ -501,30 +499,38 @@ export function strip_heredoc_bodies(script: string): string | null {
       index += 1;
       continue;
     }
-    const marker = markers[0] as HeredocMarker;
-    if (markers.length > 1 || line.includes('<<<') || !HEREDOC_SAFE_COMMANDS.has(heredoc_reader(line, marker.index))) {
+    if (
+      line.includes('<<<') ||
+      !markers.every((marker) => HEREDOC_SAFE_COMMANDS.has(heredoc_reader(line, marker.index)))
+    ) {
       return null;
     } else {
-      // One quoted marker for a writer — strip the marker and the body below.
+      // Quoted markers for writers — strip them and the bodies below.
     }
-    const is_dash = marker.text.startsWith('<<-');
-    kept.push(`${line.slice(0, marker.index)} ${line.slice(marker.index + marker.text.length)}`);
+    let cleaned = line;
+    for (const marker of [...markers].reverse()) {
+      cleaned = `${cleaned.slice(0, marker.index)} ${cleaned.slice(marker.index + marker.text.length)}`;
+    }
+    kept.push(cleaned);
     index += 1;
-    let closed = false;
-    while (index < lines.length) {
-      const body = lines[index] ?? '';
-      index += 1;
-      if ((is_dash ? body.replace(/^\t+/, '') : body).trimEnd() === marker.name) {
-        closed = true;
-        break;
-      } else {
-        // Body line — data for the writer, removed from the shell view.
+    for (const marker of markers) {
+      const is_dash = marker.text.startsWith('<<-');
+      let closed = false;
+      while (index < lines.length) {
+        const body = lines[index] ?? '';
+        index += 1;
+        if ((is_dash ? body.replace(/^\t+/, '') : body).trimEnd() === marker.name) {
+          closed = true;
+          break;
+        } else {
+          // Body line — data for the writer, removed from the shell view.
+        }
       }
-    }
-    if (!closed) {
-      return null;
-    } else {
-      // Body consumed — the next line is shell again.
+      if (!closed) {
+        return null;
+      } else {
+        // Body consumed — the next body or the next shell line follows.
+      }
     }
   }
   return kept.join('\n');
