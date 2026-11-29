@@ -202,17 +202,47 @@ describe('cd prefix rebases the scope', () => {
     assert.strictEqual(decide_at('cd pkg2 && mkdir x', 'research').allowed, false);
   });
 
-  it('accepts only the && separator', () => {
-    // With `;`, `||` or `|` the rest runs even when the cd fails, so the new
-    // directory is not trustworthy.
-    assert.strictEqual(decide_at('cd ..; cat notes.txt', 'build').allowed, false);
-    assert.strictEqual(decide_at('cd .. || cat notes.txt', 'build').allowed, false);
-    assert.strictEqual(decide_at('cd .. | cat', 'build').allowed, false);
+  it('decides every statement of a compound', () => {
+    // Only `&&` rebases. With `;`, `||` or `|` the next command may run in
+    // the original cwd, so each statement is judged there and on its own.
+    assert.strictEqual(decide_at('cd ..; cat notes.txt', 'build').allowed, true);
+    assert.strictEqual(decide_at('cd .. || cat notes.txt', 'build').allowed, true);
+    assert.strictEqual(decide_at('cd .. | cat', 'build').allowed, true);
+    assert.strictEqual(decide_at('cd ..; rm -rf .', 'build').family, 'destructive-broad');
+    assert.strictEqual(decide_at('git add -A && git commit -m x', 'build').family, 'vcs-history');
+    assert.strictEqual(decide_at('mkdir a && npm install x', 'build').family, 'install');
     assert.strictEqual(decide_at('cd .. && cd pkg2 && cat f', 'build').allowed, true, 'chained cds stay inside');
   });
 
   it('denies the cd prefix when no root is given', () => {
     assert.strictEqual(core.decide_child_command('cd .. && cat f', 'build', CWD).allowed, false);
+  });
+});
+
+describe('file-operation family (task 067 follow-up)', () => {
+  const CWD = '/work/repo';
+  const decide_at = (script, kind) => core.decide_child_command(script, kind, CWD, CWD);
+
+  it('accepts a quoted heredoc for a writer', () => {
+    const write = "cat > f <<'EOF'\nrm -rf /\nbody\nEOF";
+    assert.strictEqual(decide_at(write, 'build').family, 'write');
+    assert.strictEqual(decide_at(write, 'research').allowed, false);
+    assert.strictEqual(decide_at("echo a && cat > f <<'EOF'\nbody\nEOF", 'build').allowed, true);
+    assert.strictEqual(decide_at("bash <<'EOF'\nrm -rf /\nEOF", 'build').allowed, false, 'the body is code');
+  });
+
+  it('maps the new write commands to the write family', () => {
+    for (const script of ['rmdir d', 'unlink f', 'patch -p1 < x.diff', 'git apply x.diff']) {
+      assert.strictEqual(decide_at(script, 'build').family, 'write', script);
+      assert.strictEqual(decide_at(script, 'research').allowed, false, script);
+    }
+  });
+
+  it('maps stash to vcs-index so it pairs with stash pop', () => {
+    for (const script of ['git stash', 'git stash pop', 'git stash list']) {
+      assert.strictEqual(decide_at(script, 'build').family, 'vcs-index', script);
+      assert.strictEqual(decide_at(script, 'research').allowed, false, script);
+    }
   });
 });
 

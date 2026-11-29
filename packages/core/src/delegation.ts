@@ -4,7 +4,7 @@ import { derive_delegation_status } from './delegation-status';
 import type { DelegationKind } from './delegation-tags';
 import { strip_delegation_tags } from './delegation-tags';
 import { format_research_result, format_subtask_result } from './loop-feedback';
-import { classify_script, launcher_tail, split_statements } from './permission';
+import { classify_script, launcher_tail, split_statements, strip_heredoc_bodies } from './permission';
 import {
   cd_target_path,
   is_cd_inside_root,
@@ -380,10 +380,13 @@ export function decide_child_command(
   // A leading `cd <target> &&` rebases the rest of the script: the commands
   // after the `cd` start in the target directory, so the family table must
   // judge their paths from there. The root bounds the climb, so the child can
-  // go up until the root and no further.
-  const split = split_statements(trimmed);
+  // go up until the root and no further. A heredoc body is data for a writer,
+  // so the shell view drops it before any statement is read.
+  const shell_script = strip_heredoc_bodies(trimmed);
+  const effective = shell_script ?? trimmed;
+  const split = split_statements(effective);
   const first = split.parts[0] ?? '';
-  const rest = split.parts.length > 1 ? trimmed.slice(first.length).trimStart() : '';
+  const rest = split.parts.length > 1 ? effective.slice(first.length).trimStart() : '';
   if (root !== undefined && rest.startsWith('&&') && is_cd_script(first)) {
     const target = cd_target_path(first, cwd ?? '');
     if (target === null || !is_token_inside_cwd(target, root)) {
@@ -392,8 +395,23 @@ export function decide_child_command(
       // One recursive call per `cd` level; each call shortens the script.
       return decide_child_command(split.parts.slice(1).join(' && '), kind, target, root);
     }
+  } else if (shell_script !== null && split.parts.length > 1) {
+    // The family table reads the base command of the whole script, so a
+    // compound takes its family from the first statement (`git add -A &&
+    // git commit` read as `vcs-index`). Decide every statement instead.
+    let first_allowed: ChildDecision | null = null;
+    for (const part of split.parts) {
+      const decided = decide_child_command(part, kind, cwd, root);
+      if (!decided.allowed) {
+        return decided;
+      } else {
+        first_allowed ??= decided;
+      }
+    }
+    return first_allowed ?? { allowed: true, family: 'read', rule: 'low-read' };
   } else {
-    // No `cd` prefix — the plain `cd` branch and the family table follow.
+    // One statement (or an opaque heredoc) — the plain `cd` branch and the
+    // family table follow.
   }
   // A plain `cd` needs its own branch: the class table reads `cd` as
   // `medium-unknown` and would deny the case inside the root too.
@@ -404,10 +422,10 @@ export function decide_child_command(
   } else {
     // Not a plain `cd` — the family table decides below.
   }
-  const found = classify_script(script, cwd === undefined ? undefined : { cwd });
+  const found = classify_script(effective, cwd === undefined ? undefined : { cwd });
   if (found.rule === 'medium-outside-read' || found.rule === 'high-outside-write') {
     return { allowed: false, family: 'outside', rule: found.rule };
-  } else if (is_broad_destructive_script(script)) {
+  } else if (is_broad_destructive_script(effective)) {
     return { allowed: false, family: 'destructive-broad', rule: found.rule };
   } else if (found.rule === 'opaque-parse') {
     return { allowed: false, family: 'opaque', rule: found.rule };
@@ -418,7 +436,7 @@ export function decide_child_command(
   }
   // A launcher prefix hides the real command, so the family mapping
   // must see the tail (`env FOO=bar chown` runs `chown`).
-  const effective_script = launcher_tail(trimmed) ?? trimmed;
+  const effective_script = launcher_tail(effective) ?? effective;
   const words = child_statement_words(effective_script);
   const base = child_base_command(effective_script);
   let family: ChildFamily = 'unknown';
@@ -441,7 +459,8 @@ export function decide_child_command(
     family = 'write';
   } else if (found.rule === 'medium-vcs') {
     const sub = child_git_subcommand(words);
-    if (sub === 'add') {
+    if (sub === 'add' || sub === 'stash') {
+      // `stash` keeps the work, so it pairs with `stash pop` as undo/redo.
       family = 'vcs-index';
     } else if (sub === 'switch') {
       const args = words.slice(2).join(' ');

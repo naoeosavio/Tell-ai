@@ -117,9 +117,10 @@ hold:
   directory, and the check removes `.` and `..` segments.
 - The `cd` part must be one plain `cd` with one target. A target with `$`, `~`
   or `-`, a bare `cd` and an unbalanced quote never pass the gate.
-- Only `&&` connects the `cd` to the next command. With `;`, `||` or `|` the
-  next command runs even when the `cd` fails, so the new directory is not
-  reliable and the script denies.
+- Only `&&` rebases the rest. With `;`, `||` or `|` the next command can run in
+  the working directory, so its paths stay judged there. Every statement of a
+  compound is decided on its own, so a later destructive command still denies
+  the script (`cd ..; rm -rf .`).
 - Without a root, every `cd` denies, and the class table keeps reading `cd` as
   `medium-unknown` or `high-outside-write`. The parent gate passes no root.
 - The child host passes the same root to the class table: a `cd` inside the
@@ -135,6 +136,28 @@ The child gate does not replace the host approval. The child host passes the
 root to the class table, so a `cd` inside the root is medium and `-y` runs it.
 A `cd` above the root stays `high-outside-write`. The parent gate passes no
 root, so its class does not change.
+
+## File commands
+
+The child has no file tool. It uses shell commands, so the family table must
+name every common operation:
+
+| Operation | Command | Class | Build |
+|---|---|---|---|
+| list | `ls`, `find`, `tree` | low | allow |
+| create | `touch`, `mkdir -p` | medium | allow |
+| create with content | `printf ... > f`, `cat > f <<'EOF'` | medium | allow |
+| edit | `sed -i`, `patch` | medium | allow |
+| copy | `cp`, `cp -a` | medium | allow |
+| move or rename | `mv` | medium | allow |
+| delete a file | `rm f` | high | allow, named path |
+| delete a tree | `rm -r d` | high | allow, inside the root |
+| undo or redo | `git stash`, `git stash pop` | vcs-index | allow |
+
+A quoted heredoc (`cat > f <<'EOF'`) writes its body as data. Only `cat` and
+`tee` with one quoted marker keep the class of the writer. Any other reader
+(`bash`, `python`, `mysql`) or an unquoted marker keeps the opaque deny,
+because that body is code.
 
 ## Budget
 

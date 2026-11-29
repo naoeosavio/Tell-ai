@@ -404,6 +404,90 @@ export function split_statements(script: string): { parts: string[]; opaque: boo
   return { parts, opaque };
 }
 
+/** Commands whose standard input is literal data, never code (heredoc-safe). */
+const HEREDOC_SAFE_COMMANDS = new Set(['cat', 'tee']);
+
+/**
+ * Matches one quoted heredoc marker, for example `<<'EOF'`.
+ *
+ * A quoted marker turns off parameter and command expansion in the body, so
+ * the body is literal data. An unquoted marker does not match, so such a
+ * script keeps the opaque verdict.
+ */
+const HEREDOC_MARKER = /<<-?\s*(['"])([A-Za-z0-9_]+)\1/;
+
+/**
+ * Removes the heredoc bodies from a script before the class table reads it.
+ *
+ * Only one writer (`cat`, `tee`) with one quoted marker can own a heredoc.
+ * Every other shape returns null, and the caller keeps the fail-closed
+ * opaque verdict: a shell, an interpreter or a database client executes the
+ * body instead of writing it.
+ *
+ * @param script - Command script to strip.
+ * @returns The script without the bodies, or null for an unsafe heredoc.
+ */
+export function strip_heredoc_bodies(script: string): string | null {
+  const lines = script.replace(/\r\n/g, '\n').split('\n');
+  const kept: string[] = [];
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index] ?? '';
+    const match = HEREDOC_MARKER.exec(line);
+    if (match === null) {
+      kept.push(line);
+      index += 1;
+      continue;
+    } else if (
+      line.includes('<<<') ||
+      line.split('<<').length > 2 ||
+      !HEREDOC_SAFE_COMMANDS.has(heredoc_reader(line, match.index))
+    ) {
+      return null;
+    } else {
+      // One quoted marker for a writer — strip the marker and the body below.
+    }
+    const marker = match[2] ?? '';
+    const marker_text = match[0];
+    const is_dash = marker_text.startsWith('<<-');
+    kept.push(`${line.slice(0, match.index)} ${line.slice(match.index + marker_text.length)}`);
+    index += 1;
+    let closed = false;
+    while (index < lines.length) {
+      const body = lines[index] ?? '';
+      index += 1;
+      if ((is_dash ? body.replace(/^\t+/, '') : body).trimEnd() === marker) {
+        closed = true;
+        break;
+      } else {
+        // Body line — data for the writer, removed from the shell view.
+      }
+    }
+    if (!closed) {
+      return null;
+    } else {
+      // Body consumed — the next line is shell again.
+    }
+  }
+  return kept.join('\n');
+}
+
+/**
+ * Returns the base command that reads one heredoc.
+ *
+ * The reader is the last command before the marker on the same line, so
+ * `cd x && cat > f <<'EOF'` reads as `cat`. A quoted separator makes the
+ * split wrong and the caller fails closed.
+ *
+ * @param line - Line that holds the marker.
+ * @param at - Marker start offset in the line.
+ * @returns The lowercase base command, or empty when absent.
+ */
+function heredoc_reader(line: string, at: number): string {
+  const parts = line.slice(0, at).split(/&&|\|\||[;|]/);
+  return base_command_of(parts[parts.length - 1] ?? '');
+}
+
 /**
  * Extracts nested commands from substitutions.
  *
@@ -783,7 +867,10 @@ function is_low_read(statement: string, words: string[]): boolean {
  */
 function is_medium_write(statement: string, words: string[]): boolean {
   const base = base_command_of(statement);
-  if (['mkdir', 'touch', 'cp', 'mv', 'ln', 'tee', 'install'].includes(base)) {
+  if (['mkdir', 'touch', 'cp', 'mv', 'ln', 'tee', 'install', 'rmdir', 'unlink', 'patch'].includes(base)) {
+    return true;
+  }
+  if (base === 'git' && (words[1] ?? '').toLowerCase() === 'apply') {
     return true;
   }
   if (base === 'sed' && words.slice(1).some((word) => word === '-i' || word.startsWith('-i'))) {
@@ -1131,6 +1218,7 @@ function is_high_remote_install(statement: string, words: string[]): boolean {
 function is_high_system(statement: string): boolean {
   const base = base_command_of(statement);
   if (base === 'truncate') {
+    // Truncating a file destroys its content, so it is not a medium write.
     return true;
   } else {
     return /\bLD_PRELOAD\b/.test(statement);
@@ -1424,9 +1512,12 @@ function classify_script_depth(
   const cwd = options?.cwd;
   const strict = options?.strict ?? false;
   const root = options?.root;
+  // Heredoc bodies are data for a writer, not shell. A heredoc for any other
+  // command keeps the opaque verdict below, because that body is code.
+  const scanned = strip_heredoc_bodies(script) ?? script;
   // `${IFS}` is shell whitespace: normalize it before any check, or
   // `rm${IFS}-rf /` hides the destroy rule like a quote splice would.
-  const text = script.replace(/\$\{IFS\}|\$IFS(?![A-Za-z0-9_])/g, ' ');
+  const text = scanned.replace(/\$\{IFS\}|\$IFS(?![A-Za-z0-9_])/g, ' ');
   const trimmed = text.trim();
   if (trimmed === '') {
     return { class: 'medium', rule: 'medium-unknown' };

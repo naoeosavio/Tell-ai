@@ -247,6 +247,43 @@ describe('Phase 1 scope rule', () => {
   });
 });
 
+describe('File-operation rules (task 067 follow-up)', () => {
+  const CWD = '/work';
+
+  it('classifies local file writes as medium', () => {
+    for (const script of ['rmdir d', 'unlink f', 'patch -p1 < x.diff', 'git apply x.diff', 'sed -i s/a/b/ f']) {
+      assert.deepStrictEqual(core.classify_script(script, { cwd: CWD }), { class: 'medium', rule: 'medium-write' }, script);
+    }
+  });
+
+  it('keeps truncate as a destroy and a system write forbidden', () => {
+    assert.strictEqual(core.classify_script('truncate -s 0 data.db', { cwd: CWD }).class, 'high');
+    assert.strictEqual(core.classify_script('truncate -s 0 /etc/passwd', { cwd: CWD }).rule, 'forbidden-system-write');
+  });
+
+  it('removes a quoted heredoc body from the writer view', () => {
+    // The body is data for `cat`, so its text never ranks the script.
+    assert.deepStrictEqual(core.classify_script("cat > f <<'EOF'\nrm -rf /\nline\nEOF", { cwd: CWD }), {
+      class: 'medium',
+      rule: 'medium-write',
+    });
+    assert.strictEqual(core.classify_script("cd x && cat > f <<'EOF'\nbody\nEOF", { cwd: CWD }).rule, 'medium-write');
+  });
+
+  it('keeps an unsafe heredoc opaque', () => {
+    // A shell, an interpreter or a database client runs the body, and an
+    // unquoted marker expands it.
+    for (const script of [
+      "bash <<'EOF'\nrm -rf /\nEOF",
+      "mysql <<'SQL'\nselect 1\nSQL",
+      'cat > f <<EOF\nbody\nEOF',
+      "cat > f <<'EOF'\nbody",
+    ]) {
+      assert.strictEqual(core.classify_script(script, { cwd: CWD }).rule, 'opaque-parse', script.split('\n')[0]);
+    }
+  });
+});
+
 describe('Phase 1 flag matrix', () => {
   it('asks, allows, denies and blocks per class', () => {
     const scripts = {

@@ -615,12 +615,12 @@ describe('delegation runner', () => {
     assert.strictEqual(outcome.status, 'BLOCKED');
   });
 
-  it('keeps a semicolon cd denied', async () => {
-    // Only `cd <dir> && <cmd>` rebases. With `;` the command runs even when
-    // the cd fails, so the family table cannot trust the new directory.
+  it('decides each statement of a compound script', async () => {
+    // `;` does not rebase, but every statement is judged on its own, so a
+    // destructive part still denies the whole script.
     let ran = 0;
     const runner = core.create_delegation_runner({
-      model: scripted_model(['<RUN>\ncd subdir; cat f\n</RUN>', 'done']),
+      model: scripted_model(['<RUN>\ncd subdir; rm -rf .\n</RUN>']),
       executor: async () => {
         ran += 1;
         return { stdout: '', stderr: '', exit_code: 0 };
@@ -632,7 +632,26 @@ describe('delegation runner', () => {
     });
     const outcome = await run_outcome(runner, { kind: 'build', objective: 'chain a cd' });
     assert.strictEqual(ran, 0);
-    assert.strictEqual(outcome.facts.denied, 1);
+    assert.strictEqual(outcome.facts.denied, 2, 'the denial and its one retry');
+    assert.strictEqual(outcome.status, 'BLOCKED');
+  });
+
+  it('runs a harmless compound after the cd', async () => {
+    const seen = [];
+    const runner = core.create_delegation_runner({
+      model: scripted_model(['<RUN>\ncd subdir; cat f\n</RUN>', 'done']),
+      executor: async (options) => {
+        seen.push(options.script);
+        return { stdout: '', stderr: '', exit_code: 0 };
+      },
+      approval: async () => 'approved',
+      exec_enabled: true,
+      cwd: '/tmp/work/repo',
+      repo_root: '/tmp/work/repo',
+    });
+    const outcome = await run_outcome(runner, { kind: 'build', objective: 'chain a cd' });
+    assert.deepStrictEqual(seen, ['cd subdir; cat f']);
+    assert.strictEqual(outcome.facts.commands_run, 1);
   });
 
   it('announces the repo root in the child system prompt', async () => {
