@@ -416,6 +416,65 @@ const HEREDOC_SAFE_COMMANDS = new Set(['cat', 'tee']);
  */
 const HEREDOC_MARKER = /<<-?\s*(['"])([A-Za-z0-9_]+)\1/;
 
+/** One heredoc marker that is not inside a quoted string. */
+type HeredocMarker = {
+  /** Offset of `<<` in the line. */
+  index: number;
+  /** Marker text, for example `<<'EOF'`. */
+  text: string;
+  /** Delimiter word, for example `EOF`. */
+  name: string;
+};
+
+/**
+ * Reports whether an offset sits inside a quoted string.
+ *
+ * A marker inside quotes is text for the command (`echo "<<'EOF'"`), not a
+ * heredoc. A backslash escape is skipped, which fails closed on odd quotes.
+ *
+ * @param line - Line to scan.
+ * @param at - Offset to test.
+ * @returns True when the offset is inside a single or double quote.
+ */
+function is_inside_quotes(line: string, at: number): boolean {
+  let single = false;
+  let double = false;
+  for (let position = 0; position < at; position++) {
+    const char = line[position] ?? '';
+    if (char === '\\') {
+      position += 1;
+    } else if (char === "'" && !double) {
+      single = !single;
+    } else if (char === '"' && !single) {
+      double = !double;
+    } else {
+      // An ordinary character — the quote state does not change.
+    }
+  }
+  return single || double;
+}
+
+/**
+ * Returns the heredoc markers of one line that are not inside quotes.
+ *
+ * @param line - Line to scan.
+ * @returns The markers in order (empty when the line has none).
+ */
+function heredoc_markers(line: string): HeredocMarker[] {
+  const markers: HeredocMarker[] = [];
+  const scan = new RegExp(HEREDOC_MARKER.source, 'g');
+  let match = scan.exec(line);
+  while (match !== null) {
+    if (!is_inside_quotes(line, match.index)) {
+      markers.push({ index: match.index, text: match[0], name: match[2] ?? '' });
+    } else {
+      // A quoted marker is text for the command, not a heredoc.
+    }
+    match = scan.exec(line);
+  }
+  return markers;
+}
+
 /**
  * Removes the heredoc bodies from a script before the class table reads it.
  *
@@ -423,6 +482,9 @@ const HEREDOC_MARKER = /<<-?\s*(['"])([A-Za-z0-9_]+)\1/;
  * Every other shape returns null, and the caller keeps the fail-closed
  * opaque verdict: a shell, an interpreter or a database client executes the
  * body instead of writing it.
+ *
+ * shortcut: two heredocs on one line stay opaque (valid shell, denied);
+ * teach the parser a marker queue when a task needs it.
  *
  * @param script - Command script to strip.
  * @returns The script without the bodies, or null for an unsafe heredoc.
@@ -433,30 +495,26 @@ export function strip_heredoc_bodies(script: string): string | null {
   let index = 0;
   while (index < lines.length) {
     const line = lines[index] ?? '';
-    const match = HEREDOC_MARKER.exec(line);
-    if (match === null) {
+    const markers = heredoc_markers(line);
+    if (markers.length === 0) {
       kept.push(line);
       index += 1;
       continue;
-    } else if (
-      line.includes('<<<') ||
-      line.split('<<').length > 2 ||
-      !HEREDOC_SAFE_COMMANDS.has(heredoc_reader(line, match.index))
-    ) {
+    }
+    const marker = markers[0] as HeredocMarker;
+    if (markers.length > 1 || line.includes('<<<') || !HEREDOC_SAFE_COMMANDS.has(heredoc_reader(line, marker.index))) {
       return null;
     } else {
       // One quoted marker for a writer — strip the marker and the body below.
     }
-    const marker = match[2] ?? '';
-    const marker_text = match[0];
-    const is_dash = marker_text.startsWith('<<-');
-    kept.push(`${line.slice(0, match.index)} ${line.slice(match.index + marker_text.length)}`);
+    const is_dash = marker.text.startsWith('<<-');
+    kept.push(`${line.slice(0, marker.index)} ${line.slice(marker.index + marker.text.length)}`);
     index += 1;
     let closed = false;
     while (index < lines.length) {
       const body = lines[index] ?? '';
       index += 1;
-      if ((is_dash ? body.replace(/^\t+/, '') : body).trimEnd() === marker) {
+      if ((is_dash ? body.replace(/^\t+/, '') : body).trimEnd() === marker.name) {
         closed = true;
         break;
       } else {

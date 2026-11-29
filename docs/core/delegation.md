@@ -157,7 +157,8 @@ name every common operation:
 A quoted heredoc (`cat > f <<'EOF'`) writes its body as data. Only `cat` and
 `tee` with one quoted marker keep the class of the writer. Any other reader
 (`bash`, `python`, `mysql`) or an unquoted marker keeps the opaque deny,
-because that body is code.
+because that body is code. A marker between quotes (`echo "cat <<'EOF'"`) is
+text, not a heredoc. Two heredocs on one line stay opaque.
 
 ## Budget
 

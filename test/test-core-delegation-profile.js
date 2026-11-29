@@ -210,6 +210,10 @@ describe('cd prefix rebases the scope', () => {
     assert.strictEqual(decide_at('cd .. | cat', 'build').allowed, true);
     assert.strictEqual(decide_at('cd ..; rm -rf .', 'build').family, 'destructive-broad');
     assert.strictEqual(decide_at('git add -A && git commit -m x', 'build').family, 'vcs-history');
+    // A quoted marker is text, so the compound still gets per-statement
+    // decisions. Discovery (task 067): the strip returned null here and the
+    // family fell back to `git add`, so the commit passed.
+    assert.strictEqual(decide_at('git add -A && git commit -m "use <<\'EOF\'"', 'build').family, 'vcs-history');
     assert.strictEqual(decide_at('mkdir a && npm install x', 'build').family, 'install');
     assert.strictEqual(decide_at('cd .. && cd pkg2 && cat f', 'build').allowed, true, 'chained cds stay inside');
   });

@@ -268,16 +268,31 @@ describe('File-operation rules (task 067 follow-up)', () => {
       rule: 'medium-write',
     });
     assert.strictEqual(core.classify_script("cd x && cat > f <<'EOF'\nbody\nEOF", { cwd: CWD }).rule, 'medium-write');
+    assert.strictEqual(
+      core.classify_script("cat > f <<'EOF' # note \"<<X\"\nbody\nEOF", { cwd: CWD }).rule,
+      'medium-write',
+      'a quoted marker in the same line is text, not a second heredoc',
+    );
+  });
+
+  it('treats a quoted marker as text, not as a heredoc', () => {
+    // Discovery (task 067): the strip returned null for these lines, which
+    // disabled the per-statement decision and let a compound pass.
+    assert.strictEqual(core.classify_script("echo \"use cat <<'EOF'\"", { cwd: CWD }).rule, 'low-read');
+    assert.strictEqual(core.classify_script("grep -rn \"<<'EOF'\" .", { cwd: CWD }).rule, 'low-read');
+    assert.strictEqual(core.classify_script('git add -A && git commit -m "use <<\'EOF\'"', { cwd: CWD }).rule, 'medium-vcs');
   });
 
   it('keeps an unsafe heredoc opaque', () => {
-    // A shell, an interpreter or a database client runs the body, and an
-    // unquoted marker expands it.
+    // A shell, an interpreter or a database client runs the body, an
+    // unquoted marker expands it, and two heredocs on one line are not
+    // parsed (documented shortcut).
     for (const script of [
       "bash <<'EOF'\nrm -rf /\nEOF",
       "mysql <<'SQL'\nselect 1\nSQL",
       'cat > f <<EOF\nbody\nEOF',
       "cat > f <<'EOF'\nbody",
+      "cat > a <<'X' && cat > b <<'Y'\nbody\nX\nbody\nY",
     ]) {
       assert.strictEqual(core.classify_script(script, { cwd: CWD }).rule, 'opaque-parse', script.split('\n')[0]);
     }
