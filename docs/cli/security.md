@@ -144,7 +144,7 @@ Three rules shape the table. `chmod -R` inside the workspace counts as `write`, 
 
 The table decides every statement of a compound script. `git add -A && git commit` denies as `vcs-history`, even though `git add` alone is `vcs-index`. Before, the family came from the first statement only.
 
-A quoted heredoc (`cat > f <<'EOF'`) writes its body as data. Only `cat` and `tee` with one quoted marker keep the class of the writer. Any other reader (`bash`, `python`, `mysql`) or an unquoted marker keeps the opaque deny, because that body is code.
+A quoted heredoc (`cat > f <<'EOF'`) writes its body as data. Only `cat` and `tee` with one quoted marker keep the class of the writer. Any other reader (`bash`, `python`, `mysql`) or an unquoted marker keeps the opaque deny, because that body is code. A marker between quotes is text, not a heredoc. Two heredocs on one line stay opaque.
 
 The scope check reuses the permission table (`medium-outside-read`, `high-outside-write`). `/tmp` counts as inside. No `cwd` means no scope check.
 
