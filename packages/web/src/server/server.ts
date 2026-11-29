@@ -132,6 +132,9 @@ if (!fs.existsSync(cliArgs.cwd) || !fs.statSync(cliArgs.cwd).isDirectory()) {
   process.exit(1);
 }
 const CWD = fs.realpathSync(cliArgs.cwd);
+// The child gate gets one root: a `cd` inside it is medium, so the delegated
+// child can use it. Parent routes keep their class and pass no root.
+const REPO_ROOT = find_repo_root(CWD);
 const ENV_PATH = path.join(CWD, '.env');
 if (process.env['TELL_TRUST_WORKSPACE_ENV'] === 'true') {
   try {
@@ -1227,7 +1230,7 @@ app.post('/api/delegate', async (req, res) => {
       approval: async (request) => {
         if (token.cancelled) {
           return 'denied';
-        } else if (is_web_blocked_script(request.script, CWD)) {
+        } else if (is_web_blocked_script(request.script, CWD, REPO_ROOT)) {
           return 'denied';
         } else {
           return approvals.approval(request);
@@ -1804,7 +1807,7 @@ function new_web_runner(modelSpec: string, cancellation?: CancellationToken, run
       no_exec: NO_EXEC,
       require_approval: REQUIRE_APPROVAL,
       auto_execute: AUTO_EXECUTE,
-      permission_class: classify_web_script(request.script, CWD),
+      permission_class: classify_web_script(request.script, CWD, REPO_ROOT),
     });
     if (gate.action === 'deny') {
       return 'denied';
@@ -2382,7 +2385,7 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
       }
       dropContinuationIfTerminal(runId, snapshot);
       return res.status(403).json({ error: 'disabled', run: snapshot });
-    } else if (is_web_blocked_script(script.replace(/^\[sub-tarefa\] /, ''), CWD) && !REQUIRE_APPROVAL) {
+    } else if (is_web_blocked_script(script.replace(/^\[sub-tarefa\] /, ''), CWD, REPO_ROOT) && !REQUIRE_APPROVAL) {
       const snapshot = chainStore.finishConfirm(runId, decisionId, {
         type: 'denied',
         script,

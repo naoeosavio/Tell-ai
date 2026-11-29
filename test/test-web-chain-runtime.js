@@ -269,6 +269,16 @@ describe('web chain runtime', () => {
     assert.strictEqual(chain.is_web_blocked_script('mkdir /tmp/x', '/work'), false);
   });
 
+  it('the child root turns a cd inside it into medium', () => {
+    const cwd = '/work/repo/packages/cli';
+    const root = '/work/repo';
+    assert.strictEqual(chain.classify_web_script('cd ../.. && cat f', cwd, root), 'medium');
+    assert.strictEqual(chain.is_web_blocked_script('cd ../.. && cat f', cwd, root), false);
+    assert.strictEqual(chain.is_web_blocked_script('cd ../.. && cat f', cwd), true, 'the parent keeps the class');
+    assert.strictEqual(chain.is_web_blocked_script('cd ../../.. && cat f', cwd, root), true);
+    assert.strictEqual(chain.is_web_blocked_script('cd ../.. && cat .env', cwd, root), true);
+  });
+
   it('gate parks a high script and denies a forbidden script end to end', () => {
     const high = 'truncate -s 0 probe.db';
     assert.strictEqual(chain.classify_web_script(high, '/work'), 'high');

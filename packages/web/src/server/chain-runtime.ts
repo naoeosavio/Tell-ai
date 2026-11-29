@@ -164,10 +164,11 @@ export function decide_chain_gate(input: ChainGateInput): ChainGateDecision {
  *
  * @param script - Command script to classify.
  * @param cwd - Server working directory.
+ * @param root - Repository root for a `cd` (child routes only; absent keeps the scope class).
  * @returns The graded class.
  */
-export function classify_web_script(script: string, cwd: string): PermissionClass {
-  return classify_script(script, { cwd, strict: true }).class;
+export function classify_web_script(script: string, cwd: string, root?: string): PermissionClass {
+  return classify_script(script, { cwd, strict: true, ...(root !== undefined ? { root } : {}) }).class;
 }
 
 /**
@@ -181,10 +182,11 @@ export function classify_web_script(script: string, cwd: string): PermissionClas
  *
  * @param script - Command script to test.
  * @param cwd - Server working directory.
+ * @param root - Repository root for a `cd` (child routes only).
  * @returns True for high and forbidden scripts.
  */
-export function is_web_blocked_script(script: string, cwd: string): boolean {
-  const found = classify_web_script(script, cwd);
+export function is_web_blocked_script(script: string, cwd: string, root?: string): boolean {
+  const found = classify_web_script(script, cwd, root);
   if (found === 'high' || found === 'forbidden') {
     return true;
   } else {
