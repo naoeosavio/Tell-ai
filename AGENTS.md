@@ -83,7 +83,7 @@ Single-file Node entry point for the `tell` binary (CJS bundle, `#!/usr/bin/env 
 - Reads piped stdin (30s timeout, `-i` flag)
 - Expands `@path` mentions in the prompt (`src/mentions.ts`): files inline as `File:` blocks (64 KB cap), directories as 3-level trees; missing/binary targets warn and pass through; outside-cwd reads need confirmation even with `-y`
 - Extracts `<RUN>...</RUN>` tags from AI responses and prompts before executing commands
-- `--stream` prints the answer token by token as generated (each `--chain` round streams too; the full response is still accumulated, so log/context/`<RUN>` extraction stay identical to the non-stream path)
+- `--stream` prints the answer token by token as generated (each `--chain` round streams too; the full response is still accumulated, so log/context/`<RUN>` extraction stay identical to the non-stream path). In chain/task mode each round waits for its end: narration prints on stderr, one line per paragraph cut to the terminal width, and the answer prints on stdout; `--tags` keeps the live stream
 - `--think` prints the model reasoning dimmed on stderr, with or without `--stream` (without streaming, it appears once the response arrives); reasoning never reaches stdout or the saved context
 - `--chain` iterates up to 8 steps, feeding command outputs back to the model
 - `-c` persists the default per-directory+model context (SHA-256 hash, `~/.ai/tell_context/`)

@@ -252,6 +252,11 @@ tell --stream --think "why does this race condition happen?"
 `--stream` (without streaming, it is printed once the response arrives). Without
 it, a live `Thinking...` indicator shows until the first answer token.
 
+In chain/task mode, `--stream` shows each round when it ends: the narration
+prints on stderr, one line per paragraph cut to the terminal width, and the
+answer prints on stdout. `tell … > answer.txt` keeps only the answer, and
+`--tags` keeps the live raw stream.
+
 By default the live output is quiet: `<RUN>`/`<DELEGATE>`/`<SUBTASK>` blocks,
 executed-command output and the child's activity/result are hidden. A delegated
 child keeps one live line (`⋮ research — <objective>`) and leaves one summary

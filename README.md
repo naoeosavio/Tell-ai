@@ -146,7 +146,7 @@ Security Tests
 Run the prompt-injection and command-execution safety checks with:
 
 ```bash
-npm run test:security
+npm run test
 ```
 
 License
