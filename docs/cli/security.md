@@ -126,10 +126,10 @@ Research allows `read` only. Build allows `read`, `write`, `destructive` (named 
 |---|---|---|---|
 | read | allow | allow | `cat`, `ls`, `git log`, `git status`, `docker ps`, `npm ls` |
 | read, plain `cd` inside the root | allow | allow | `cd ../..`, `cd packages/core` |
-| write | deny | allow | `mkdir`, `touch`, `rm -rf dist`, `chmod -R src` |
+| write | deny | allow | `mkdir`, `touch`, `cp`, `mv`, `sed -i`, `patch`, `rm -rf dist`, `chmod -R src` |
 | destructive, named path | deny | allow | `rm -rf src`, `find src -delete` |
 | destructive, broad | deny | deny | `rm -rf .`, `..`, `*`, `~`, `/`, `dist/*`, `find . -delete` |
-| vcs-index | deny | allow | `git add`, `git switch -c` |
+| vcs-index | deny | allow | `git add`, `git switch -c`, `git stash` |
 | vcs-history | deny | deny | `git commit`, `git switch` without `-c`, `merge`, `stash` |
 | vcs-remote | deny | deny | `push`, `fetch`, `pull`, `clone` (even read-form `git fetch`) |
 | install | deny | deny | `npm install`, `pip install`, `cargo add`, `npm publish` |
@@ -141,6 +141,10 @@ Research allows `read` only. Build allows `read`, `write`, `destructive` (named 
 | opaque, unknown | deny | deny | unterminated quote, `./scripts/deploy.sh`, clean `node -e` |
 
 Three rules shape the table. `chmod -R` inside the workspace counts as `write`, so `chmod -R src` passes in build. `chown` counts as `privilege` with or without `-R`, so `chown root f` denies in build. A launcher prefix never hides the real command: `env FOO=bar rm -rf .` denies as `destructive-broad`, and `env FOO=bar chown root f` denies as `privilege`.
+
+The table decides every statement of a compound script. `git add -A && git commit` denies as `vcs-history`, even though `git add` alone is `vcs-index`. Before, the family came from the first statement only.
+
+A quoted heredoc (`cat > f <<'EOF'`) writes its body as data. Only `cat` and `tee` with one quoted marker keep the class of the writer. Any other reader (`bash`, `python`, `mysql`) or an unquoted marker keeps the opaque deny, because that body is code.
 
 The scope check reuses the permission table (`medium-outside-read`, `high-outside-write`). `/tmp` counts as inside. No `cwd` means no scope check.
 
