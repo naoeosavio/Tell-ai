@@ -342,6 +342,269 @@ const AWK_WRITE_COMMAND = />|\||@|\bsystem\b|\bgetline\b/;
 const SCRIPT_PROGRAM_FLAG = new Set(['-e', '--expression']);
 const SCRIPT_VALUE_FLAG = new Set(['-F', '--field-separator', '-v', '--assign']);
 
+/** gawk flags that load code or write a file, attached or separate. */
+const AWK_UNSAFE_FLAG = [
+  '-l',
+  '--load',
+  '--include',
+  '-d',
+  '--dump-variables',
+  '-p',
+  '--profile',
+  '-o',
+  '--pretty-print',
+  '-W',
+  '--trace',
+];
+
+/**
+ * Splits a long option into its name and `=` value.
+ *
+ * @param text - Raw word text.
+ * @returns The name before `=` plus the value after it.
+ */
+function split_long_option(text: string): { name: string; value: string | null } {
+  const at = text.indexOf('=');
+  if (at === -1) {
+    return { name: text, value: null };
+  } else {
+    return { name: text.slice(0, at), value: text.slice(at + 1) };
+  }
+}
+
+/**
+ * Tests whether a word is a prefix abbreviation of a long option.
+ *
+ * `getopt_long` accepts any unambiguous prefix, so `--exp` counts as
+ * `--expression` and `--prof` counts as `--profile`. The check is
+ * fail-closed: a short prefix like `--e` still counts.
+ *
+ * @param full - Full long option (`--expression`).
+ * @param name - Option name without its `=` value.
+ * @returns True when the name abbreviates the full option.
+ */
+function is_long_abbrev(full: string, name: string): boolean {
+  if (name.length < 3 || !name.startsWith('--')) {
+    return false;
+  } else {
+    return full.startsWith(name);
+  }
+}
+
+/**
+ * Tests whether a word selects a `sed` inline program.
+ *
+ * Covers `-e`, `--expression` and unambiguous `--exp*` prefixes with a
+ * separate argument.
+ *
+ * @param text - Raw word text.
+ * @returns True for a separate-arg program flag.
+ */
+function is_sed_expression_flag(text: string): boolean {
+  if (text === '-e' || text === '--expression') {
+    return true;
+  } else if (!text.startsWith('--') || text.includes('=')) {
+    return false;
+  } else {
+    return is_long_abbrev('--expression', text);
+  }
+}
+
+/**
+ * Returns the inline program of a `=`-attached expression option.
+ *
+ * Covers `-eprog`, `--expression=prog` and `--exp=prog`.
+ *
+ * @param base - Base command.
+ * @param text - Raw word text.
+ * @returns The program text, or null when the word carries none.
+ */
+function attached_program_value(base: string, text: string): string | null {
+  if (text.startsWith('-e') && !text.startsWith('--') && text.length > 2) {
+    return text.slice(2);
+  } else if (!text.startsWith('--') || !text.includes('=')) {
+    return null;
+  } else {
+    const { name, value } = split_long_option(text);
+    if (value === null) {
+      return null;
+    } else if (base === 'sed' && is_long_abbrev('--expression', name)) {
+      return value;
+    } else if (base === 'awk' && (is_long_abbrev('--source', name) || name === '--source')) {
+      return value;
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Tests whether a word selects a program file (`sed -f`, `awk -f`).
+ *
+ * Covers `-f`, `--file` and `--fi*` prefixes, with a separate argument or
+ * attached (`-fprog`, `--file=prog`). A bare `--f` is ambiguous
+ * (`--file` vs `--follow-symlinks`) and fails closed as a file.
+ *
+ * @param text - Raw word text.
+ * @returns True for a separate-arg file flag.
+ */
+function is_file_flag(text: string): boolean {
+  if (text === '-f' || text === '--file') {
+    return true;
+  } else if (text.startsWith('-f') && !text.startsWith('--') && text.length > 2) {
+    return false;
+  } else if (!text.startsWith('--') || text.includes('=')) {
+    return false;
+  } else if (text.startsWith('--fol')) {
+    return false;
+  } else if (text === '--f' || is_long_abbrev('--file', text)) {
+    return true;
+  } else {
+    return false;
+  }
+}
+
+/**
+ * Tests whether a word carries its program file attached.
+ *
+ * Covers `-fprog`, `--file=prog`, `--fi=prog` and the awk
+ * `--field-separator` lookalike is excluded via `--fol` above; `--fie*`
+ * (field) is not a file.
+ *
+ * @param text - Raw word text.
+ * @returns True when the file rides in the same word.
+ */
+function has_attached_file(text: string): boolean {
+  if (text.startsWith('-f') && !text.startsWith('--') && text.length > 2) {
+    return true;
+  } else if (!text.startsWith('--') || !text.includes('=')) {
+    return false;
+  } else {
+    const { name } = split_long_option(text);
+    if (name.startsWith('--fie')) {
+      return false;
+    } else if (name === '--f' || is_long_abbrev('--file', name)) {
+      return true;
+    } else {
+      return false;
+    }
+  }
+}
+
+/**
+ * Tests whether a word requests in-place editing (`sed -i`).
+ *
+ * Covers `-i`, `-i.bak`, `--in-place`, `--in-place=.bak` and `--in*`
+ * abbreviations.
+ *
+ * @param text - Raw word text.
+ * @returns True for an in-place flag.
+ */
+function is_in_place_flag(text: string): boolean {
+  if (text.startsWith('-i') && !text.startsWith('--')) {
+    return true;
+  } else {
+    const { name } = split_long_option(text);
+    if (name === '--in-place' || is_long_abbrev('--in-place', name)) {
+      return true;
+    } else {
+      return false;
+    }
+  }
+}
+
+/**
+ * Tests whether a word is an unsafe `awk` loader/writer flag.
+ *
+ * Covers the exact flags plus `=` forms and unambiguous prefixes:
+ * `--incl*`/`--load*`/`--dump*`/`--pretty*`/`--prof*`/`--tra*`. A bare
+ * `--l`, `--d`, `--p` or `--pr` is ambiguous and fails closed.
+ *
+ * @param text - Raw word text.
+ * @returns True for a code-load or file-write flag.
+ */
+function is_awk_unsafe_flag(text: string): boolean {
+  for (const flag of AWK_UNSAFE_FLAG) {
+    if (text === flag || text.startsWith(`${flag}=`)) {
+      return true;
+    } else if (flag.length === 2 && text.startsWith(flag) && !text.startsWith('--')) {
+      return true;
+    } else {
+      // Exact, `=` or short-attached form — keep checking prefixes below.
+    }
+  }
+  if (!text.startsWith('--')) {
+    return false;
+  } else {
+    const { name } = split_long_option(text);
+    if (name === '--l' || is_long_abbrev('--load', name)) {
+      return true;
+    } else if (name === '--i' || is_long_abbrev('--include', name)) {
+      return true;
+    } else if (name === '--d' || is_long_abbrev('--dump-variables', name)) {
+      return true;
+    } else if (name === '--p' || is_long_abbrev('--profile', name)) {
+      return true;
+    } else if (name === '--o' || is_long_abbrev('--pretty-print', name)) {
+      return true;
+    } else if (name === '--pr' || name.startsWith('--pre') || name.startsWith('--pro')) {
+      return true;
+    } else if (name === '--t' || name === '--tr' || name === '--tra' || is_long_abbrev('--trace', name)) {
+      return true;
+    } else {
+      return false;
+    }
+  }
+}
+
+/**
+ * Tests whether a word is an `awk` program flag with a separate argument.
+ *
+ * Covers `-e`, `--source` and `--so*` abbreviations.
+ *
+ * @param text - Raw word text.
+ * @returns True for a separate-arg program flag.
+ */
+function is_awk_source_flag(text: string): boolean {
+  if (text === '-e' || text === '--source') {
+    return true;
+  } else if (!text.startsWith('--') || text.includes('=')) {
+    return false;
+  } else if (text.startsWith('--sa')) {
+    return false;
+  } else {
+    return is_long_abbrev('--source', text);
+  }
+}
+
+/**
+ * Tests whether a word selects a `sort` output file.
+ *
+ * Covers `-o out`, `-oout`, `-ro out` bundling and `--output`,
+ * `--out=out`, `--o=out` abbreviations.
+ *
+ * @param text - Raw word text.
+ * @returns True for an output flag.
+ */
+function is_sort_output_flag(text: string): boolean {
+  if (text === '-o' || text === '--output') {
+    return true;
+  } else if (text.startsWith('-o') && !text.startsWith('--')) {
+    return true;
+  } else if (/^-[^-]*o/.test(text) && !text.startsWith('--')) {
+    return true;
+  } else if (!text.startsWith('--')) {
+    return false;
+  } else {
+    const { name } = split_long_option(text);
+    if (name === '--output' || is_long_abbrev('--output', name)) {
+      return true;
+    } else {
+      return false;
+    }
+  }
+}
+
 /**
  * Scans sed program text up to the closing delimiter.
  *
@@ -456,21 +719,35 @@ function script_programs(base: string, words: WordSpan[]): ScriptPrograms | null
     const next = words[index + 1];
     if (word.text === '--') {
       break;
-    } else if (word.text.startsWith('-i') || word.text.startsWith('--in-place')) {
-      // `-i`, `-i.bak`, `--in-place=.bak`: the command rewrites the file.
+    } else if (base === 'sed' && is_in_place_flag(word.text)) {
+      // `-i`, `-i.bak`, `--in-place=.bak`, `--in*`: rewrites the file.
       is_read = false;
       index += 1;
-    } else if (word.text === '--file' || word.text === '-f') {
+    } else if (base === 'awk' && word.text.startsWith('-i') && !word.text.startsWith('--')) {
+      // `gawk -i` includes source code, like `--include`.
+      is_safe = false;
+      is_read = false;
+      index += 1;
+    } else if (is_file_flag(word.text)) {
       // The program lives in a file: this check cannot read it.
       is_safe = false;
       is_read = false;
       index += 2;
-    } else if (base === 'awk' && (word.text === '-l' || word.text === '--load')) {
-      // A gawk extension is code from a shared library.
+    } else if (has_attached_file(word.text)) {
+      // `-fprog`, `--file=prog`, `--fi=prog`: same file in one word.
       is_safe = false;
       is_read = false;
-      index += 2;
-    } else if (SCRIPT_PROGRAM_FLAG.has(word.text)) {
+      index += 1;
+    } else if (base === 'awk' && is_awk_unsafe_flag(word.text)) {
+      // gawk loads code (`-l`) or writes a file (`-d`, `-p`, `-o`).
+      is_safe = false;
+      is_read = false;
+      index += 1;
+    } else if (
+      SCRIPT_PROGRAM_FLAG.has(word.text) ||
+      is_sed_expression_flag(word.text) ||
+      is_awk_source_flag(word.text)
+    ) {
       if (next === undefined) {
         return found ? { spans, is_safe, is_read: false } : null;
       } else {
@@ -481,10 +758,11 @@ function script_programs(base: string, words: WordSpan[]): ScriptPrograms | null
         found = true;
         index += 2;
       }
-    } else if (base === 'sed' && word.text.startsWith('-e') && word.text.length > 2) {
-      // `-e'prog'` keeps the flag and the program in one word.
+    } else if (attached_program_value(base, word.text) !== null) {
+      // `-e'prog'`, `--expression=prog`, `--source=prog` in one word.
+      const program = attached_program_value(base, word.text) ?? '';
       spans.push(word);
-      const safe = is_read_program(base, word.text.slice(2));
+      const safe = is_read_program(base, program);
       is_safe = is_safe && safe;
       is_read = is_read && safe;
       found = true;
@@ -492,6 +770,8 @@ function script_programs(base: string, words: WordSpan[]): ScriptPrograms | null
     } else if (SCRIPT_VALUE_FLAG.has(word.text)) {
       if (next !== undefined) {
         spans.push(next);
+      } else {
+        // No value word — nothing to skip.
       }
       index += 2;
     } else if (word.text.startsWith('-')) {
@@ -1129,10 +1409,10 @@ function is_low_read(statement: string, words: string[]): boolean {
     return true;
   }
   if (base === 'find') {
-    return !/\s-(delete|exec|execdir|ok|fprint|fls)\b/.test(` ${statement} `);
+    return !/\s-(delete|execdir|exec|okdir|ok|fprintf|fprint|fls)\b/.test(` ${statement} `);
   }
   if (base === 'sort') {
-    return !words.some((word) => word === '-o' || word.startsWith('--output'));
+    return !words.some((word) => is_sort_output_flag(word));
   }
   if (base === 'git') {
     const sub = (words[1] ?? '').replace(/^-+/, '').toLowerCase();
@@ -1180,16 +1460,13 @@ function is_medium_write(statement: string, words: string[]): boolean {
   if (base === 'git' && (words[1] ?? '').toLowerCase() === 'apply') {
     return true;
   }
-  if (
-    base === 'sed' &&
-    words.slice(1).some((word) => word === '-i' || word.startsWith('-i') || word.startsWith('--in-place'))
-  ) {
+  if (base === 'sed' && words.slice(1).some((word) => is_in_place_flag(word))) {
     return true;
   }
   if ((base === 'chmod' || base === 'chown') && !words.slice(1).some((word) => word === '-R' || word === '-r')) {
     return true;
   }
-  if (base === 'sort' && words.some((word) => word === '-o' || word.startsWith('--output'))) {
+  if (base === 'sort' && words.some((word) => is_sort_output_flag(word))) {
     return true;
   }
   if (base === 'rm' && is_build_only_rm(words)) {
@@ -1347,7 +1624,7 @@ function is_high_destructive(statement: string, words: string[]): boolean {
     return true;
   }
   if (base === 'find') {
-    return /\s-(delete|exec|execdir|ok)\b/.test(` ${statement} `);
+    return /\s-(delete|execdir|exec|okdir|ok)\b/.test(` ${statement} `);
   }
   if (base !== 'git') {
     return false;

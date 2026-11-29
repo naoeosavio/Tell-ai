@@ -485,15 +485,31 @@ export function is_read_only_script(script: string, cwd?: string, root?: string)
   }
   if (base === 'find') {
     const lowered = ` ${trimmed.toLowerCase()} `;
-    for (const flag of ['-delete', '-exec', '-execdir', '-ok', '-fprint', '-fls']) {
+    for (const flag of ['-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprintf', '-fls']) {
       if (lowered.includes(` ${flag}`) || lowered.includes(` ${flag}dir`)) {
         return false;
+      } else {
+        // This flag is absent — check the next one.
       }
     }
   }
   if (base === 'sort') {
     const lowered_words = words.map((word) => word.toLowerCase());
-    if (lowered_words.includes('-o') || lowered_words.some((word) => word.startsWith('--output'))) {
+    const has_output = lowered_words.some((word) => {
+      if (word === '-o' || word === '--output') {
+        return true;
+      } else if (word.startsWith('-o') && !word.startsWith('--')) {
+        return true;
+      } else if (/^-[^-]*o/.test(word)) {
+        return true;
+      } else if (!word.startsWith('--')) {
+        return false;
+      } else {
+        const name = word.split('=')[0] ?? word;
+        return name === '--output' || '--output'.startsWith(name);
+      }
+    });
+    if (has_output) {
       return false;
     } else {
       // Read-only sort — allowed.

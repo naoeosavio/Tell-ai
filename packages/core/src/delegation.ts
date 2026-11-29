@@ -305,7 +305,7 @@ export function is_broad_destructive_script(script: string): boolean {
         }
       } else if (base === 'find') {
         const lowered = ` ${part.toLowerCase()} `;
-        const destructive = /-(delete|exec|execdir|ok)\b/.test(lowered);
+        const destructive = /-(delete|execdir|exec|okdir|ok)\b/.test(lowered);
         if (!destructive) {
         } else {
           const paths = words.slice(1).filter((word) => !word.startsWith('-') && word !== '--');
