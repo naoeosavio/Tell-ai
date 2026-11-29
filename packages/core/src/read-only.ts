@@ -302,8 +302,20 @@ function base_command(script: string): string {
   if (first.length === 0) {
     return '';
   }
-  const without_ansi = first.replace(/\$''/g, '').replace(/\$""/g, '');
-  const stripped = without_ansi.replace(/['"\\]/g, '');
+  let cleaned = first;
+  const ansi_single = /^\$'(.*)'$/.exec(cleaned);
+  if (ansi_single !== null) {
+    cleaned = ansi_single[1] ?? '';
+  } else {
+    const ansi_double = /^\$"(.*)"$/.exec(cleaned);
+    if (ansi_double !== null) {
+      cleaned = ansi_double[1] ?? '';
+    } else {
+      // Not an ANSI-C word — keep the raw text.
+    }
+  }
+  const without_ansi = cleaned.replace(/\$''/g, '').replace(/\$""/g, '');
+  const stripped = without_ansi.replace(/['"\\]/g, '').replace(/^[{([]+/, '');
   const base = stripped.split('/').pop() ?? '';
   return base.toLowerCase();
 }
@@ -375,7 +387,7 @@ function cd_target(script: string): string | null {
     // One target word — check it below.
   }
   const target = words[1] ?? '';
-  if (target === '-' || target.startsWith('~') || target.includes('$') || /["']/.test(target)) {
+  if (target === '-' || target === '--' || target.startsWith('~') || target.includes('$') || /["']/.test(target)) {
     return null;
   } else {
     return target;

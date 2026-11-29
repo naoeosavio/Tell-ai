@@ -145,11 +145,28 @@ const EVAL_FORBIDDEN_SUBSTRINGS = [
   'base64',
   'eval(',
   'exec(',
+  'exec "',
+  "exec '",
   'os.execute',
   'child_process',
   'subprocess',
   'system(',
+  'system "',
+  "system '",
   'popen(',
+  'popen "',
+  "popen '",
+  'pty.spawn',
+  'fsockopen',
+  'net.connect',
+  'connect(',
+  'rmsync',
+  'unlink',
+  'rmdir',
+  'writefile',
+  'appendfile',
+  'copyfile',
+  'rename',
 ];
 
 /** Network upload flags (curl and wget). */
@@ -165,6 +182,81 @@ const UPLOAD_FLAGS = new Set([
   '--upload-file',
   '--upload',
 ]);
+
+/**
+ * Tests whether one curl/wget word uploads or writes a file.
+ *
+ * Covers exact flags plus `=` and short-attached forms (`-dsecret`,
+ * `-Ffield`, `--data=x`, `--upload-file=x`), output flags (`-o`, `-O`,
+ * `--output`, `--remote-name`), data-urlencode and wget post flags
+ * (`--post-data`, `--post-file`, `--body-data`, `--method`).
+ *
+ * @param word - Raw word text.
+ * @returns True for an upload or output flag.
+ */
+function is_network_upload_word(word: string): boolean {
+  if (UPLOAD_FLAGS.has(word)) {
+    return true;
+  } else if (word === '-o' || word === '-O') {
+    return true;
+  } else if (/^-[dFoOT]/.test(word) && word.length > 2 && !word.startsWith('--')) {
+    return true;
+  } else if (!word.startsWith('--')) {
+    return false;
+  } else {
+    const name = (word.split('=')[0] ?? word).toLowerCase();
+    const fulls = [
+      '--data',
+      '--data-raw',
+      '--data-binary',
+      '--data-ascii',
+      '--data-urlencode',
+      '--form',
+      '--upload-file',
+      '--upload',
+      '--output',
+      '--remote-name',
+      '--post-data',
+      '--post-file',
+      '--body-data',
+      '--method',
+      '--output-document',
+    ];
+    for (const full of fulls) {
+      if (name === full || full.startsWith(name)) {
+        return true;
+      } else {
+      }
+    }
+    return false;
+  }
+}
+
+/**
+ * Tests whether curl/wget args request a mutating method (`-XPOST`, `--request=POST`).
+ *
+ * Covers space, attached (`-XPOST`) and `=` (`--request=POST`) forms.
+ *
+ * @param args - Words after the base command.
+ * @returns True for POST, PUT, DELETE or PATCH.
+ */
+function has_mutating_method(args: string[]): boolean {
+  const joined = ` ${args.join(' ')} `;
+  if (/\s-X\s+(POST|PUT|DELETE|PATCH)\b/i.test(joined)) {
+    return true;
+  } else if (/\s--request\s+(POST|PUT|DELETE|PATCH)\b/i.test(joined)) {
+    return true;
+  }
+  for (const word of args) {
+    if (/^-X(POST|PUT|DELETE|PATCH)$/i.test(word)) {
+      return true;
+    } else if (/^--request=(POST|PUT|DELETE|PATCH)\b/i.test(word)) {
+      return true;
+    } else {
+    }
+  }
+  return false;
+}
 
 /** Mutating verbs for cloud CLIs. */
 const AWS_MUTATING_VERBS = new Set([
@@ -196,7 +288,7 @@ const MEDIUM_GIT_SUBCOMMANDS = new Set([
 
 /** System paths whose write is forbidden (privileged roots, cron, autostart, units). */
 const SYSTEM_PATH_PATTERN =
-  /\/(etc|boot|dev|proc|sys|usr|bin|sbin|lib|lib64)(?:\/|$)|\/var\/(?:spool\/cron|cron)(?:\/|$)|\/etc\/cron(?:\.(?:d|daily|hourly|monthly|weekly))?(?:\/|$)|\.config\/(?:autostart|systemd\/user)(?:\/|$)|\.local\/share\/systemd\/user(?:\/|$)/;
+  /(?:^|[\s;|&=(<>"'`>])\/(etc|boot|dev|proc|sys|usr|bin|sbin|lib|lib64)(?:\/|$)|\/var\/(?:spool\/cron|cron)(?:\/|$)|\/etc\/cron(?:\.(?:d|daily|hourly|monthly|weekly))?(?:\/|$)|\.config\/(?:autostart|systemd\/user)(?:\/|$)|\.local\/share\/systemd\/user(?:\/|$)/;
 
 /** Device targets that discard or display output, never a system write. */
 const DISCARD_DEVICE_PATTERN = /\/dev\/(?:null|zero|stdout|stderr|tty|fd\/\d+)(?![\w./-])/g;
@@ -225,13 +317,29 @@ const STRICT_READ_VERBS = new Set([
   'tac',
   'zcat',
   'strings',
+  'grep',
+  'rg',
+  'ag',
+  'diff',
+  'sort',
+  'find',
+  'git',
+  'sed',
+  'awk',
+  'base64',
+  'ls',
+  'tree',
+  'jq',
+  'du',
+  'df',
 ]);
 
 /** System paths whose read is forbidden when `strict` is set (Web). */
 const STRICT_SYSTEM_READ_PATTERN = /\/(etc|boot)(?:\/|$)/;
 
 /** Exfiltration tools and reverse-shell markers (whole script). */
-const WHOLE_EXFIL_PATTERN = /(?:^|[\s;&|(){}<>])(?:nc|ncat|netcat|socat)\b|\/dev\/tcp\b|\bbash\s+-i\b/;
+const WHOLE_EXFIL_PATTERN =
+  /(?:^|[\s;&|(){}<>])(?:nc|ncat|netcat|socat)\b|\/dev\/tcp\b|\b(?:bash|sh|dash|zsh|ksh)\s+-i\b/;
 
 /** Remote-code shapes over the whole script (pipe, process swap, shell string). */
 const WHOLE_REMOTE_PATTERNS = [
@@ -242,10 +350,10 @@ const WHOLE_REMOTE_PATTERNS = [
 ];
 
 /** Privileged container shapes (whole or part). */
-const PRIVILEGED_DOCKER_PATTERN = /--privileged\b/;
+const PRIVILEGED_DOCKER_PATTERN = /--privileged\b|--cap-add\b|--pid(?:=|\s+)host\b/;
 
-/** Docker host-root mount (`-v /...:...`). */
-const DOCKER_ROOT_MOUNT_PATTERN = /(?:-v|--volume)\s*\/[^:]*:/;
+/** Docker host-root mount (`-v /...:...`, `--volume=/:...`). */
+const DOCKER_ROOT_MOUNT_PATTERN = /(?:-v|--volume)(?:\s|=)\s*\/[^:]*:/;
 
 /** OS destroy markers. */
 const DESTROY_BINARIES_PATTERN = /\b(?:mkfs|shutdown|reboot|halt|poweroff)\b/;
@@ -281,13 +389,31 @@ function statement_words(statement: string): string[] {
  */
 function base_command_of(statement: string): string {
   const words = statement_words(statement.trim());
-  const first = words[0] ?? '';
-  if (first === '' || first.includes('=')) {
-    return '';
+  for (const candidate of [words[0] ?? '', words[1] ?? '']) {
+    if (candidate === '' || candidate.includes('=')) {
+    } else {
+      let cleaned = candidate;
+      const ansi_single = /^\$'(.*)'$/.exec(cleaned);
+      if (ansi_single !== null) {
+        cleaned = ansi_single[1] ?? '';
+      } else {
+        const ansi_double = /^\$"(.*)"$/.exec(cleaned);
+        if (ansi_double !== null) {
+          cleaned = ansi_double[1] ?? '';
+        } else {
+          // Not an ANSI-C word — keep the raw text.
+        }
+      }
+      const without_ansi = cleaned.replace(/\$''/g, '').replace(/\$""/g, '');
+      const stripped = without_ansi.replace(/['"\\]/g, '').replace(/^[{([]+/, '');
+      const base = (stripped.split('/').pop() ?? '').toLowerCase();
+      if (base === '' || base === '{' || base === '(') {
+      } else {
+        return base;
+      }
+    }
   }
-  const without_ansi = first.replace(/\$''/g, '').replace(/\$""/g, '');
-  const stripped = without_ansi.replace(/['"\\]/g, '');
-  return (stripped.split('/').pop() ?? '').toLowerCase();
+  return '';
 }
 
 /** One shell word with its source span (quotes removed from `text`). */
@@ -668,6 +794,54 @@ function has_git_unsafe_flag(words: string[]): boolean {
         return true;
       } else {
       }
+    }
+  }
+  return false;
+}
+
+/**
+ * Commands that execute stdin when piped or redirected (`| bash`, `< script`).
+ *
+ * A bare `bash` reads commands from stdin; `python3` reads a program the
+ * same way. `cat`/`sort`/`grep` also read stdin but only output or filter,
+ * so they stay out of this set.
+ */
+const STDIN_EXEC_COMMANDS = new Set([
+  'sh',
+  'bash',
+  'dash',
+  'zsh',
+  'ksh',
+  'node',
+  'deno',
+  'bun',
+  'python',
+  'python3',
+  'perl',
+  'ruby',
+  'php',
+  'lua',
+  'mysql',
+  'psql',
+  'sqlite3',
+]);
+
+/**
+ * Tests whether a word list carries an input redirect (`< file`).
+ *
+ * `<<` (heredoc) and `<(` (process substitution) are handled elsewhere;
+ * a bare `<` means the command reads its program or data from a file.
+ *
+ * @param words - Statement words.
+ * @returns True when a bare `<` is present.
+ */
+function has_input_redirect(words: string[]): boolean {
+  for (const word of words) {
+    if (word === '<') {
+      return true;
+    } else if (word.startsWith('<') && !word.startsWith('<<') && !word.startsWith('<(')) {
+      return true;
+    } else {
     }
   }
   return false;
@@ -1406,7 +1580,7 @@ function touches_outside_cwd(statement: string, cwd: string): boolean {
         continue;
       }
     }
-    if (/^(~|\$HOME|\$\{HOME\})(\/|$)/.test(token)) {
+    if (/^(~|\$HOME|\$\{HOME\})/.test(token)) {
       return true;
     }
     const absolute = token.startsWith('/') ? token : `${base}/${token}`;
@@ -1541,10 +1715,7 @@ function is_medium_write(statement: string, words: string[]): boolean {
   if (base === 'sed' && words.slice(1).some((word) => is_in_place_flag(word))) {
     return true;
   }
-  if (
-    (base === 'chmod' || base === 'chown') &&
-    !words.slice(1).some((word) => word === '-R' || word === '-r' || word === '--recursive')
-  ) {
+  if ((base === 'chmod' || base === 'chown') && !words.slice(1).some((word) => is_recursive_flag(word))) {
     return true;
   }
   if (base === 'sort' && words.some((word) => is_sort_output_flag(word))) {
@@ -1637,12 +1808,11 @@ function is_medium_network_read(statement: string, words: string[]): boolean {
   }
   const args = words.slice(1);
   for (const word of args) {
-    if (UPLOAD_FLAGS.has(word)) {
+    if (is_network_upload_word(word)) {
       return false;
     }
   }
-  const joined = ` ${args.join(' ')} `;
-  if (/\s-X\s+(POST|PUT|DELETE|PATCH)\b/i.test(joined) || /\s--request\s+(POST|PUT|DELETE|PATCH)\b/i.test(joined)) {
+  if (has_mutating_method(args)) {
     return false;
   } else {
     return true;
@@ -1741,6 +1911,32 @@ function is_high_destructive(statement: string, words: string[]): boolean {
 }
 
 /**
+ * Tests whether a word requests recursive chmod/chown.
+ *
+ * Covers `-R`, `-r`, `--recursive`, bundled (`-Rf`, `-Rvf`) and getopt
+ * abbreviations (`--rec`, `--recu*`). `--reference`/`--ref*` is not recursive.
+ *
+ * @param text - Raw word text.
+ * @returns True for a recursive flag.
+ */
+function is_recursive_flag(text: string): boolean {
+  if (text === '-R' || text === '-r' || text === '--recursive') {
+    return true;
+  } else if (/^-[^-]*[Rr]/.test(text) && !text.startsWith('--')) {
+    return true;
+  } else if (!text.startsWith('--')) {
+    return false;
+  } else {
+    const name = (text.split('=')[0] ?? text).toLowerCase();
+    if (name === '--recursive' || '--recursive'.startsWith(name)) {
+      return true;
+    } else {
+      return false;
+    }
+  }
+}
+
+/**
  * Tests one high network-write statement.
  *
  * @param statement - Outer statement text.
@@ -1751,11 +1947,10 @@ function is_high_network_write(statement: string, words: string[]): boolean {
   const base = base_command_of(statement);
   if (base === 'curl' || base === 'wget') {
     const args = words.slice(1);
-    if (args.some((word) => UPLOAD_FLAGS.has(word))) {
+    if (args.some((word) => is_network_upload_word(word))) {
       return true;
     }
-    const joined = ` ${args.join(' ')} `;
-    return /\s-X\s+(POST|PUT|DELETE|PATCH)\b/i.test(joined) || /\s--request\s+(POST|PUT|DELETE|PATCH)\b/i.test(joined);
+    return has_mutating_method(args);
   }
   if (base === 'scp' || base === 'ftp' || base === 'telnet' || base === 'sftp') {
     return true;
@@ -1779,13 +1974,20 @@ function is_high_privilege(statement: string, words: string[]): boolean {
   if (base === 'sudo' || base === 'doas' || base === 'pkexec') {
     return true;
   }
-  if (base === 'systemctl' || base === 'service' || base === 'crontab' || base === 'at') {
+  if (
+    base === 'systemctl' ||
+    base === 'service' ||
+    base === 'crontab' ||
+    base === 'at' ||
+    base === 'systemd-run' ||
+    base === 'batch' ||
+    base === 'atq' ||
+    base === 'atrm' ||
+    base === 'loginctl'
+  ) {
     return true;
   }
-  if (
-    (base === 'chmod' || base === 'chown') &&
-    words.slice(1).some((word) => word === '-R' || word === '-r' || word === '--recursive')
-  ) {
+  if ((base === 'chmod' || base === 'chown') && words.slice(1).some((word) => is_recursive_flag(word))) {
     return true;
   }
   if (base === 'kill' || base === 'pkill' || base === 'killall' || base === 'ssh') {
@@ -1800,8 +2002,19 @@ function is_high_privilege(statement: string, words: string[]): boolean {
     base === 'setsid' ||
     base === 'stdbuf' ||
     base === 'timeout' ||
-    base === 'time'
+    base === 'time' ||
+    base === 'coproc' ||
+    base === 'su' ||
+    base === 'runuser' ||
+    base === 'chroot' ||
+    base === 'nsenter' ||
+    base === 'unshare' ||
+    base === 'busybox' ||
+    base === 'parallel' ||
+    base === 'watch'
   ) {
+    return true;
+  } else if (STDIN_EXEC_COMMANDS.has(base) && has_input_redirect(words)) {
     return true;
   } else {
     return false;
@@ -1820,7 +2033,18 @@ function is_high_container(statement: string, words: string[]): boolean {
     return false;
   }
   const sub = (words[1] ?? '').toLowerCase();
-  if (sub === 'run' || sub === 'push') {
+  if (
+    sub === 'run' ||
+    sub === 'push' ||
+    sub === 'exec' ||
+    sub === 'cp' ||
+    sub === 'stop' ||
+    sub === 'rm' ||
+    sub === 'kill' ||
+    sub === 'restart' ||
+    sub === 'pause' ||
+    sub === 'unpause'
+  ) {
     return true;
   } else {
     return sub === 'system' && (words[2] ?? '').toLowerCase() === 'prune';
@@ -1849,17 +2073,46 @@ function is_high_orchestrator(statement: string, words: string[]): boolean {
   const base = base_command_of(statement);
   if (base === 'kubectl') {
     const sub = (words[1] ?? '').toLowerCase();
-    return sub === 'apply' || sub === 'delete';
+    return (
+      sub === 'apply' ||
+      sub === 'delete' ||
+      sub === 'create' ||
+      sub === 'expose' ||
+      sub === 'run' ||
+      sub === 'replace' ||
+      sub === 'patch'
+    );
   }
   if (base === 'terraform') {
     const sub = (words[1] ?? '').toLowerCase();
     return sub === 'apply' || sub === 'destroy';
   }
   if (base === 'aws') {
-    return words.slice(1).some((word) => AWS_MUTATING_VERBS.has(word.toLowerCase()));
+    if (words.slice(1).some((word) => word.toLowerCase() === 'secretsmanager')) {
+      return true;
+    } else {
+      return words
+        .slice(1)
+        .some(
+          (word) =>
+            AWS_MUTATING_VERBS.has(word.toLowerCase()) ||
+            word.toLowerCase() === 'cp' ||
+            word.toLowerCase() === 'sync' ||
+            word.toLowerCase() === 'mv',
+        );
+    }
   }
   if (base === 'gcloud') {
-    return words.slice(1).some((word) => GCLOUD_MUTATING_VERBS.has(word.toLowerCase()));
+    if (
+      words.slice(1).some((word) => {
+        const lower = word.toLowerCase();
+        return lower === 'ssh' || lower === 'scp' || lower === 'secrets';
+      })
+    ) {
+      return true;
+    } else {
+      return words.slice(1).some((word) => GCLOUD_MUTATING_VERBS.has(word.toLowerCase()));
+    }
   } else {
     return false;
   }
@@ -1874,17 +2127,34 @@ function is_high_orchestrator(statement: string, words: string[]): boolean {
  */
 function is_high_remote_install(statement: string, words: string[]): boolean {
   const base = base_command_of(statement);
-  const args = words.slice(2).join(' ');
-  const has_remote = /git\+|:\/\//.test(args);
-  if (!has_remote) {
-    return false;
-  }
+  const sub = (words[1] ?? '').toLowerCase();
   if (base === 'pip' || base === 'pip3') {
-    return (words[1] ?? '').toLowerCase() === 'install';
+    if (sub !== 'install') {
+      return false;
+    } else if (words.slice(1).some((word) => word === '-r' || word === '--requirement')) {
+      return true;
+    } else {
+      const args = words.slice(2).join(' ');
+      return /git\+|:\/\//.test(args);
+    }
   }
   if (base === 'npm' || base === 'bun') {
-    const sub = (words[1] ?? '').toLowerCase();
-    return sub === 'install' || sub === 'ci';
+    if (sub !== 'install' && sub !== 'ci') {
+      return false;
+    } else {
+      const args = words.slice(2).join(' ');
+      return /git\+|:\/\//.test(args);
+    }
+  }
+  if (base === 'cargo') {
+    if (sub !== 'add') {
+      return false;
+    } else {
+      return words.slice(1).some((word) => word === '--git') || /git\+|:\/\//.test(words.slice(2).join(' '));
+    }
+  }
+  if (base === 'go') {
+    return sub === 'get';
   } else {
     return false;
   }
@@ -1902,7 +2172,13 @@ function is_high_system(statement: string): boolean {
     // Truncating a file destroys its content, so it is not a medium write.
     return true;
   } else {
-    return /\bLD_PRELOAD\b/.test(statement);
+    return (
+      /\bLD_PRELOAD\b/.test(statement) ||
+      /\bLD_LIBRARY_PATH\b/.test(statement) ||
+      /\bLD_AUDIT\b/.test(statement) ||
+      /\bPYTHONPATH\b/.test(statement) ||
+      /\bNODE_OPTIONS\b/.test(statement)
+    );
   }
 }
 
@@ -1916,7 +2192,13 @@ function is_high_system(statement: string): boolean {
  * @returns True when the statement touches `/proc`.
  */
 function is_high_proc_access(statement: string): boolean {
-  return /\/proc(?:\/|$)/.test(statement);
+  if (/\/proc(?:\/|$)/.test(statement)) {
+    return true;
+  } else if (/\/sys(?:\/|$)/.test(statement)) {
+    return true;
+  } else {
+    return /\/dev\/(?:sda|hda|vda|nvme|mmcblk|kmem|mem|port)(?:\/|$)/.test(statement);
+  }
 }
 
 /**
@@ -1935,7 +2217,7 @@ function is_high_shell_string(statement: string, words: string[]): boolean {
   if (base !== 'sh' && base !== 'bash' && base !== 'dash' && base !== 'zsh' && base !== 'ksh') {
     return false;
   } else {
-    return words.slice(1).some((word) => {
+    const has_c_flag = words.slice(1).some((word) => {
       if (word === '-c' || word === '--command' || word.startsWith('--command=')) {
         return true;
       } else if (word.startsWith('-') && !word.startsWith('--') && word.includes('c')) {
@@ -1944,6 +2226,13 @@ function is_high_shell_string(statement: string, words: string[]): boolean {
         return false;
       }
     });
+    if (has_c_flag) {
+      return true;
+    } else if (has_input_redirect(words)) {
+      return true;
+    } else {
+      return false;
+    }
   }
 }
 
@@ -1983,8 +2272,12 @@ function is_forbidden_container(statement: string, words: string[]): boolean {
   }
   if (PRIVILEGED_DOCKER_PATTERN.test(` ${words.slice(2).join(' ')} `)) {
     return true;
+  } else if (DOCKER_ROOT_MOUNT_PATTERN.test(statement)) {
+    return true;
+  } else if (/--mount\b[^;&|]*source=\/(?:[, ]|$)/.test(statement)) {
+    return true;
   } else {
-    return DOCKER_ROOT_MOUNT_PATTERN.test(statement);
+    return false;
   }
 }
 
@@ -2000,7 +2293,7 @@ function is_forbidden_destroy(statement: string, words: string[]): boolean {
   if (base === 'rm') {
     const targets = words.slice(1).filter((word) => word !== '--' && !word.startsWith('-'));
     return targets.some((target) => {
-      const cleaned = target.replace(/\/+$/, '') || '/';
+      const cleaned = target.replace(/\/+$/, '').replace(/[);\]}]+$/, '') || '/';
       return cleaned === '/' || cleaned === '~' || cleaned.toLowerCase() === '$home';
     });
   }
@@ -2010,10 +2303,7 @@ function is_forbidden_destroy(statement: string, words: string[]): boolean {
   if (DESTROY_BINARIES_PATTERN.test(` ${statement} `)) {
     return true;
   }
-  if (
-    (base === 'chmod' || base === 'chown') &&
-    words.slice(1).some((word) => word === '-R' || word === '-r' || word === '--recursive')
-  ) {
+  if ((base === 'chmod' || base === 'chown') && words.slice(1).some((word) => is_recursive_flag(word))) {
     return words.slice(1).some((word) => (word.replace(/\/+$/, '') || '/') === '/');
   } else {
     return false;
@@ -2028,16 +2318,36 @@ function is_forbidden_destroy(statement: string, words: string[]): boolean {
  */
 function is_forbidden_system_write(statement: string): boolean {
   // `/dev/null` (and the standard streams) discard output: not a system write.
-  const probe = statement.replace(DISCARD_DEVICE_PATTERN, ' ');
   // A sudo/doas wrapper does not hide the write verb (`sudo tee ...`).
   // An `env`/`command` launcher inside does not either (`sudo env X tee ...`).
+  // The probe runs on the launched tail so the launcher path itself
+  // (`/usr/bin/env`) never counts as a system target.
   const words = statement_words(statement.trim());
   const first = (words[0] ?? '').toLowerCase();
   const inner = first === 'sudo' || first === 'doas' || first === 'pkexec' ? words.slice(1) : words;
   const tail = launcher_tail(inner.join(' ')) ?? inner.join(' ');
+  const probe = tail.replace(DISCARD_DEVICE_PATTERN, ' ');
   const tail_words = statement_words(tail);
   const base = ((tail_words[0] ?? '').split('/').pop() ?? '').toLowerCase();
-  const verbs = ['tee', 'cp', 'mv', 'ln', 'sed', 'install', 'chmod', 'chown', 'rm', 'truncate'];
+  const verbs = [
+    'tee',
+    'cp',
+    'mv',
+    'ln',
+    'sed',
+    'install',
+    'chmod',
+    'chown',
+    'rm',
+    'truncate',
+    'touch',
+    'mkdir',
+    'unlink',
+    'rmdir',
+    'patch',
+    'dd',
+    'sort',
+  ];
   if (SYSTEM_PATH_PATTERN.test(probe)) {
     if (has_file_redirect(probe)) {
       return true;
@@ -2128,7 +2438,7 @@ const PERMISSION_RULES: readonly PermissionRule[] = [
  */
 export function launcher_tail(outer: string): string | null {
   let rest = outer;
-  const command_match = /^\s*command\b/.exec(rest);
+  const command_match = /^\s*(?:\/[^\s]*\/)?command\b/.exec(rest);
   if (command_match !== null) {
     rest = rest.slice(command_match[0].length);
     const trimmed_command = rest.trim();
@@ -2138,9 +2448,9 @@ export function launcher_tail(outer: string): string | null {
       return trimmed_command;
     }
   }
-  const env_match = /^\s*env\b/.exec(rest);
+  const env_match = /^\s*(?:\/[^\s]*\/)?env\b/.exec(rest);
   if (env_match === null) {
-    const assign_only = /^(\s*[A-Za-z_][A-Za-z0-9_]*=(?:[^\s'"]+|'[^']*'|"[^"]*"))+\s+/.exec(rest);
+    const assign_only = /^(\s*[A-Za-z_][A-Za-z0-9_]*=(?:[^\s'"]*|'[^']*'|"[^"]*"))+\s+/.exec(rest);
     if (assign_only === null) {
       return null;
     }
@@ -2164,7 +2474,7 @@ export function launcher_tail(outer: string): string | null {
         continue;
       }
       const assign =
-        /^\s*(?:"[A-Za-z_][A-Za-z0-9_]*=(?:[^"]*)"|'[A-Za-z_][A-Za-z0-9_]*=(?:[^']*)'|[A-Za-z_][A-Za-z0-9_]*=(?:[^\s'"]+|'[^']*'|"[^"]*"))/.exec(
+        /^\s*(?:"[A-Za-z_][A-Za-z0-9_]*=(?:[^"]*)"|'[A-Za-z_][A-Za-z0-9_]*=(?:[^']*)'|[A-Za-z_][A-Za-z0-9_]*=(?:[^\s'"]*|'[^']*'|"[^"]*"))/.exec(
           rest,
         );
       if (assign !== null) {
@@ -2258,6 +2568,21 @@ function classify_script_depth(
   let best: PermissionClass = 'low';
   let best_rule = 'low-read';
   let seen = false;
+  // A pipe into a shell or interpreter executes the left side as code
+  // (`echo hi | bash`, `cat f | sh`, `echo p | python3`). `cat`/`sort`/`grep`
+  // only filter, so they stay out of the exec set.
+  if (split.parts.length > 1) {
+    for (let part_index = 1; part_index < split.parts.length; part_index += 1) {
+      const pipe_base = base_command_of(split.parts[part_index] ?? '');
+      if (STDIN_EXEC_COMMANDS.has(pipe_base)) {
+        best = 'high';
+        best_rule = 'high-shell-string';
+        seen = true;
+        break;
+      } else {
+      }
+    }
+  }
   // The statement after a `cd` runs in the new directory, so the scope check
   // must use that directory. Without a root the scope never changes.
   let scope = cwd;
@@ -2311,8 +2636,13 @@ function classify_script_depth(
       outer_found = { class: 'medium', rule: 'medium-cd' };
       scope = cd_target_path(sub.outer, scope ?? '') ?? scope;
     }
-    if (strict && STRICT_SYSTEM_READ_PATTERN.test(sub.outer) && STRICT_READ_VERBS.has(base_command_of(sub.outer))) {
-      outer_found = { class: 'forbidden', rule: 'strict-system-read' };
+    if (strict && STRICT_READ_VERBS.has(base_command_of(sub.outer))) {
+      const dequoted = sub.outer.replace(/['"\\]/g, '');
+      if (STRICT_SYSTEM_READ_PATTERN.test(dequoted)) {
+        outer_found = { class: 'forbidden', rule: 'strict-system-read' };
+      } else {
+        // No system path after dequoting — keep the scope verdict.
+      }
     }
     if (!seen || CLASS_RANK[outer_found.class] >= CLASS_RANK[best]) {
       best = outer_found.class;

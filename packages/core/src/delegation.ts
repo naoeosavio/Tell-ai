@@ -257,8 +257,20 @@ function child_base_command(statement: string): string {
   if (first === '') {
     return '';
   } else {
-    const without_ansi = first.replace(/\$''/g, '').replace(/\$""/g, '');
-    const stripped = without_ansi.replace(/['"\\]/g, '');
+    let cleaned = first;
+    const ansi_single = /^\$'(.*)'$/.exec(cleaned);
+    if (ansi_single !== null) {
+      cleaned = ansi_single[1] ?? '';
+    } else {
+      const ansi_double = /^\$"(.*)"$/.exec(cleaned);
+      if (ansi_double !== null) {
+        cleaned = ansi_double[1] ?? '';
+      } else {
+        // Not an ANSI-C word — keep the raw text.
+      }
+    }
+    const without_ansi = cleaned.replace(/\$''/g, '').replace(/\$""/g, '');
+    const stripped = without_ansi.replace(/['"\\]/g, '').replace(/^[{([]+/, '');
     return (stripped.split('/').pop() ?? '').toLowerCase();
   }
 }
