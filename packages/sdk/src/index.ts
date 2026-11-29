@@ -1,6 +1,7 @@
 export { type AskInstance, type AskOptions, type AskStreamEvent, type AskStreamInput, create_ask_ai } from './ask';
 export type { SDKConfig, SDKKeys, SDKUrls } from './config';
 export {
+  CUSTOM_LIST_MODELS_TIMEOUT_MS,
   CUSTOM_USER_AGENT,
   CUSTOM_VENDOR,
   type CustomModelInfo,

@@ -203,7 +203,8 @@ function read_doc(cwd: string, name: string): string | null {
         if (text.trim() === '') {
           return null;
         } else if (stat.size > PROJECT_DOC_MAX_BYTES) {
-          return `${text}\n\n[truncated ${stat.size} bytes total]`;
+          const bounded = text.length > PROJECT_DOC_MAX_CHARS ? text.slice(0, PROJECT_DOC_MAX_CHARS) : text;
+          return `${bounded}\n\n[truncated ${stat.size} bytes total]`;
         } else if (text.length > PROJECT_DOC_MAX_CHARS) {
           return `${text.slice(0, PROJECT_DOC_MAX_CHARS)}\n\n[truncated]`;
         } else {

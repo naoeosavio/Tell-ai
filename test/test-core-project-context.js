@@ -55,5 +55,13 @@ describe('build_project_context', () => {
     const cwd = make_project({ 'README.md': `x`.repeat(70 * 1024) });
     const context = core.build_project_context(cwd);
     assert.match(context.readme, /\[truncated \d+ bytes total\]/);
+    assert.ok(context.readme.length <= core.PROJECT_DOC_MAX_CHARS + 64, `byte path must keep the 6 Ki char cap (got ${context.readme.length})`);
+  });
+
+  it('caps a mid-size doc with the char marker', () => {
+    const cwd = make_project({ 'README.md': `x`.repeat(10 * 1024) });
+    const context = core.build_project_context(cwd);
+    assert.match(context.readme, /\[truncated\]/);
+    assert.ok(context.readme.length <= core.PROJECT_DOC_MAX_CHARS + 32, `char path must keep the 6 Ki cap (got ${context.readme.length})`);
   });
 });

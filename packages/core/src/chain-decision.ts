@@ -43,8 +43,8 @@ export function validate_chain_decision_payload(body: unknown): ChainDecisionVal
     }
     const decision_id = record['decisionId'];
     const approval_id = record['approvalId'];
-    const has_decision_id = typeof decision_id === 'string' && decision_id !== '';
-    const has_approval_id = typeof approval_id === 'string' && approval_id !== '';
+    const has_decision_id = typeof decision_id === 'string' && decision_id.trim() !== '';
+    const has_approval_id = typeof approval_id === 'string' && approval_id.trim() !== '';
     if (has_decision_id === has_approval_id) {
       return { ok: false, error: 'exactly one of decisionId or approvalId is required' };
     } else {
@@ -59,7 +59,7 @@ export function validate_chain_decision_payload(body: unknown): ChainDecisionVal
           return {
             ok: true,
             value: {
-              decision_id: has_decision_id ? (decision_id as string) : (approval_id as string),
+              decision_id: has_decision_id ? (decision_id as string).trim() : (approval_id as string).trim(),
               expected_version,
               decision,
             },

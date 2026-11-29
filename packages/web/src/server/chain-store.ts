@@ -28,6 +28,18 @@ export const CHAIN_TTL_MS = 15 * 60 * 1000;
  */
 export const CHAIN_MAX_ROUNDS = 8;
 
+/** Max live chain runs kept in memory (admission ceiling, 15 min TTL each). */
+export const CHAIN_MAX_RUNS = 16;
+
+/** Max events kept per run (oldest replay entries drop first). */
+export const CHAIN_MAX_EVENTS = 128;
+
+/** Max stored messages per run (oldest model context drops first). */
+export const CHAIN_MAX_MESSAGES = 256;
+
+/** Max stored chars per run text, message or event field (same as the core context cap). */
+export const CHAIN_MAX_TEXT_CHARS = 64 * 1024;
+
 /** Run ids are server-generated UUIDs, never client-supplied paths. */
 export const CHAIN_RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -66,7 +78,12 @@ export type ChainPending = {
   scriptHash: string;
   expectedVersion: number;
   createdAt: number;
+  /** Optional server-kept risk reason, shown on the confirm card when present. */
+  risk?: string;
 };
+
+/** Approval level for nested delegation (v2): parent or child. */
+export type ChainApprovalLevel = 'parent' | 'child';
 
 /** Stored verdict for one decided approval (idempotency + conflict source). */
 export type ChainVerdict = 'approve' | 'skip';
@@ -85,7 +102,9 @@ export type ChainRunSnapshot = {
   rounds: number;
   text: string;
   events: ChainEvent[];
-  pending: { decisionId: string; script: string; expectedVersion: number } | null;
+  pending: { decisionId: string; script: string; expectedVersion: number; risk?: string } | null;
+  /** Second slot for nested delegation (v2): child approval while parent waits. */
+  childPending: { decisionId: string; script: string; expectedVersion: number; risk?: string } | null;
 };
 
 /** Machine-readable reason for a rejected confirm transition. */
@@ -111,6 +130,14 @@ export type ChainStoreOptions = {
   ttlMs?: number;
   /** Clock in ms (defaults to `Date.now`, injectable for TTL tests). */
   now?: () => number;
+  /** Max live runs (defaults to `CHAIN_MAX_RUNS`). */
+  maxRuns?: number;
+  /** Max events per run (defaults to `CHAIN_MAX_EVENTS`). */
+  maxEvents?: number;
+  /** Max stored messages per run (defaults to `CHAIN_MAX_MESSAGES`). */
+  maxMessages?: number;
+  /** Max stored chars per text field (defaults to `CHAIN_MAX_TEXT_CHARS`). */
+  maxTextChars?: number;
 };
 
 type DecidedEntry = {
@@ -128,8 +155,13 @@ type ChainRun = {
   text: string;
   messages: ChainMessage[];
   events: ChainEvent[];
+  /** Next event sequence (survives oldest-event drops, never reused). */
+  nextSeq: number;
   pending: ChainPending | null;
+  childPending: ChainPending | null;
   decided: Record<string, DecidedEntry>;
+  /** True once the final-answer request ran (one per run, F7). */
+  finalAsked: boolean;
   createdAt: number;
   updatedAt: number;
 };
@@ -160,7 +192,9 @@ export function createChainStore(options: ChainStoreOptions = {}): {
   pushMessage(runId: string, message: ChainMessage): boolean;
   setText(runId: string, text: string): boolean;
   countRound(runId: string): boolean;
-  requestApproval(runId: string, script: string): ChainPending | null;
+  /** Marks the final-answer request done (idempotent, F7); false on unknown run. */
+  markFinalAsked(runId: string): boolean;
+  requestApproval(runId: string, script: string, level?: ChainApprovalLevel, risk?: string): ChainPending | null;
   tryBeginConfirm(
     runId: string,
     validated: { decision_id: string; expected_version: number; decision: ChainVerdict },
@@ -183,7 +217,51 @@ export function createChainStore(options: ChainStoreOptions = {}): {
 } {
   const ttlMs = options.ttlMs ?? CHAIN_TTL_MS;
   const now = options.now ?? Date.now;
+  const maxRuns = options.maxRuns ?? CHAIN_MAX_RUNS;
+  const maxEvents = options.maxEvents ?? CHAIN_MAX_EVENTS;
+  const maxMessages = options.maxMessages ?? CHAIN_MAX_MESSAGES;
+  const maxTextChars = options.maxTextChars ?? CHAIN_MAX_TEXT_CHARS;
   const runs = new Map<string, ChainRun>();
+
+  /**
+   * Cuts one stored text field to its budget (fail-closed memory bound).
+   *
+   * @param value - Text to bound.
+   * @returns The text, or its prefix when it exceeds the budget.
+   */
+  function clampText(value: string): string {
+    if (value.length > maxTextChars) {
+      return value.slice(0, maxTextChars);
+    } else {
+      return value;
+    }
+  }
+
+  /**
+   * Bounds the free-text fields of one event before it is stored.
+   *
+   * @param event - Event as passed to `appendEvent` or `finishConfirm`.
+   * @returns The event with every long field cut to the budget.
+   */
+  function clampEvent(event: Omit<ChainEvent, 'seq' | 'at'>): Omit<ChainEvent, 'seq' | 'at'> {
+    let bounded = event;
+    if (event.text !== undefined) {
+      bounded = { ...bounded, text: clampText(event.text) };
+    } else {
+      // No text to bound.
+    }
+    if (event.script !== undefined) {
+      bounded = { ...bounded, script: clampText(event.script) };
+    } else {
+      // No script to bound.
+    }
+    if (event.output !== undefined) {
+      bounded = { ...bounded, output: clampText(event.output) };
+    } else {
+      // No output to bound.
+    }
+    return bounded;
+  }
 
   function isExpired(run: ChainRun, at: number): boolean {
     return at - run.updatedAt > ttlMs;
@@ -223,6 +301,16 @@ export function createChainStore(options: ChainStoreOptions = {}): {
             decisionId: run.pending.decisionId,
             script: run.pending.script,
             expectedVersion: run.pending.expectedVersion,
+            // Optional: cards render without the line when no reason was kept.
+            ...(run.pending.risk !== undefined ? { risk: run.pending.risk } : {}),
+          }
+        : null,
+      childPending: run.childPending
+        ? {
+            decisionId: run.childPending.decisionId,
+            script: run.childPending.script,
+            expectedVersion: run.childPending.expectedVersion,
+            ...(run.childPending.risk !== undefined ? { risk: run.childPending.risk } : {}),
           }
         : null,
     };
@@ -245,11 +333,17 @@ export function createChainStore(options: ChainStoreOptions = {}): {
   }
 
   function stamp(run: ChainRun, event: Omit<ChainEvent, 'seq' | 'at'>): ChainEvent {
+    if (run.events.length >= maxEvents) {
+      run.events.shift();
+    } else {
+      // Room for one more event.
+    }
     const stamped: ChainEvent = {
-      ...event,
-      seq: run.events.length,
+      ...clampEvent(event),
+      seq: run.nextSeq,
       at: new Date(now()).toISOString(),
     };
+    run.nextSeq += 1;
     run.events.push(stamped);
     run.version += 1;
     run.updatedAt = now();
@@ -259,6 +353,11 @@ export function createChainStore(options: ChainStoreOptions = {}): {
   return {
     createRun(messages: ChainMessage[]): ChainRunSnapshot {
       pruneExpired();
+      if (runs.size >= maxRuns) {
+        throw new Error(`chain run limit reached (${maxRuns})`);
+      } else {
+        // Admission under the cap — keep the run below.
+      }
       const at = now();
       const run: ChainRun = {
         runId: crypto.randomUUID(),
@@ -266,10 +365,13 @@ export function createChainStore(options: ChainStoreOptions = {}): {
         version: 0,
         rounds: 0,
         text: '',
-        messages: messages.map((message) => ({ ...message })),
+        messages: messages.map((message) => ({ ...message, content: clampText(message.content) })).slice(-maxMessages),
         events: [],
+        nextSeq: 0,
         pending: null,
+        childPending: null,
         decided: {},
+        finalAsked: false,
         createdAt: at,
         updatedAt: at,
       };
@@ -309,7 +411,12 @@ export function createChainStore(options: ChainStoreOptions = {}): {
       if (run === null) {
         return false;
       } else {
-        run.messages.push({ ...message });
+        if (run.messages.length >= maxMessages) {
+          run.messages.shift();
+        } else {
+          // Room for one more message.
+        }
+        run.messages.push({ ...message, content: clampText(message.content) });
         run.updatedAt = now();
         return true;
       }
@@ -320,7 +427,7 @@ export function createChainStore(options: ChainStoreOptions = {}): {
       if (run === null) {
         return false;
       } else {
-        run.text = text;
+        run.text = clampText(text);
         run.updatedAt = now();
         return true;
       }
@@ -337,23 +444,71 @@ export function createChainStore(options: ChainStoreOptions = {}): {
       }
     },
 
-    requestApproval(runId: string, script: string): ChainPending | null {
+    markFinalAsked(runId: string): boolean {
       const run = live(runId);
-      if (run === null || run.status !== 'running' || run.pending !== null) {
-        return null;
+      if (run === null) {
+        return false;
+      } else if (run.finalAsked) {
+        return false;
       } else {
-        stamp(run, { type: 'approval_requested', script });
-        const pending: ChainPending = {
-          decisionId: crypto.randomUUID(),
-          script,
-          scriptHash: hashChainScript(script),
-          expectedVersion: run.version,
-          createdAt: now(),
-        };
-        run.pending = pending;
-        run.status = 'awaiting_approval';
+        run.finalAsked = true;
         run.updatedAt = now();
-        return { ...pending };
+        return true;
+      }
+    },
+
+    requestApproval(
+      runId: string,
+      script: string,
+      level: ChainApprovalLevel = 'parent',
+      risk?: string,
+    ): ChainPending | null {
+      const run = live(runId);
+      if (run === null) {
+        return null;
+      } else if (script.length > maxTextChars) {
+        return null;
+      } else if (level === 'child') {
+        if ((run.status !== 'running' && run.status !== 'awaiting_approval') || run.childPending !== null) {
+          return null;
+        } else {
+          stamp(run, { type: 'approval_requested', script });
+          const pending: ChainPending = {
+            decisionId: crypto.randomUUID(),
+            script,
+            scriptHash: hashChainScript(script),
+            expectedVersion: run.version,
+            createdAt: now(),
+            ...(risk !== undefined ? { risk } : {}),
+          };
+          run.childPending = pending;
+          // Child activity moves the version: refresh the outstanding
+          // parent so a fresh snapshot stays confirmable (no silent brick).
+          if (run.pending !== null) {
+            run.pending.expectedVersion = run.version;
+          }
+          run.status = 'awaiting_approval';
+          run.updatedAt = now();
+          return { ...pending };
+        }
+      } else {
+        if (run.status !== 'running' || run.pending !== null) {
+          return null;
+        } else {
+          stamp(run, { type: 'approval_requested', script });
+          const pending: ChainPending = {
+            decisionId: crypto.randomUUID(),
+            script,
+            scriptHash: hashChainScript(script),
+            expectedVersion: run.version,
+            createdAt: now(),
+            ...(risk !== undefined ? { risk } : {}),
+          };
+          run.pending = pending;
+          run.status = 'awaiting_approval';
+          run.updatedAt = now();
+          return { ...pending };
+        }
       }
     },
 
@@ -379,10 +534,12 @@ export function createChainStore(options: ChainStoreOptions = {}): {
             return { ok: true, idempotent: true, snapshot: previous.snapshot };
           }
         } else {
-          const pending = run.pending;
-          if (pending === null || run.status !== 'awaiting_approval') {
+          const parentMatch = run.pending?.decisionId === validated.decision_id ? run.pending : null;
+          const childMatch = run.childPending?.decisionId === validated.decision_id ? run.childPending : null;
+          const pending = parentMatch ?? childMatch;
+          if (run.status !== 'awaiting_approval' || (run.pending === null && run.childPending === null)) {
             return { ok: false, error: 'no_pending_approval' };
-          } else if (pending.decisionId !== validated.decision_id) {
+          } else if (pending === null) {
             return { ok: false, error: 'unknown_decision' };
           } else if (
             pending.expectedVersion !== validated.expected_version ||
@@ -418,13 +575,47 @@ export function createChainStore(options: ChainStoreOptions = {}): {
         // A cancel that landed mid-flight wins: the outcome is recorded for
         // the audit trail, but a cancelled run never flips back to running.
         const wasCancelled = run.status === 'cancelled';
+        const isChild = run.childPending?.decisionId === decisionId;
+        const isParent = run.pending?.decisionId === decisionId;
         stamp(run, { ...outcome, decisionId });
-        if (run.pending?.decisionId === decisionId) {
+        if (isParent) {
           run.pending = null;
+        } else if (isChild) {
+          run.childPending = null;
         } else {
           // Pending already moved on — keep the stored outcome only.
         }
-        run.status = wasCancelled ? 'cancelled' : outcome.status;
+        // Finishing one level moves the version: refresh the outstanding
+        // level so a fresh snapshot stays confirmable (no silent brick).
+        if (isChild && run.pending !== null) {
+          run.pending.expectedVersion = run.version;
+        } else if (isParent && run.childPending !== null) {
+          run.childPending.expectedVersion = run.version;
+        } else {
+          // No outstanding level to refresh.
+        }
+        if (wasCancelled) {
+          run.status = 'cancelled';
+        } else if (isChild) {
+          // Child confirm never completes the parent: restore the
+          // parent-driven state (still awaiting when the parent waits,
+          // running otherwise) unless the outcome already failed it.
+          if (outcome.status === 'failed' || outcome.status === 'cancelled') {
+            run.status = outcome.status;
+          } else if (run.pending !== null) {
+            run.status = 'awaiting_approval';
+          } else {
+            run.status = 'running';
+          }
+        } else {
+          if (outcome.status === 'completed' || outcome.status === 'failed' || outcome.status === 'cancelled') {
+            run.status = outcome.status;
+          } else if (run.childPending !== null) {
+            run.status = 'awaiting_approval';
+          } else {
+            run.status = outcome.status;
+          }
+        }
         run.updatedAt = now();
         const snapshot = takeSnapshot(run);
         entry.inFlight = false;
@@ -451,13 +642,14 @@ export function createChainStore(options: ChainStoreOptions = {}): {
         return null;
       } else {
         if (text !== undefined) {
-          run.text = text;
+          run.text = clampText(text);
         } else {
           // Keep the last assistant text.
         }
         stamp(run, { type: 'completed' });
         run.status = 'completed';
         run.pending = null;
+        run.childPending = null;
         run.updatedAt = now();
         return takeSnapshot(run);
       }
@@ -468,10 +660,11 @@ export function createChainStore(options: ChainStoreOptions = {}): {
       if (run === null) {
         return null;
       } else {
-        run.text = text;
-        stamp(run, { type: 'error', text });
+        run.text = clampText(text);
+        stamp(run, { type: 'error', text: clampText(text) });
         run.status = 'failed';
         run.pending = null;
+        run.childPending = null;
         run.updatedAt = now();
         return takeSnapshot(run);
       }
@@ -487,6 +680,7 @@ export function createChainStore(options: ChainStoreOptions = {}): {
         stamp(run, { type: 'cancelled' });
         run.status = 'cancelled';
         run.pending = null;
+        run.childPending = null;
         run.updatedAt = now();
         return takeSnapshot(run);
       }
