@@ -125,6 +125,7 @@ Research allows `read` only. Build allows `read`, `write`, `destructive` (named 
 | Family | Research | Build, inside | Examples |
 |---|---|---|---|
 | read | allow | allow | `cat`, `ls`, `git log`, `git status`, `docker ps`, `npm ls` |
+| read, plain `cd` inside the root | allow | allow | `cd ../..`, `cd packages/core` |
 | write | deny | allow | `mkdir`, `touch`, `rm -rf dist`, `chmod -R src` |
 | destructive, named path | deny | allow | `rm -rf src`, `find src -delete` |
 | destructive, broad | deny | deny | `rm -rf .`, `..`, `*`, `~`, `/`, `dist/*`, `find . -delete` |
@@ -143,9 +144,11 @@ Three rules shape the table. `chmod -R` inside the workspace counts as `write`, 
 
 The scope check reuses the permission table (`medium-outside-read`, `high-outside-write`). `/tmp` counts as inside. No `cwd` means no scope check.
 
-The child prompt carries project context (tree plus README/AGENTS text, already capped by `build_project_context`) and a fixed scope sentence: the scope is fixed, an outside command is rejected, a command that needs approval is rejected, the child states the limit so the parent can handle it. Research ends with `FINDINGS:`, `VERIFIED:`, `DENIED:`. Build ends with `CHANGED:`, `VERIFIED:`, `DENIED:`. Each denial names the command and its family.
+`cd` uses the repo root as its boundary, not the `cwd`. A plain `cd` stays inside the root, or it denies as `outside`. A `cd <dir> && <command>` prefix moves the scope: the commands after the `cd` are judged from the new directory. The child host passes the root to the class table, so a `cd` inside the root is `medium` (`medium-cd`) and `-y` runs it. The parent gate passes no root and keeps its class.
 
-A denied family never consults the host. An allowed family still needs the host approval (`--no-exec` wins, Web parks high-risk, parent flags hold). The CLI child port carries an empty `always` list (`Tell.ts:1189`), so a parent grant never reaches the child. A denial stops the child (`retry_denied: false`, status `BLOCKED`).
+The child prompt carries project context (tree plus README/AGENTS text, already capped by `build_project_context`) and a fixed scope sentence: the scope is fixed, an outside command is rejected, a command that needs approval is rejected, the child states the limit so the parent can handle it, and a `cd` stays inside the repo root. Research ends with `FINDINGS:`, `VERIFIED:`, `DENIED:`. Build ends with `CHANGED:`, `VERIFIED:`, `DENIED:`. Each denial names the command and its family.
+
+A denied family never consults the host. An allowed family still needs the host approval (`--no-exec` wins, Web parks high-risk, parent flags hold). The CLI child port carries an empty `always` list, so a parent grant never reaches the child. A denial feeds back once per script (`retry_denied: true`), so the child gets one retry and reports `BLOCKED`.
 
 ## Test mapping
 

@@ -1248,8 +1248,12 @@ async function run_response_loop(
     },
   );
   // A child never inherits an `always` grant: the child port uses the same
-  // flags but an empty stored list, so the parent must approve again.
-  const child_approval = create_cli_approval({ ...state.exec_input, always: [] }, async () => false);
+  // flags but an empty stored list, so the parent must approve again. The
+  // child gate gets the repo root, so `-y` runs a `cd` inside the root.
+  const child_approval = create_cli_approval(
+    { ...state.exec_input, always: [], root: find_repo_root(process.cwd()) },
+    async () => false,
+  );
   // Shared ports across runs: storage accumulates the conversation so resumed
   // runs compose follow-ups continuously; everything else is stateless.
   const storage = create_cli_memory_storage(previousContext);

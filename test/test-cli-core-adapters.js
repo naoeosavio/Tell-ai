@@ -370,6 +370,29 @@ describe('cli approval port realizes the permission verdict', () => {
     }
   });
 
+  it('runs a cd inside the child repo root with -y', async () => {
+    // Task 067: the child port passes the root, so `-y` runs a `cd` that
+    // stays inside it. The parent port passes no root and keeps the class.
+    const script = 'cd ../.. && cat f';
+    const cwd = '/work/repo/packages/cli';
+    const with_root = adapters.create_cli_approval(
+      { enabled: true, auto: true, root: '/work/repo' },
+      throwing_confirm(),
+      cwd,
+      false,
+    );
+    assert.strictEqual(await with_root({ script }), 'approved');
+    const no_root = adapters.create_cli_approval({ enabled: true, auto: true }, throwing_confirm(), cwd, false);
+    assert.strictEqual(await no_root({ script }), 'denied');
+    const above = adapters.create_cli_approval(
+      { enabled: true, auto: true, root: '/work/repo' },
+      throwing_confirm(),
+      cwd,
+      false,
+    );
+    assert.strictEqual(await above({ script: 'cd ../../.. && cat f' }), 'denied');
+  });
+
   it('fails closed without a TTY: allow runs, deny stops, ask denies', async () => {
     const yes = { enabled: true, auto: true };
     for (const [script, expected] of [

@@ -44,6 +44,11 @@ export type CliExecInput = {
   approve_high?: boolean | undefined;
   /** Stored `<prefix> *` patterns from the project `.tellrc` (ask only). */
   always?: readonly string[] | undefined;
+  /**
+   * Repository root for a `cd` (child runs only). A `cd` inside the root is
+   * medium, so `-y` runs it. The parent gate gets no root and keeps its class.
+   */
+  root?: string | undefined;
 };
 
 /** Answer of the CLI prompt (once runs one command, always stores it). */
@@ -222,6 +227,7 @@ export function create_cli_approval(
       approve_high: input.approve_high,
       enabled: input.enabled,
       cwd: cwd ?? process.cwd(),
+      ...(input.root !== undefined ? { root: input.root } : {}),
     });
     if (verdict.effect === 'allow') {
       return 'approved';
