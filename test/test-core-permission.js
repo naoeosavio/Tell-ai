@@ -76,21 +76,22 @@ describe('Denial text stops the model', () => {
     assert.ok(text.includes('Stop and report it'));
   });
 
-  it('child prompt stops on denial', () => {
+  it('child prompt lists the allowed retry', () => {
     const prompt = core.child_system_prompt('research');
-    assert.ok(prompt.includes('If a command is denied, stop and report it. Do not retry it.'));
-    assert.ok(!prompt.includes('request a simpler one'));
+    assert.ok(prompt.includes('If a command is denied, do not retry that command.'));
+    assert.ok(prompt.includes('You get one retry'));
+    assert.ok(prompt.includes('Allowed commands:'));
   });
 });
 
-describe('Denied child stops', () => {
-  it('stops on a denied command and reports BLOCKED', async () => {
+describe('Denied child retries once', () => {
+  it('retries a denied command and reports BLOCKED', async () => {
     let calls = 0;
     const runner = core.create_delegation_runner({
       model: {
         ask: async () => {
           calls += 1;
-          return '<RUN>\ncd /tmp && cat AGENTS.md\n</RUN>';
+          return calls === 1 ? '<RUN>\ncd /tmp && cat AGENTS.md\n</RUN>' : 'done';
         },
       },
       executor: async () => ({ stdout: 'ok\n', stderr: '', exit_code: 0 }),
@@ -99,19 +100,19 @@ describe('Denied child stops', () => {
     });
     const result = await runner({ kind: 'research', objective: 'read the repo' });
     assert.ok('outcome' in result);
-    assert.strictEqual(calls, 1);
+    assert.strictEqual(calls, 2, 'one retry, then the answer');
     assert.strictEqual(result.outcome.facts.commands_run, 0);
     assert.strictEqual(result.outcome.facts.denied, 1);
     assert.strictEqual(result.outcome.status, 'BLOCKED');
   });
 
-  it('stops on a skipped approval and reports BLOCKED', async () => {
+  it('retries a skipped approval and reports BLOCKED', async () => {
     let calls = 0;
     const runner = core.create_delegation_runner({
       model: {
         ask: async () => {
           calls += 1;
-          return '<RUN>\ncat f\n</RUN>';
+          return calls === 1 ? '<RUN>\ncat f\n</RUN>' : 'done';
         },
       },
       executor: async () => ({ stdout: 'ok\n', stderr: '', exit_code: 0 }),
@@ -120,7 +121,7 @@ describe('Denied child stops', () => {
     });
     const result = await runner({ kind: 'build', objective: 'read the file' });
     assert.ok('outcome' in result);
-    assert.strictEqual(calls, 1);
+    assert.strictEqual(calls, 2, 'one retry, then the answer');
     assert.strictEqual(result.outcome.status, 'BLOCKED');
   });
 });
@@ -357,6 +358,23 @@ describe('Phase 1b new rule families (1:1 alignment)', () => {
     assert.strictEqual(core.classify_script('cp payload /usr/bin/tool').rule, 'forbidden-system-write');
     assert.strictEqual(core.classify_script('echo x | sudo tee foo.service').rule, 'forbidden-system-write');
     assert.strictEqual(core.classify_script('cat .git/config').rule, 'forbidden-credential');
+  });
+
+  it('keeps discard redirects and match patterns out of the forbidden classes', () => {
+    // `2>/dev/null` discards output: it is not a system write.
+    assert.strictEqual(core.classify_script('cat package.json 2>/dev/null').class, 'low');
+    assert.strictEqual(core.classify_script('ls 2>/dev/null').class, 'low');
+    assert.strictEqual(core.classify_script('echo hi > /dev/null').class, 'low');
+    // `/dev/null` is not a read outside the working directory either.
+    assert.strictEqual(core.classify_script('cat package.json 2>/dev/null', { cwd: '/work' }).class, 'low');
+    assert.strictEqual(core.classify_script('cat x > out.txt').class, 'medium');
+    // `find -path`/`grep --exclude-dir` name patterns, not paths the command reads.
+    assert.strictEqual(core.classify_script("find . -not -path '*/.git/*'").class, 'low');
+    assert.strictEqual(core.classify_script('grep -r --exclude-dir=.git x .').class, 'low');
+    // Real reads and writes still fail closed.
+    assert.strictEqual(core.classify_script('cat .git/config').rule, 'forbidden-credential');
+    assert.strictEqual(core.classify_script('cat x > /etc/hosts').rule, 'forbidden-system-write');
+    assert.strictEqual(core.classify_script('echo x > /dev/sda').rule, 'forbidden-system-write');
   });
 
   it('flags dotfile globs and ANSI-C hiding but keeps plain globs allowed', () => {

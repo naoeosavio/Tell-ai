@@ -31,6 +31,24 @@ const READ_ONLY_COMMANDS = new Set([
   'pwd',
 ]);
 
+/**
+ * Commands the read-only family allows, sorted for prompts and reports.
+ *
+ * @returns The allowed base commands.
+ */
+export function read_only_commands(): string[] {
+  return [...READ_ONLY_COMMANDS].sort();
+}
+
+/**
+ * `git` subcommands the read-only family allows, sorted.
+ *
+ * @returns The allowed git subcommands.
+ */
+export function read_only_git_subcommands(): string[] {
+  return [...READ_ONLY_GIT_SUBCOMMANDS].sort();
+}
+
 /** Read-only `git` subcommands (everything else, e.g. `checkout`, is denied). */
 const READ_ONLY_GIT_SUBCOMMANDS = new Set([
   'log',

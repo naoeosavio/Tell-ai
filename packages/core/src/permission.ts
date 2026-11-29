@@ -184,6 +184,19 @@ const MEDIUM_GIT_SUBCOMMANDS = new Set([
 const SYSTEM_PATH_PATTERN =
   /\/(etc|boot|dev|proc|sys|usr|bin|sbin|lib|lib64)(?:\/|$)|\/var\/(?:spool\/cron|cron)(?:\/|$)|\/etc\/cron(?:\.(?:d|daily|hourly|monthly|weekly))?(?:\/|$)|\.config\/(?:autostart|systemd\/user)(?:\/|$)|\.local\/share\/systemd\/user(?:\/|$)/;
 
+/** Device targets that discard or display output, never a system write. */
+const DISCARD_DEVICE_PATTERN = /\/dev\/(?:null|zero|stdout|stderr|tty|fd\/\d+)(?![\w./-])/g;
+
+/** One whole discard-device path (outside-cwd checks skip it). */
+const DISCARD_DEVICE_TOKEN_PATTERN = /^\/dev\/(?:null|zero|stdout|stderr|tty|fd\/\d+)$/;
+
+/** Redirects into discard devices: `2>/dev/null`, `&>/dev/null`, `> /dev/tty`. */
+const DISCARD_REDIRECT_PATTERN = /[0-9&]?>>?\s*\/dev\/(?:null|zero|stdout|stderr|tty|fd\/\d+)/g;
+
+/** Predicates whose argument is a match pattern, not a path the command reads. */
+const PATH_PREDICATE_PATTERN =
+  /(?:--exclude-dir|--exclude)(?:=|\s+)(?:'[^']*'|"[^"]*"|\S+)|(?:-ipath|-iwholename|-path|-wholename|-iname|-name)\s+(?:'[^']*'|"[^"]*"|\S+)/gi;
+
 /** Read verbs whose system-path read is forbidden when `strict` is set (Web). */
 const STRICT_READ_VERBS = new Set([
   'cat',
@@ -586,7 +599,9 @@ function touches_credential_path(script: string): boolean {
   if (touches_ansi_c_credential(script)) {
     return true;
   }
-  const dequoted = script.replace(/['"]/g, '');
+  // `find -path '*/x/*'` and `grep --exclude-dir=x` name patterns, not paths.
+  const without_patterns = script.replace(PATH_PREDICATE_PATTERN, ' ');
+  const dequoted = without_patterns.replace(/['"]/g, '');
   for (const raw of script_path_tokens(dequoted)) {
     // Brace expansion never runs here: `{a.txt,.env}` names `.env`.
     for (const piece of raw.split(/[{,}]/)) {
@@ -617,6 +632,10 @@ function touches_outside_cwd(statement: string, cwd: string): boolean {
   for (const raw of script_path_tokens(statement)) {
     const token = raw.replace(/^["']|["']$/g, '');
     if (token === '' || token.startsWith('-')) {
+      continue;
+    }
+    if (DISCARD_DEVICE_TOKEN_PATTERN.test(token)) {
+      // `/dev/null` is not a read outside the working directory.
       continue;
     }
     if (token.includes('://')) {
@@ -1214,14 +1233,16 @@ function is_forbidden_destroy(statement: string, words: string[]): boolean {
  * @returns True when the statement writes into a system path.
  */
 function is_forbidden_system_write(statement: string): boolean {
+  // `/dev/null` (and the standard streams) discard output: not a system write.
+  const probe = statement.replace(DISCARD_DEVICE_PATTERN, ' ');
   // A sudo/doas wrapper does not hide the write verb (`sudo tee ...`).
   const words = statement_words(statement.trim());
   const first = (words[0] ?? '').toLowerCase();
   const inner = first === 'sudo' || first === 'doas' || first === 'pkexec' ? words.slice(1) : words;
   const base = ((inner[0] ?? '').split('/').pop() ?? '').toLowerCase();
   const verbs = ['tee', 'cp', 'mv', 'ln', 'sed', 'install', 'chmod', 'chown', 'rm', 'truncate'];
-  if (SYSTEM_PATH_PATTERN.test(statement)) {
-    if (has_file_redirect(statement)) {
+  if (SYSTEM_PATH_PATTERN.test(probe)) {
+    if (has_file_redirect(probe)) {
       return true;
     } else {
       return verbs.includes(base);
@@ -1443,7 +1464,8 @@ function classify_script_depth(
       }
     }
     let outer_found = classify_outer(sub.outer);
-    if (outer_found.class === 'low' && has_file_redirect(sub.outer)) {
+    // Suppressing output on a read (`2>/dev/null`) is not a file write.
+    if (outer_found.class === 'low' && has_file_redirect(sub.outer.replace(DISCARD_REDIRECT_PATTERN, ' '))) {
       outer_found = { class: 'medium', rule: 'medium-write' };
     }
     if (cwd !== undefined && cwd.trim() !== '' && touches_outside_cwd(sub.outer, cwd)) {

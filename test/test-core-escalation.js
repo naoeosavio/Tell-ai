@@ -27,9 +27,18 @@ new Function('require', 'module', 'exports', compile_cli_source('mentions.ts'))(
   mentions_module.exports,
 );
 
+const display_module = { exports: {} };
+new Function('require', 'module', 'exports', compile_cli_source('delegation-display.ts'))(
+  require,
+  display_module,
+  display_module.exports,
+);
+
 function test_require(name) {
   if (name === './mentions') {
     return mentions_module.exports;
+  } else if (name === './delegation-display') {
+    return display_module.exports;
   } else {
     return require(name);
   }

@@ -5,6 +5,7 @@ import type { DelegationKind } from './delegation-tags';
 import { strip_delegation_tags } from './delegation-tags';
 import { format_research_result, format_subtask_result } from './loop-feedback';
 import { classify_script, launcher_tail, split_statements } from './permission';
+import { read_only_commands, read_only_git_subcommands } from './read-only';
 import { create_core_runtime } from './runtime';
 import type {
   ApprovalPort,
@@ -556,7 +557,8 @@ export function child_system_prompt(
       'Rules: read-only. Do not write, move, delete or install. Do not read secrets (.env, keys, credentials).',
       `You have up to ${rounds} rounds. Batch reads (\`cat a b c\`, \`git log --oneline -5\`). Keep going until the goal is answered.`,
       CHILD_SCOPE_LINE,
-      'If a command is denied, stop and report it. Do not retry it. Paths may be absolute (inside the workspace) or relative.',
+      `Allowed commands: ${read_only_commands().join(', ')}. Allowed git subcommands: ${read_only_git_subcommands().join(', ')}.`,
+      'If a command is denied, do not retry that command. You get one retry: choose one different command from the allowed list, then report. Paths may be absolute (inside the workspace) or relative.',
       'Use <RUN> tags for commands like `cat`, `ls`, `git log`, `grep`. Answer in plain text when the findings are complete.',
       ...env_lines,
       ...project_lines,
@@ -569,7 +571,8 @@ export function child_system_prompt(
       'Rules: only change what the goal asks for. Do not read secrets. Do not leave the workspace. Do not install, use network, or use privilege. Do not run remote code.',
       `You have up to ${rounds} rounds. Keep going until the goal is done. Then answer in plain text with the result.`,
       CHILD_SCOPE_LINE,
-      'If a command is denied, stop and report it. Do not retry it.',
+      'Allowed: read-only commands plus local writes inside the workspace (edit, build, test). Not allowed: outside the workspace, network, installs, privileges, secrets.',
+      'If a command is denied, do not retry that command. You get one retry: choose one different allowed command, then report.',
       'Use <RUN> tags for commands.',
       ...env_lines,
       ...project_lines,
@@ -766,7 +769,7 @@ export function create_delegation_runner(options: DelegationRunnerOptions): Dele
       max_output_bytes: DELEGATION_OUTPUT_MAX_BYTES,
       // A denied child command ends the child run:
       // denied and skipped both stop, the child reports BLOCKED.
-      retry_denied: false,
+      retry_denied: true,
     });
     // Research under `--no-exec` never executes: the wiring reports denied.
     // A pre-cancelled (or mid-flight aborted) token stops the child at round
