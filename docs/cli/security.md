@@ -146,7 +146,7 @@ The table decides every statement of a compound script. `git add -A && git commi
 
 A quoted heredoc (`cat > f <<'EOF'`) writes its body as data. Only `cat` and `tee` with one quoted marker keep the class of the writer. Any other reader (`bash`, `python`, `mysql`) or an unquoted marker keeps the opaque deny, because that body is code. A marker between quotes is text, not a heredoc. Two heredocs on one line are read in marker order.
 
-The scope check reads every token as a path. A `sed` or `awk` program that starts with `/` (`sed -n '/x/p' f`) reads as an outside path, so the script denies. The program can write (`w /path`) and run code (`e`), so the check keeps the deny until a program parser exists.
+A `sed` or `awk` program is text, not a path: the scope check skips it and keeps the file operands. The command is a read only when the program has no write, exec or read-file command. `sed` rejects `w`, `W`, `r`, `R` and `e`. `awk` rejects `>`, `|`, `@`, `system` and `getline`. `sed -i` stays a medium write, and `-f` keeps the unknown deny. The test is conservative: `awk '$1 > 10'` and `sed 's/w/x/'` deny.
 
 The scope check reuses the permission table (`medium-outside-read`, `high-outside-write`). `/tmp` counts as inside. No `cwd` means no scope check.
 
