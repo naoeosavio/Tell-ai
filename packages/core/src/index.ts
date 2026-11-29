@@ -156,6 +156,7 @@ export {
   PROJECT_TREE_MAX_FILES,
 } from './project-context';
 export {
+  cd_target_path,
   create_read_only_approval,
   has_file_redirect,
   is_cd_inside_root,

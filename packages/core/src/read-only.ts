@@ -387,15 +387,35 @@ export function is_cd_script(script: string): boolean {
  * @returns True when the script is one plain `cd` to a directory inside the root.
  */
 export function is_cd_inside_root(script: string, cwd: string, root: string): boolean {
-  const target = cd_target(script);
+  const target = cd_target_path(script, cwd);
   if (target === null) {
     return false;
-  } else if (target.startsWith('/')) {
-    return is_token_inside_cwd(target, root);
-  } else if (cwd === '') {
-    return false;
   } else {
-    return is_token_inside_cwd(`${cwd}/${target}`, root);
+    return is_token_inside_cwd(target, root);
+  }
+}
+
+/**
+ * Returns the absolute lexical target of one plain `cd` script.
+ *
+ * A relative target resolves against `cwd`. Without a `cwd`, only an absolute
+ * target resolves. The caller uses this path to rebase the commands after a
+ * `cd <target> &&` prefix.
+ *
+ * @param script - Command script to inspect.
+ * @param cwd - Working directory for a relative target (empty when absent).
+ * @returns The normalized absolute target, or null when it cannot resolve.
+ */
+export function cd_target_path(script: string, cwd: string): string | null {
+  const target = cd_target(script);
+  if (target === null) {
+    return null;
+  } else if (target.startsWith('/')) {
+    return normalize_posix_path(target);
+  } else if (cwd === '') {
+    return null;
+  } else {
+    return normalize_posix_path(`${cwd}/${target}`);
   }
 }
 
@@ -408,7 +428,9 @@ export function is_cd_inside_root(script: string, cwd: string, root: string): bo
  * here (the `${}` gap, later caught by the strict risk profile on the Web).
  * Fd duplication (`2>&1`) is not a file redirect and stays allowed; every
  * other `>`/`&` still denies. A plain `cd` is allowed only with a `root`, and
- * only when the target stays inside the root.
+ * only when the target stays inside the root. The `cd <dir> && <command>`
+ * form is not part of this gate: `decide_child_command` owns it, because only
+ * the family table can rebase the commands after the `cd`.
  *
  * @param script - Command script to classify.
  * @param cwd - Host working directory for absolute-token scope (optional).

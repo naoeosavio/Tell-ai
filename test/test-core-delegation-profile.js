@@ -169,6 +169,53 @@ describe('child repo root and cd', () => {
   });
 });
 
+describe('cd prefix rebases the scope', () => {
+  // /work is not /tmp: the /tmp special case would hide the rebase.
+  const ROOT = '/work/repo';
+  const CWD = '/work/repo/pkg';
+  const decide_at = (script, kind) => core.decide_child_command(script, kind, CWD, ROOT);
+
+  it('judges the commands after the cd from the new directory', () => {
+    // Without the rebase, `cat ../notes.txt` would resolve inside `pkg`.
+    assert.strictEqual(decide_at('cd .. && cat ../notes.txt', 'build').allowed, false);
+    assert.strictEqual(decide_at('cd .. && cat ../notes.txt', 'build').family, 'outside');
+    assert.strictEqual(decide_at('cd .. && cat notes.txt', 'build').allowed, true);
+  });
+
+  it('bounds the climb by the root', () => {
+    assert.strictEqual(decide_at('cd .. && cat notes.txt', 'build').allowed, true, 'the root is reachable');
+    assert.strictEqual(decide_at('cd ../.. && cat notes.txt', 'build').allowed, false, 'above the root denies');
+    assert.strictEqual(decide_at('cd ../../.. && cat notes.txt', 'build').allowed, false);
+    assert.strictEqual(decide_at('cd ../.. && cat notes.txt', 'build').rule, 'cd-outside');
+    assert.strictEqual(decide_at('cd /etc && cat passwd', 'build').family, 'outside');
+  });
+
+  it('keeps the family table for the commands after the cd', () => {
+    for (const kind of ['research', 'build']) {
+      assert.strictEqual(decide_at('cd pkg2 && cat f', kind).family, 'read', kind);
+      assert.strictEqual(decide_at('cd pkg2 && npm install x', kind).allowed, false, kind);
+      assert.strictEqual(decide_at('cd pkg2 && rm -rf .', kind).family, 'destructive-broad', kind);
+      assert.strictEqual(decide_at('cd pkg2 && cat .env', kind).allowed, false, kind);
+      assert.strictEqual(decide_at('cd pkg2 && cat "unterminated', kind).family, 'opaque', kind);
+    }
+    assert.strictEqual(decide_at('cd pkg2 && mkdir x', 'build').family, 'write');
+    assert.strictEqual(decide_at('cd pkg2 && mkdir x', 'research').allowed, false);
+  });
+
+  it('accepts only the && separator', () => {
+    // With `;`, `||` or `|` the rest runs even when the cd fails, so the new
+    // directory is not trustworthy.
+    assert.strictEqual(decide_at('cd ..; cat notes.txt', 'build').allowed, false);
+    assert.strictEqual(decide_at('cd .. || cat notes.txt', 'build').allowed, false);
+    assert.strictEqual(decide_at('cd .. | cat', 'build').allowed, false);
+    assert.strictEqual(decide_at('cd .. && cd pkg2 && cat f', 'build').allowed, true, 'chained cds stay inside');
+  });
+
+  it('denies the cd prefix when no root is given', () => {
+    assert.strictEqual(core.decide_child_command('cd .. && cat f', 'build', CWD).allowed, false);
+  });
+});
+
 describe('child approval port', () => {
   it('denies without consulting the host', async () => {
     let consulted = false;

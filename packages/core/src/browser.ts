@@ -120,6 +120,7 @@ export {
   split_statements,
 } from './permission';
 export {
+  cd_target_path,
   create_read_only_approval,
   has_file_redirect,
   is_cd_inside_root,

@@ -59,8 +59,9 @@ flowchart TD
 4. The child runs with the system prompt (rules + `cwd`/repo root/`platform`/`task`), the
    objective and the context. Its storage is bounded at 64k and it gets at most
    32 rounds (adjustable `0..128`) — whichever comes first stops it at a round boundary.
-   The scope sentence allows one `cd` inside the repo root and denies every
-   other target (see [Repo root and `cd`](#repo-root-and-cd)).
+   The scope sentence allows a `cd` inside the repo root, alone or as a
+   `cd <dir> && <command>` prefix, and denies every other target (see
+   [Repo root and `cd`](#repo-root-and-cd)).
 5. A delegation turn spends one parent round like any other model turn. The child pays with its own round cap on top.
 6. The child stops on a denied command: the loop feeds `Command denied:`
    plus a rule reminder back to the child, and the child reports the denial
@@ -98,24 +99,39 @@ The runner uses one root for the whole child run, in the prompt and in the gate.
 
 The prompt of both kinds carries the line `Repo root: <path>`. The scope
 sentence says: "Use `cd` only for a directory inside the repo root. A `cd`
-outside the repo root is rejected."
+outside the repo root is rejected. Use `cd <dir> && <command>` to run a command
+in another directory."
 
-The family table decides a plain `cd` before the class table. It allows a
-target inside the root. It denies a target outside the root with family
-`outside`. These rules hold:
+The depth limit is the root, not a count. The root is `/home/neos/AI-scripts`
+and the working directory is `/home/neos/AI-scripts/packages/cli`: the child can
+write `cd ../..` and reach the root. `cd ../../..` leaves the root and denies.
+
+The family table decides a `cd` before the class table. It allows a target
+inside the root. It denies a target outside the root with family `outside`.
+A plain `cd` passes as family `read`. A `cd <target> && <command>` prefix
+rebases the rest of the script: the family table judges the commands after the
+`cd` from the new directory, so a relative path resolves there. These rules
+hold:
 
 - The check is lexical: a relative target resolves against the working
   directory, and the check removes `.` and `..` segments.
-- The script must be one plain `cd` with one target. A compound script
-  (`cd x && cmd`), a quoted target, a target with `$`, `~` or `-`, and a bare
-  `cd` never pass the gate.
+- The `cd` part must be one plain `cd` with one target. A target with `$`, `~`
+  or `-`, a bare `cd` and an unbalanced quote never pass the gate.
+- Only `&&` connects the `cd` to the next command. With `;`, `||` or `|` the
+  next command runs even when the `cd` fails, so the new directory is not
+  reliable and the script denies.
 - Without a root, every `cd` denies.
 - The base permission model does not change. `classify_script` reads `cd` as
   `medium-unknown` or `high-outside-write`, as before.
 
-A `cd` does not change the directory of the next command. The executor starts
-each command in the working directory. The rule prevents a denied round. It
-does not move the shell.
+A plain `cd` does not change the directory of the next command. The executor
+starts each command in the working directory. The `cd <dir> && <command>` form
+runs in the shell, so the command after the `cd` starts in the target
+directory.
+
+The child gate does not replace the host approval. When a `cd` goes above the
+host working directory, the host class is `high-outside-write`. The host
+approval then decides the case.
 
 ## Budget
 
