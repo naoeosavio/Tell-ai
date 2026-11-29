@@ -311,6 +311,55 @@ describe('File-operation rules (task 067 follow-up)', () => {
   });
 });
 
+describe('sed and awk programs (task 067 follow-up)', () => {
+  const CWD = '/work';
+
+  it('reads a safe program as low', () => {
+    for (const script of [
+      "sed -n '/HTML/p' notes.txt",
+      "sed -n '1,5p' notes.txt",
+      "sed -e '/x/p' -e '/y/p' notes.txt",
+      "sed -e'/x/p' notes.txt",
+      "sed 's/x/y/' notes.txt",
+      "awk '/TODO/ {print}' notes.txt",
+      "awk -F: '{print $1}' notes.txt",
+      "awk -F / '{print $1}' notes.txt",
+      "awk -v x=1 '{print x}' notes.txt",
+    ]) {
+      assert.deepStrictEqual(core.classify_script(script, { cwd: CWD }), { class: 'low', rule: 'low-read' }, script);
+    }
+  });
+
+  it('keeps a write, exec or read-file program off the low class', () => {
+    for (const script of [
+      "sed -n '/x/w out' notes.txt",
+      "sed -n 's/a/b/e' notes.txt",
+      "sed -n '/x/r /etc/shadow' notes.txt",
+      'sed -f prog.sed notes.txt',
+      "awk '{print $1 > \"/out/x\"}' notes.txt",
+      "awk 'BEGIN { system(\"id\") }'",
+      "awk 'BEGIN { getline line }'",
+      "awk 'BEGIN { print 1 | \"cat\" }'",
+    ]) {
+      assert.notStrictEqual(core.classify_script(script, { cwd: CWD }).class, 'low', script);
+    }
+    assert.strictEqual(core.classify_script("sed -i '/x/d' notes.txt", { cwd: CWD }).rule, 'medium-write');
+    assert.strictEqual(core.classify_script("sed -i.bak 's/a/b/' notes.txt", { cwd: CWD }).rule, 'medium-write');
+    assert.strictEqual(core.classify_script("sed --in-place 's/a/b/' notes.txt", { cwd: CWD }).rule, 'medium-write');
+    assert.strictEqual(
+      core.classify_script("sed --in-place=.bak 's/a/b/' notes.txt", { cwd: CWD }).rule,
+      'medium-write',
+    );
+  });
+
+  it('skips the program in the path check and keeps the file operands', () => {
+    // Before: `/x/d` read as an outside path, so `sed -i` denied as high.
+    assert.strictEqual(core.classify_script("sed -i '/x/d' notes.txt", { cwd: CWD }).class, 'medium');
+    assert.strictEqual(core.classify_script("sed -n '/x/p' ../out", { cwd: CWD }).rule, 'medium-outside-read');
+    assert.strictEqual(core.classify_script("sed -n '/x/p' /etc/passwd", { cwd: CWD }).class, 'forbidden');
+  });
+});
+
 describe('Phase 1 flag matrix', () => {
   it('asks, allows, denies and blocks per class', () => {
     const scripts = {

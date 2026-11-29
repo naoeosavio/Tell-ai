@@ -253,6 +253,17 @@ describe('file-operation family (task 067 follow-up)', () => {
       assert.strictEqual(decide_at(script, 'research').allowed, false, script);
     }
   });
+
+  it('accepts sed and awk reads', () => {
+    for (const script of ["sed -n '/HTML/p' f", "awk '/TODO/ {print}' f"]) {
+      assert.strictEqual(decide_at(script, 'build').family, 'read', script);
+      assert.strictEqual(decide_at(script, 'research').allowed, true, script);
+    }
+    assert.strictEqual(decide_at("sed -i '/x/d' f", 'build').family, 'write');
+    assert.strictEqual(decide_at("sed -i '/x/d' f", 'research').allowed, false);
+    assert.strictEqual(decide_at("sed -n '/x/w /out' f", 'build').allowed, false);
+    assert.strictEqual(decide_at("awk '{print > \"/out/x\"}' f", 'build').allowed, false);
+  });
 });
 
 describe('child approval port', () => {

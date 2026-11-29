@@ -284,6 +284,155 @@ function base_command_of(statement: string): string {
   return (first.split('/').pop() ?? '').toLowerCase();
 }
 
+/** One shell word with its source span (quotes removed from `text`). */
+type WordSpan = {
+  /** Word text without the quotes. */
+  text: string;
+  /** Offset of the first character in the statement. */
+  start: number;
+  /** Offset after the last character in the statement. */
+  end: number;
+};
+
+/**
+ * Splits one statement into words and keeps the span of each word.
+ *
+ * The span covers the quotes, so the caller can blank a program operand
+ * before the path check. A backslash keeps the next character literal.
+ *
+ * @param statement - Statement text.
+ * @returns The words in order.
+ */
+function statement_word_spans(statement: string): WordSpan[] {
+  const spans: WordSpan[] = [];
+  let index = 0;
+  while (index < statement.length) {
+    if (/\s/.test(statement[index] ?? '')) {
+      index += 1;
+    } else {
+      const start = index;
+      let text = '';
+      while (index < statement.length && !/\s/.test(statement[index] ?? '')) {
+        const char = statement[index] ?? '';
+        if (char === '"' || char === "'") {
+          index += 1;
+          while (index < statement.length && statement[index] !== char) {
+            text += statement[index] ?? '';
+            index += 1;
+          }
+          index += 1;
+        } else if (char === '\\' && index + 1 < statement.length) {
+          text += statement[index + 1] ?? '';
+          index += 2;
+        } else {
+          text += char;
+          index += 1;
+        }
+      }
+      spans.push({ text, start, end: index });
+    }
+  }
+  return spans;
+}
+
+/** sed commands that write a file, execute a command or read a file. */
+const SED_WRITE_COMMAND = /\b[wWrRe]\b/;
+
+/** awk shapes that write, run a command, read a file or load code. */
+const AWK_WRITE_COMMAND = />|\||@|\bsystem\b|\bgetline\b/;
+
+/** Flags whose next word is inline program text or a value, never a path. */
+const SCRIPT_PROGRAM_FLAG = new Set(['-e', '--expression']);
+const SCRIPT_VALUE_FLAG = new Set(['-F', '--field-separator', '-v', '--assign']);
+
+/**
+ * Tests one inline program for a write, execute or read-file command.
+ *
+ * The test is conservative: any suspicious token denies the class, so a
+ * regex like `s/w/x/` keeps the unknown verdict.
+ *
+ * @param base - Base command.
+ * @param program - Inline program text.
+ * @returns True when the program only reads.
+ */
+function is_read_program(base: string, program: string): boolean {
+  return base === 'sed' ? !SED_WRITE_COMMAND.test(program) : !AWK_WRITE_COMMAND.test(program);
+}
+
+/** Inline `sed`/`awk` program text and the verdict of its commands. */
+type ScriptPrograms = {
+  /** Inline program and value spans that are not paths. */
+  spans: WordSpan[];
+  /** True when no program writes, executes or reads a file. */
+  is_read: boolean;
+};
+
+/**
+ * Reads the inline program text of one `sed` or `awk` statement.
+ *
+ * A program operand is text, never a path, so the path check skips it. An
+ * in-place flag (`-i`) makes the command a write, and `-f` puts the program
+ * in a file this check cannot read; both keep the unknown verdict, but the
+ * inline programs still come out for the path check.
+ *
+ * @param base - Base command (`sed` or `awk`).
+ * @param words - Words with spans (the first word is the base).
+ * @returns The inline spans plus the verdict, or null when no program exists.
+ */
+function script_programs(base: string, words: WordSpan[]): ScriptPrograms | null {
+  const spans: WordSpan[] = [];
+  let is_read = true;
+  let found = false;
+  let index = 1;
+  while (index < words.length) {
+    const word = words[index] as WordSpan;
+    const next = words[index + 1];
+    if (word.text === '--') {
+      break;
+    } else if (word.text.startsWith('-i') || word.text.startsWith('--in-place')) {
+      // `-i`, `-i.bak`, `--in-place=.bak`: the command rewrites the file.
+      is_read = false;
+      index += 1;
+    } else if (word.text === '--file' || word.text === '-f') {
+      // The program lives in a file: this check cannot read it.
+      is_read = false;
+      index += 2;
+    } else if (SCRIPT_PROGRAM_FLAG.has(word.text)) {
+      if (next === undefined) {
+        return found ? { spans, is_read: false } : null;
+      } else {
+        spans.push(next);
+        is_read = is_read && is_read_program(base, next.text);
+        found = true;
+        index += 2;
+      }
+    } else if (base === 'sed' && word.text.startsWith('-e') && word.text.length > 2) {
+      // `-e'prog'` keeps the flag and the program in one word.
+      spans.push(word);
+      is_read = is_read && is_read_program(base, word.text.slice(2));
+      found = true;
+      index += 1;
+    } else if (SCRIPT_VALUE_FLAG.has(word.text)) {
+      if (next !== undefined) {
+        spans.push(next);
+      }
+      index += 2;
+    } else if (word.text.startsWith('-')) {
+      index += 1;
+    } else if (found) {
+      // The remaining operands are files: the path check keeps them.
+      index += 1;
+    } else {
+      // The first plain operand is the program (no `-e`/`-f` given).
+      spans.push(word);
+      is_read = is_read && is_read_program(base, word.text);
+      found = true;
+      index += 1;
+    }
+  }
+  return found ? { spans, is_read } : null;
+}
+
 /**
  * Splits a script into statements without running it.
  *
@@ -791,7 +940,15 @@ function touches_outside_cwd(statement: string, cwd: string): boolean {
   if (base === '') {
     return false;
   }
-  for (const raw of script_path_tokens(statement)) {
+  // A sed/awk program is text, not a path; its file operands stay checked.
+  const command = base_command_of(statement);
+  const programs =
+    command === 'sed' || command === 'awk' ? script_programs(command, statement_word_spans(statement)) : null;
+  let scanned = statement;
+  for (const span of programs?.spans ?? []) {
+    scanned = `${scanned.slice(0, span.start)}${' '.repeat(span.end - span.start)}${scanned.slice(span.end)}`;
+  }
+  for (const raw of script_path_tokens(scanned)) {
     const token = raw.replace(/^["']|["']$/g, '');
     if (token === '' || token.startsWith('-')) {
       continue;
@@ -882,6 +1039,12 @@ function is_low_read(statement: string, words: string[]): boolean {
     return false;
   }
   const base = base_command_of(statement);
+  if (base === 'sed' || base === 'awk') {
+    // A program with no write, exec or read-file command only reads.
+    return script_programs(base, statement_word_spans(statement))?.is_read === true;
+  } else {
+    // Every other command keeps the allowlist and the named checks below.
+  }
   if (LOW_BASE_COMMANDS.has(base)) {
     return true;
   }
@@ -937,7 +1100,10 @@ function is_medium_write(statement: string, words: string[]): boolean {
   if (base === 'git' && (words[1] ?? '').toLowerCase() === 'apply') {
     return true;
   }
-  if (base === 'sed' && words.slice(1).some((word) => word === '-i' || word.startsWith('-i'))) {
+  if (
+    base === 'sed' &&
+    words.slice(1).some((word) => word === '-i' || word.startsWith('-i') || word.startsWith('--in-place'))
+  ) {
     return true;
   }
   if ((base === 'chmod' || base === 'chown') && !words.slice(1).some((word) => word === '-R' || word === '-r')) {

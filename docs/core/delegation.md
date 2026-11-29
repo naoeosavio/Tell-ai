@@ -145,6 +145,7 @@ name every common operation:
 | Operation | Command | Class | Build |
 |---|---|---|---|
 | list | `ls`, `find`, `tree` | low | allow |
+| read a slice | `sed -n '/x/p'`, `awk '/x/ {print}'` | low | allow |
 | create | `touch`, `mkdir -p` | medium | allow |
 | create with content | `printf ... > f`, `cat > f <<'EOF'` | medium | allow |
 | edit | `sed -i`, `patch` | medium | allow |
