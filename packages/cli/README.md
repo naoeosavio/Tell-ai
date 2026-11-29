@@ -107,7 +107,10 @@ tell --stream --think "why does this race condition happen?"  # reasoning on std
 
 `--think` also works without `--stream`: the reasoning is printed dimmed on
 stderr once the response arrives. Streaming never changes what is logged or
-saved to the context.
+saved to the context. In chain/task mode the round's narration prints on stderr
+(one line per paragraph, cut to the terminal width) and the answer prints on
+stdout when the round ends, so `tell … > answer.txt` keeps only the answer.
+`--tags` keeps the live raw stream.
 
 By default the live output is quiet: `<RUN>`/`<DELEGATE>`/`<SUBTASK>` blocks,
 executed-command output and the child's activity/result are hidden (the saved

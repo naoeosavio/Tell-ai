@@ -239,6 +239,8 @@ async function run_tell(args, response, opts = {}) {
     process: fake_process,
     setTimeout,
     clearTimeout,
+    setInterval,
+    clearInterval,
     exports: {},
     module: module_obj,
     console: { log, error },
@@ -431,6 +433,8 @@ async function test_task_default_hides_tags_and_command_output() {
     assert_not_includes(result.stdout, '<RUN>');
     assert_not_includes(result.stderr, 'TASK_HIDDEN_OUT');
     assert_includes(result.stderr, 'Created task: task-001-hide');
+    // The task line comes first, before the first Thinking indicator.
+    assert.ok(result.stderr.indexOf('Created task:') < result.stderr.indexOf('Thinking...'));
     assert.deepStrictEqual(list_task_ids(result.home), ['task-001-hide']);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -482,6 +486,8 @@ async function test_task_without_yes_asks_and_skips_commands() {
     );
     assert.deepStrictEqual(result.execCalls, []);
     assert_includes(result.stderr, 'Command skipped by user.');
+    // The reason alone does not say which command was skipped.
+    assert_includes(result.stderr, '$ echo hi');
     assert_includes(result.stdout, 'Clean answer');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -865,6 +871,36 @@ async function test_task_extra_tag_warns() {
   }
 }
 
+async function test_task_empty_final_answer_prints_notice() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
+  try {
+    const result = await run_tell(['-t', '%Empty', '-y', '--max-chain', '2', 'go'], ['<RUN>echo hi</RUN>', ''], {
+      dir,
+    });
+    // The model can stay silent after the final-answer ask: say so on stderr.
+    assert_includes(result.stderr, 'No visible answer');
+    assert.strictEqual(result.stdout, '');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function test_task_discard_redirect_is_not_forbidden() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
+  try {
+    // `2>/dev/null` only discards output: it must run, not be skipped.
+    const result = await run_tell(['-t', '%Redirect', '-y', '--max-chain', '2', 'go'], [
+      '<RUN>cat package.json 2>/dev/null</RUN>',
+      'ok',
+    ], { dir, execStdout: '{}\n' });
+    assert.deepStrictEqual(result.execCalls, ['cat package.json 2>/dev/null']);
+    assert_not_includes(result.stderr, 'Command skipped');
+    assert_includes(result.stdout, 'ok');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function test_task_think_tag_is_inert() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
   try {
@@ -1098,6 +1134,8 @@ describe('task delegation is task-only', () => {
   it('survives a log write failure', test_log_write_failure_does_not_abort);
   it('resumes on a repeated prompt', test_task_same_prompt_resumes);
   it('warns on an extra delegation tag', test_task_extra_tag_warns);
+  it('prints a notice when the model gives no answer', test_task_empty_final_answer_prints_notice);
+  it('runs a command that only discards stderr', test_task_discard_redirect_is_not_forbidden);
   it('treats think-wrapped tags as inert', test_task_think_tag_is_inert);
   it('treats poisoned saved context as inert', test_task_poisoned_context_is_inert);
   it('never auto-approves a high-risk child command', test_task_high_risk_child_never_auto_approved);

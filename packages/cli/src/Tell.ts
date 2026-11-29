@@ -897,6 +897,10 @@ async function confirm_command(script: string, justification?: string, redact?: 
       if (settled) return;
       settled = true;
       rl.close();
+      // The answer leaves the cursor on the question line: end it and keep a
+      // persistent record, or the next write erases the script from the screen.
+      const verdict = value === 'always' ? '✓ always' : value ? '✓ approved (once)' : '✗ denied';
+      process.stderr.write(`\n${verdict}\n`);
       resolve(value);
     };
 
@@ -1104,6 +1108,9 @@ function print_command_output(output: string): void {
 // Child activity rendering lives in `./delegation-display` (one live line, the
 // summary line and the optional `--delegation` tree).
 
+// Live delegation glyph refresh (the spinner) while the silent child works.
+const DELEGATION_SPINNER_MS = 250;
+
 // Follow-up instruction for resumed chain rounds (legacy wording, kept
 // verbatim: the pinned suites match on it and forbid `Conversation so far:`).
 // A resume only happens after a declined command, so name the ban: the model
@@ -1204,6 +1211,7 @@ async function run_response_loop(
     stream: state.stream,
     think: state.think,
     hide_tags: !state.showTags,
+    is_chain: state.autoContinue,
     ...(state.temperature !== undefined ? { temperature: state.temperature } : {}),
     on_raw: (response) => {
       last_raw = response;
@@ -1298,10 +1306,18 @@ async function run_response_loop(
             is_tty: process.stderr.isTTY === true,
             is_verbose: state.showDelegation,
             is_show_output: state.showOutput && !state.showDelegation,
+            columns: process.stderr.columns ?? 0,
           });
           active_display = display;
           display.begin(request.kind, objective);
           const started_ms = Date.now();
+          const spinner =
+            process.stderr.isTTY === true
+              ? setInterval(() => {
+                  display.tick();
+                }, DELEGATION_SPINNER_MS)
+              : null;
+          spinner?.unref();
           try {
             const delegation_result: DelegationResult = await delegation_runner({
               ...request,
@@ -1341,6 +1357,11 @@ async function run_response_loop(
             }
             return delegation_result;
           } finally {
+            if (spinner !== null) {
+              clearInterval(spinner);
+            } else {
+              // No live line on a pipe: no spinner to stop.
+            }
             display.close();
             active_display = null;
           }
@@ -1381,6 +1402,7 @@ async function run_response_loop(
       const result_text = disabled
         ? `Command execution disabled — not run:\n${event.script}`
         : format_command_skipped(event.script);
+      const safe_script = sanitize_approval_text(event.script, redact);
       if (disabled) {
         process.stderr.write('\x1b[33mCommand execution disabled (--no-exec).\x1b[0m\n');
       } else {
@@ -1389,6 +1411,8 @@ async function run_response_loop(
         const reason = detail === undefined ? '' : ` Reason: ${detail}.`;
         process.stderr.write(`\x1b[33mCommand skipped by user.${reason}\x1b[0m\n`);
       }
+      // The reason alone does not say which command it was.
+      process.stderr.write(`  $ ${safe_script}\n`);
       append_log(log, result_text);
       remember_command_result(state, result_text);
       if (state.saveContext) save_incremental_context(contextPath, previousContext, state);
@@ -1453,6 +1477,7 @@ async function run_response_loop(
   // commands: a tag-only parent answer strips to empty text with no
   // commands. The "asking for final answer" line accompanies the actual
   // final call at the round cap, never a budget end without one (F9).
+  let visible_answer = result.text;
   if (needs_final_answer({ commands_ran: result.commands.length > 0, delegated: did_delegate, text: result.text })) {
     if (budget_ended) {
       process.stderr.write(`\x1b[33mChain limit reached (${chain_budget}); asking for final answer.\x1b[0m\n`);
@@ -1462,11 +1487,19 @@ async function run_response_loop(
     const final_prompt = `${strip_think_tags(conversation_text(state))}\n\n${FINAL_ANSWER_INSTRUCTION}`;
     const final_response = await model.ask(final_prompt, { system, stream: false });
     const final_text = strip_delegation_tags(strip_run_tags(strip_think_tags(final_response)));
+    visible_answer = final_text;
     if (final_text && !state.stream) console.log(final_text);
   } else if (result.text && !state.stream) {
     console.log(result.text);
   } else {
     // Streaming already printed live (trailing newline handled in the port).
+  }
+  if (visible_answer.trim() === '') {
+    // The model can stay silent after the final-answer ask; say so, or the run
+    // ends with a blank terminal and looks broken.
+    process.stderr.write('\x1b[33mNo visible answer — the model returned no text.\x1b[0m\n');
+  } else {
+    // The answer reached the screen (or stdout).
   }
 }
 
@@ -1930,13 +1963,13 @@ async function run_tell(
       ...collect_sensitive_file_secrets(process.cwd()),
     ];
     const redact = create_secret_redactor(secret_values);
-    lock_process_environment();
-    await run_response_loop(ai, state, log, context_path, previous_context, redact);
     if (task_verb !== null) {
       process.stderr.write(`\x1b[2m${task_verb}\x1b[0m\n`);
     } else {
       // Legacy context paths announce themselves before the run.
     }
+    lock_process_environment();
+    await run_response_loop(ai, state, log, context_path, previous_context, redact);
   } catch (error) {
     // A run that never persisted its context must not keep the claimed number.
     discard_unused_task(task);

@@ -29,9 +29,18 @@ new Function('require', 'module', 'exports', compile_cli_source('mentions.ts'))(
   mentions_module.exports,
 );
 
+const display_module = { exports: {} };
+new Function('require', 'module', 'exports', compile_cli_source('delegation-display.ts'))(
+  require,
+  display_module,
+  display_module.exports,
+);
+
 function test_require(name) {
   if (name === './mentions') {
     return mentions_module.exports;
+  } else if (name === './delegation-display') {
+    return display_module.exports;
   } else {
     return require(name);
   }
@@ -450,6 +459,19 @@ describe('cli core config resolves once per invocation', () => {
     const chained = adapters.resolve_cli_core_config({ exec: true, chain: true });
     assert.strictEqual(chained.exec_enabled, true);
     assert.strictEqual(chained.chain, true);
+  });
+});
+
+describe('repair_tell_tags', () => {
+  it('turns a native tool-call closer back into the open tell tag closer', () => {
+    const closer = `</｜DSML｜ parameter>`;
+    const raw = ['<RUN>', 'ls -la', closer, `</｜DSML｜ invoke>`].join('\n');
+    assert.strictEqual(adapters.repair_tell_tags(raw), ['<RUN>', 'ls -la', '</RUN>'].join('\n'));
+  });
+
+  it('leaves a clean response untouched', () => {
+    const clean = '<RUN>\necho hi\n</RUN>\nDone.';
+    assert.strictEqual(adapters.repair_tell_tags(clean), clean);
   });
 });
 

@@ -46,6 +46,7 @@ function make_display(options) {
     is_tty: false,
     is_verbose: false,
     is_show_output: false,
+    columns: 100,
     ...options,
   });
   return { view, text: () => chunks.join('') };
@@ -160,6 +161,65 @@ describe('indent_record', () => {
   });
 });
 
+describe('create_text_animation', () => {
+  it('cycles the frames in order at the requested rate', () => {
+    const animation = display.create_text_animation({ frames: ['a', 'b', 'c'], per_second: 4, random: false });
+    assert.deepStrictEqual(
+      [animation.next(), animation.next(), animation.next(), animation.next()],
+      [
+        { frame: 'a', delay_ms: 250 },
+        { frame: 'b', delay_ms: 250 },
+        { frame: 'c', delay_ms: 250 },
+        { frame: 'a', delay_ms: 250 },
+      ],
+    );
+  });
+
+  it('clamps the rate to the theoretical limit', () => {
+    assert.strictEqual(display.create_text_animation({ frames: ['a'], per_second: 100 }).next().delay_ms, 100);
+    assert.strictEqual(display.create_text_animation({ frames: ['a'], per_second: 0 }).next().delay_ms, 1000);
+    assert.strictEqual(display.create_text_animation({ frames: ['a'] }).next().delay_ms, 250);
+  });
+
+  it('never repeats the current frame in random mode', () => {
+    const animation = display.create_text_animation({ frames: ['a', 'b', 'c', 'd'], per_second: 4, random: true });
+    let previous = animation.next().frame;
+    for (let index = 0; index < 50; index += 1) {
+      const frame = animation.next().frame;
+      assert.notStrictEqual(frame, previous);
+      previous = frame;
+    }
+  });
+
+  it('falls back to the Thinking frames', () => {
+    const animation = display.create_text_animation({ frames: [] });
+    assert.strictEqual(animation.next().frame, 'Thinking.');
+    assert.strictEqual(animation.next().frame, 'Thinking..');
+    assert.strictEqual(animation.next().frame, 'Thinking...');
+  });
+});
+
+describe('fit_round_line', () => {
+  it('keeps a short line untouched', () => {
+    assert.strictEqual(display.fit_round_line('short line', 80), 'short line');
+  });
+
+  it('cuts at the last space and adds three dots', () => {
+    const line =
+      'Inspecting the `packages/core` directory to understand the core package structure and its source files.';
+    assert.strictEqual(
+      display.fit_round_line(line, 80),
+      'Inspecting the `packages/core` directory to understand the core package ...',
+    );
+  });
+
+  it('hard-cuts a single long word', () => {
+    const line = display.fit_round_line('a'.repeat(200), 40);
+    assert.ok(line.endsWith(' ...'));
+    assert.ok(line.length <= 39, `line was ${line.length}`);
+  });
+});
+
 describe('create_delegation_display', () => {
   it('prints one persistent start line and one summary on a pipe', () => {
     const { view, text } = make_display({});
@@ -193,6 +253,15 @@ describe('create_delegation_display', () => {
     const before = text();
     view.event({ type: 'text', text: 'thinking\n' });
     assert.strictEqual(text(), before);
+  });
+
+  it('caps the live line to the terminal width', () => {
+    const { view, text } = make_display({ is_tty: true, columns: 30 });
+    view.begin('research', 'a'.repeat(80));
+    const raw = text().replace(/\x1b\[[0-9;]*m/g, '');
+    // A wrapped live line would leave a copy behind on every rewrite.
+    assert.ok(raw.length <= 29, `live line was ${raw.length} chars`);
+    assert.ok(raw.endsWith(' ...'), raw);
   });
 
   it('prints the child tree with --delegation', () => {
@@ -234,11 +303,48 @@ describe('create_delegation_display', () => {
     );
   });
 
+  it('does not animate in --delegation mode', () => {
+    const { view, text } = make_display({ is_tty: true, is_verbose: true });
+    view.begin('research', 'list the files');
+    const before = text();
+    view.tick();
+    assert.strictEqual(text(), before);
+  });
+
+  it('advances the live glyph on tick', () => {
+    const { view, text } = make_display({ is_tty: true });
+    view.begin('research', 'list the files');
+    view.tick();
+    const raw = text().replace(/\x1b\[[0-9;]*m/g, '');
+    assert.ok(raw.includes('⋯ research — list the files'), raw);
+  });
+
   it('erases the live line when the run ends without a summary', () => {
     const { view, text } = make_display({ is_tty: true });
     view.begin('research', 'list the files');
     view.close();
     assert.strictEqual(text(), `${DIM}⋮ research — list the files${RESET}${CLEAR_LINE}`);
+  });
+
+  it('keeps the facts when the summary line is too long', () => {
+    const { view, text } = make_display({ is_tty: true, columns: 60 });
+    view.begin('research', 'a'.repeat(60));
+    view.finish({
+      kind: 'research',
+      status: 'DONE',
+      objective: 'a'.repeat(60),
+      elapsed_ms: 1000,
+      facts: FACTS,
+    });
+    // The TTY stream keeps the erased live line before the summary: take the
+    // text after the last carriage return.
+    const raw = text().replace(/\x1b\[[0-9;]*m/g, '');
+    const line = raw.split('\r').pop().split('\n')[0].replace(/^\x1b\[K/, '');
+    assert.ok(line.length <= 59, `summary was ${line.length} chars: ${line}`);
+    // The objective gives way; the facts never do.
+    assert.ok(line.includes('2 rounds'));
+    assert.ok(line.includes('1 command'));
+    assert.ok(line.includes('1.0s'));
   });
 
   it('ignores events after the summary', () => {

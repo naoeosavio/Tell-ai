@@ -24,6 +24,7 @@ import {
   type TellResult,
 } from '@tell-ai/core';
 import { type AskInstance, sanitize_reasoning } from '@tell-ai/sdk';
+import { create_text_animation, fit_round_line, THINKING_FRAMES, THINKING_RATE } from './delegation-display';
 import { is_outside_cwd } from './mentions';
 
 /** Re-exported core runtime factory so the CLI consumes a single seam. */
@@ -307,6 +308,8 @@ export type CliModelIO = {
   think: boolean;
   /** Hide `<RUN>`/`<DELEGATE>`/`<SUBTASK>` blocks from the live stream (default off = show). */
   hide_tags?: boolean;
+  /** True in chain/task mode: route a round's prose after the round decides. */
+  is_chain?: boolean;
   /** Receives the full raw response of every round (feeds log/timeline). */
   on_raw?: (response: string) => void;
   /** Sampling temperature 0..2, forwarded only when present. */
@@ -370,7 +373,7 @@ async function ask_silently(ai: AskInstance, message: string, system: string, io
       process.stderr.write('\r\x1b[K');
     }
   }
-  response = sanitize_wrapped_reasoning(response);
+  response = repair_tell_tags(sanitize_wrapped_reasoning(response));
   if (io.silent === true) {
     return response;
   }
@@ -387,13 +390,17 @@ async function ask_silently(ai: AskInstance, message: string, system: string, io
 const HIDDEN_STREAM_TAGS = ['run', 'delegate', 'subtask'] as const;
 /** Longest opener (`<delegate>` / `<subtask>`), used for cross-chunk tails. */
 const MAX_STREAM_OPENER = Math.max(...HIDDEN_STREAM_TAGS.map((tag) => tag.length + 2));
+/** Withheld chars after which an opener is prose, not a block (`<RUN>` in a sentence). */
+const MAX_HIDDEN_BLOCK_CHARS = 16 * 1024;
 
 /** Streaming filter that drops protocol tag blocks while keeping prose. */
 type TagHider = {
   /** Feeds a delta and returns the visible prefix. */
   push(chunk: string): string;
-  /** Returns the remaining visible text (an unclosed tag is dropped). */
+  /** Returns the remaining visible text (an unclosed tag is prose). */
   flush(): string;
+  /** True when the round is narration: a closed block and no text after it. */
+  is_narration(): boolean;
 };
 
 /**
@@ -404,13 +411,70 @@ type TagHider = {
  * approval prompt keeps the script) and the delegation objective noise. The
  * filter is deliberately simple: case-insensitive opener/closer pairs, a small
  * tail buffer for tags split across deltas, and no markdown-fence awareness —
- * a literal tag inside a fence is hidden too (use `--tags` to see it).
+ * a literal tag inside a fence is hidden too (use `--tags` to see it). Only a
+ * closed pair is a block: an opener that never closes is prose (`use <RUN> to
+ * ...`), so its text comes back instead of truncating the answer.
  *
  * @returns A push/flush filter.
  */
+/** A native tool-call closer some models emit instead of `</RUN>`. */
+const TOOL_CALL_CLOSE_PATTERN = /\n?<\/[^\n<>]*(?:DSML|｜)[^\n<>]*>/i;
+
+/** Longest tool-call marker kept buffered across deltas (whole line enough). */
+const TOOL_CALL_TAIL = 64;
+
+/** The same markers, for stripping them out of the visible stream. */
+const TOOL_CALL_CLOSE_ALL = /\n?<\/[^\n<>]*(?:DSML|｜)[^\n<>]*>/gi;
+
+/** One line that is only a tool-call closer (DSML or the full-width bar). */
+const TOOL_CALL_CLOSE_LINE = /^\s*<\/[^\n<>]*(?:DSML|｜)[^\n<>]*>\s*$/im;
+
+/** A tell protocol tag (opener or closer). */
+const TELL_TAG_PATTERN = /<(\/?)(RUN|DELEGATE|SUBTASK)>/gi;
+
+/**
+ * Repairs the native tool-call closers some models emit.
+ *
+ * DeepSeek-style models sometimes close a tell block with their own markup
+ * (`</|<bar>DSML<bar> parameter>`) instead of `</RUN>`. The lines are model
+ * noise: a closer while a tell tag is open becomes the matching closer, and a
+ * stray closer line is dropped. Everything else is left untouched.
+ *
+ * @param text - Raw model response.
+ * @returns The response with well-formed tell tags.
+ */
+export function repair_tell_tags(text: string): string {
+  if (!TOOL_CALL_CLOSE_LINE.test(text)) {
+    return text;
+  } else {
+    const lines = text.split('\n');
+    const out: string[] = [];
+    let open: string | null = null;
+    for (const line of lines) {
+      if (TOOL_CALL_CLOSE_LINE.test(line)) {
+        if (open !== null) {
+          out.push(`</${open}>`);
+          open = null;
+        } else {
+          // Stray tool-call markup: drop it.
+        }
+      } else {
+        out.push(line);
+        for (const match of line.matchAll(TELL_TAG_PATTERN)) {
+          open = match[1] === '/' ? null : (match[2] ?? '').toUpperCase();
+        }
+      }
+    }
+    return out.join('\n');
+  }
+}
+
 function create_tag_hider(): TagHider {
   let buffer = '';
   let closer: string | null = null;
+  let hidden = '';
+  let saw_tag = false;
+  let has_tail = false;
 
   const find_opener = (text: string): { at: number; length: number } | null => {
     const lower = text.toLowerCase();
@@ -432,41 +496,114 @@ function create_tag_hider(): TagHider {
       for (;;) {
         if (closer !== null) {
           const at = buffer.toLowerCase().indexOf(closer);
+          const tool_call = TOOL_CALL_CLOSE_PATTERN.exec(buffer);
+          if (tool_call !== null && (at === -1 || tool_call.index < at)) {
+            // A native tool-call closer ends the block: drop the marker.
+            hidden = '';
+            saw_tag = true;
+            buffer = buffer.slice(tool_call.index + tool_call[0].length);
+            closer = null;
+            continue;
+          }
           if (at === -1) {
-            // Discard hidden content, keeping only a possible partial closer.
-            const keep = Math.max(0, closer.length - 1);
+            // Withhold the body, keeping a possible partial closer or marker.
+            const keep = Math.max(0, Math.max(closer.length, TOOL_CALL_TAIL) - 1);
             if (buffer.length > keep) {
+              hidden += buffer.slice(0, buffer.length - keep);
               buffer = buffer.slice(buffer.length - keep);
+            }
+            if (hidden.length > MAX_HIDDEN_BLOCK_CHARS) {
+              // The opener never closed: it is prose that names the tag.
+              out += hidden + buffer;
+              hidden = '';
+              buffer = '';
+              closer = null;
+            } else {
+              // Still inside a possible block.
             }
             return out;
           }
+          // A closed pair is a block: drop it and resume after the closer.
+          hidden = '';
+          saw_tag = true;
           buffer = buffer.slice(at + closer.length);
           closer = null;
         } else {
+          // Model tool-call markup outside a block is noise, never prose.
+          buffer = buffer.replace(TOOL_CALL_CLOSE_ALL, '');
           const opener = find_opener(buffer);
           if (opener === null) {
-            // Emit text but keep a tail that could start a split opener.
-            const keep = Math.max(0, MAX_STREAM_OPENER - 1);
+            // Emit text but keep a tail that could start a split opener/marker.
+            const keep = Math.max(0, Math.max(MAX_STREAM_OPENER, TOOL_CALL_TAIL) - 1);
             if (buffer.length > keep) {
               out += buffer.slice(0, buffer.length - keep);
+              if (saw_tag) {
+                // Text after a block is the same-round answer, not narration.
+                has_tail = true;
+              } else {
+                // Text before the first block is narration.
+              }
               buffer = buffer.slice(buffer.length - keep);
             }
             return out;
           }
           out += buffer.slice(0, opener.at);
+          has_tail = false;
           const tag = buffer.slice(opener.at + 1, opener.at + opener.length - 1).toLowerCase();
+          hidden = buffer.slice(opener.at, opener.at + opener.length);
           buffer = buffer.slice(opener.at + opener.length);
           closer = `</${tag}>`;
         }
       }
     },
     flush(): string {
-      const out = closer === null ? buffer : '';
+      // An unclosed opener is prose: give the withheld text back.
+      const out = closer === null ? buffer : hidden + buffer;
+      if (out !== '' && saw_tag) {
+        // Text held after a closed block is the same-round answer.
+        has_tail = true;
+      } else {
+        // Nothing held, or no block yet.
+      }
       buffer = '';
+      hidden = '';
       closer = null;
       return out;
     },
+    is_narration(): boolean {
+      return saw_tag && !has_tail;
+    },
   };
+}
+
+/**
+ * Prints one chain round once it ends.
+ *
+ * A narration round contributes one stderr line per paragraph, cut to the
+ * terminal width. The answer round prints its text whole on stdout. An empty
+ * round prints nothing.
+ *
+ * @param visible - Visible text collected during the round.
+ * @param is_narration - True when the round is narration (a closed block and no
+ * text after it).
+ */
+function finish_round_streams(visible: string, is_narration: boolean): void {
+  const body = visible.trimEnd();
+  if (body.trim() === '') {
+    return;
+  } else if (is_narration) {
+    const columns = process.stderr.columns ?? 0;
+    for (const paragraph of body.split('\n')) {
+      const line = paragraph.trim();
+      if (line !== '') {
+        process.stderr.write(`${fit_round_line(line, columns)}\n`);
+      } else {
+        // Blank line inside the round: nothing to print.
+      }
+    }
+  } else {
+    process.stdout.write(body.endsWith('\n') ? body : `${body}\n`);
+  }
 }
 
 /**
@@ -474,6 +611,8 @@ function create_tag_hider(): TagHider {
  *
  * Text deltas go to stdout as they arrive (markup included, exactly like the
  * historical path); reasoning prints dimmed on stderr only with `--think`.
+ * With a redirected stdout, chain/task mode streams the round's prose on
+ * stderr and writes the answer to stdout at the round end.
  * Returns the reconstructed raw response so log/context/`<RUN>` extraction
  * stay identical to the non-streaming path.
  *
@@ -484,22 +623,57 @@ function create_tag_hider(): TagHider {
  * @returns The reconstructed raw model response.
  */
 async function ask_streaming(ai: AskInstance, message: string, system: string, io: CliModelIO): Promise<string> {
-  process.stderr.write('\x1b[2mThinking...\x1b[0m');
-  let is_indicator_active = true;
+  let is_indicator_active = false;
   let is_reasoning_open = false;
+  let indicator_timer: ReturnType<typeof setInterval> | null = null;
   let text = '';
   let visible = '';
   let reasoning = '';
   const hider = io.hide_tags === true ? create_tag_hider() : null;
+  // Chain/task mode holds the round's prose until it ends: narration then
+  // prints one line per paragraph on stderr (cut to the terminal width) and
+  // the answer prints on stdout, so `tell … > answer.txt` keeps only the
+  // answer. `--tags` keeps the live raw stream.
+  const holds_prose = io.is_chain === true && hider !== null;
+  // The animated indicator is the live signal while a held round runs.
+  const animation =
+    holds_prose && process.stderr.isTTY === true
+      ? create_text_animation({ frames: THINKING_FRAMES, per_second: THINKING_RATE, random: false })
+      : null;
 
   const clear_indicator = (): void => {
-    if (!is_indicator_active) {
-      return;
+    if (indicator_timer !== null) {
+      clearInterval(indicator_timer);
+      indicator_timer = null;
     } else {
+      // No animation to stop.
+    }
+    if (is_indicator_active) {
       process.stderr.write('\r\x1b[K');
       is_indicator_active = false;
+    } else {
+      // Nothing on screen.
     }
   };
+
+  const start_indicator = (): void => {
+    if (animation === null) {
+      process.stderr.write('\x1b[2mThinking...\x1b[0m');
+      is_indicator_active = true;
+    } else {
+      const first = animation.next();
+      process.stderr.write(`\x1b[2m${first.frame}\x1b[0m`);
+      is_indicator_active = true;
+      indicator_timer = setInterval(() => {
+        process.stderr.write('\r\x1b[K');
+        const frame = animation.next();
+        process.stderr.write(`\x1b[2m${frame.frame}\x1b[0m`);
+      }, first.delay_ms);
+      indicator_timer.unref?.();
+    }
+  };
+
+  start_indicator();
 
   // Reasoning is a dim stderr block; close its line before text or at the end.
   const close_reasoning_line = (): void => {
@@ -529,13 +703,21 @@ async function ask_streaming(ai: AskInstance, message: string, system: string, i
           // Hidden reasoning still accumulates for the reconstruction.
         }
       } else if (event.type === 'text') {
-        clear_indicator();
+        if (holds_prose) {
+          // Held: the indicator keeps animating until the round ends.
+        } else {
+          clear_indicator();
+        }
         close_reasoning_line();
         text += event.text;
         const chunk = hider === null ? event.text : hider.push(event.text);
         if (chunk !== '') {
           visible += chunk;
-          process.stdout.write(chunk);
+          if (holds_prose) {
+            // Printed at the round end, one line per paragraph.
+          } else {
+            process.stdout.write(chunk);
+          }
         }
       } else {
         // reasoning_end: nothing to print, just close the dim block.
@@ -547,20 +729,29 @@ async function ask_streaming(ai: AskInstance, message: string, system: string, i
       const tail = hider.flush();
       if (tail !== '') {
         visible += tail;
-        process.stdout.write(tail);
+        if (holds_prose) {
+          // Printed at the round end with the rest of the round.
+        } else {
+          process.stdout.write(tail);
+        }
       }
     }
     clear_indicator();
     close_reasoning_line();
   }
 
-  const printed = hider === null ? text : visible;
-  if (printed && !printed.endsWith('\n')) {
-    process.stdout.write('\n');
+  if (holds_prose) {
+    finish_round_streams(visible, hider?.is_narration() === true);
   } else {
-    // Already terminated (or empty) — no extra newline.
+    const printed = hider === null ? text : visible;
+    if (printed && !printed.endsWith('\n')) {
+      process.stdout.write('\n');
+    } else {
+      // Already terminated (or empty) — no extra newline.
+    }
   }
-  const reconstructed = reasoning ? `<think>${reasoning}</think>\n${text}` : text;
+  const repaired = repair_tell_tags(text);
+  const reconstructed = reasoning ? `<think>${reasoning}</think>\n${repaired}` : repaired;
   io.on_raw?.(reconstructed);
   return reconstructed;
 }

@@ -43,6 +43,10 @@ const OUTPUT_MAX_LINES = 12;
 const TEXT_MAX_LINES = 8;
 /** Milliseconds in one second. */
 const SECOND_MS = 1000;
+/** Narrowest live line kept, whatever the terminal reports. */
+const MIN_LIVE_COLUMNS = 20;
+/** Width assumed when the terminal does not report one. */
+const DEFAULT_COLUMNS = 80;
 /** Loud seconds stay fractional only below this value. */
 const FRACTIONAL_SECONDS_MAX = 10;
 /** Milliseconds in one minute. */
@@ -72,6 +76,8 @@ export type DelegationDisplayOptions = {
   is_verbose: boolean;
   /** True with `--output` (without `--delegation`): show command output only. */
   is_show_output: boolean;
+  /** Terminal width; the live line never wraps past it. */
+  columns: number;
 };
 
 /** Host facts printed by the summary line. */
@@ -96,9 +102,109 @@ export type DelegationDisplay = {
   event: (event: DelegationChildEvent) => void;
   /** Replaces the live line with the summary line. */
   finish: (summary: DelegationSummary) => void;
+  /** Advances the live glyph and rewrites the line (call a few times a second). */
+  tick: () => void;
   /** Erases the live line when the child ends without a summary. */
   close: () => void;
 };
+
+/** Narrowest frame rate the thinking animation accepts. */
+export const MIN_ANIMATION_RATE = 1;
+/** Fastest frame rate: every frame is written and erased in place. */
+export const MAX_ANIMATION_RATE = 10;
+/** Frames of the delegation live glyph. */
+export const SPINNER_FRAMES: readonly string[] = ['⋮', '⋰', '⋯', '⋱'];
+/** Spinner frames per second while the child works. */
+export const SPINNER_RATE = 4;
+
+/** Default thinking frames. */
+export const THINKING_FRAMES: readonly string[] = ['Thinking.', 'Thinking..', 'Thinking...'];
+/** Default thinking frames per second. */
+export const THINKING_RATE = 4;
+
+/** Frames, rate and order of one in-place text animation. */
+export type TextAnimationOptions = {
+  /** Frames to cycle (an empty list falls back to `Thinking.` / `..` / `...`). */
+  frames: readonly string[];
+  /** Frames per second, clamped to 1..10 (default 4). */
+  per_second?: number;
+  /** True to pick random frames instead of the list order (default false). */
+  random?: boolean;
+};
+
+/** One in-place text animation (the caller owns the timer). */
+export type TextAnimation = {
+  /** Next frame and how long it stays on screen. */
+  next: () => { frame: string; delay_ms: number };
+};
+
+/**
+ * Builds the frame generator of an in-place text animation.
+ *
+ * The caller writes and erases each frame at the same spot; the rate is
+ * clamped because a text cannot be redrawn faster than the terminal.
+ *
+ * @param options - Frames, rate and order.
+ * @returns The frame generator.
+ */
+export function create_text_animation(options: TextAnimationOptions): TextAnimation {
+  const frames = options.frames.length > 0 ? options.frames : THINKING_FRAMES;
+  const rate = Math.min(
+    MAX_ANIMATION_RATE,
+    Math.max(MIN_ANIMATION_RATE, Math.round(options.per_second ?? THINKING_RATE)),
+  );
+  const delay_ms = Math.round(1000 / rate);
+  const random = options.random === true;
+  let index = -1;
+  return {
+    next(): { frame: string; delay_ms: number } {
+      if (random) {
+        let next = Math.floor(Math.random() * frames.length);
+        if (frames.length > 1 && next === index) {
+          next = (next + 1) % frames.length;
+        }
+        index = next;
+      } else {
+        index = (index + 1) % frames.length;
+      }
+      return { frame: frames[index] ?? '', delay_ms };
+    },
+  };
+}
+
+/**
+ * Cuts one line at the last space that fits, adding ` ...`.
+ *
+ * @param text - Text to cut.
+ * @param max_chars - Line budget in characters.
+ * @returns The line, trimmed and cut to the budget.
+ */
+function cut_line(text: string, max_chars: number): string {
+  const line = text.trim();
+  if (line.length <= max_chars) {
+    return line;
+  } else {
+    const room = Math.max(1, max_chars - 4);
+    const space = line.lastIndexOf(' ', room);
+    if (space > 0) {
+      return `${line.slice(0, space)} ...`;
+    } else {
+      return `${line.slice(0, room)} ...`;
+    }
+  }
+}
+
+/**
+ * Fits one narration line to the terminal width.
+ *
+ * @param text - Paragraph text.
+ * @param columns - Terminal width (0 or less keeps the 80-column default).
+ * @returns One line, cut at the last space with ` ...` when it does not fit.
+ */
+export function fit_round_line(text: string, columns: number): string {
+  const width = columns > 0 ? columns : DEFAULT_COLUMNS;
+  return cut_line(text, Math.max(MIN_LIVE_COLUMNS, width - 1));
+}
 
 /**
  * Collapses whitespace and caps one untrusted single-line label.
@@ -260,6 +366,59 @@ export function indent_record(record: string): string {
 }
 
 /**
+ * Caps one rendered line to the terminal width.
+ *
+ * A live line that wraps occupies several rows, and the carriage-return erase
+ * only clears the last one: every rewrite would leave a copy behind. The cap
+ * keeps the line on a single row.
+ *
+ * @param text - Rendered line.
+ * @param columns - Terminal width in characters.
+ * @returns The line, cut with a final ellipsis when it does not fit.
+ */
+function fit_line(text: string, columns: number): string {
+  const width = columns > 0 ? columns : DEFAULT_COLUMNS;
+  const budget = Math.max(MIN_LIVE_COLUMNS, width - 1);
+  if (text.length <= budget) {
+    return text;
+  } else {
+    return `${text.slice(0, budget - 1).trimEnd()}…`;
+  }
+}
+
+/**
+ * Builds the summary line within the terminal width.
+ *
+ * The facts (`2 rounds · 1 command · 22ms`) never give way: the objective is
+ * cut at a space instead.
+ *
+ * @param summary - Finished child facts.
+ * @param columns - Terminal width.
+ * @returns One actionable line.
+ */
+function fit_summary_line(summary: DelegationSummary, columns: number): string {
+  const width = columns > 0 ? columns : DEFAULT_COLUMNS;
+  const full = format_delegation_line(
+    summary.kind,
+    summary.objective,
+    summary.status,
+    summary.facts,
+    summary.elapsed_ms,
+  );
+  if (full.length <= width - 1) {
+    return full;
+  } else {
+    const label = `${KIND_LABELS[summary.kind]} — `;
+    const head = `${STATUS_GLYPHS[summary.status]} ${label}`;
+    const objective = one_line(summary.objective, OBJECTIVE_MAX_CHARS);
+    const tail = full.slice(head.length + objective.length);
+    const budget = width - 1 - head.length - tail.length;
+    const line = `${head}${cut_line(objective, Math.max(1, budget))}${tail}`;
+    return line.length <= width - 1 ? line : cut_line(line, width - 1);
+  }
+}
+
+/**
  * Returns the live suffix that names the current child action.
  *
  * @param event - Child event observed by the host.
@@ -291,6 +450,8 @@ export function create_delegation_display(options: DelegationDisplayOptions): De
   let is_line_active = false;
   let is_finished = false;
   let current_action: string | null = null;
+  const spinner = create_text_animation({ frames: SPINNER_FRAMES, per_second: SPINNER_RATE, random: false });
+  let glyph = spinner.next().frame;
 
   function clear_line(): void {
     if (is_line_active) {
@@ -306,17 +467,22 @@ export function create_delegation_display(options: DelegationDisplayOptions): De
     options.write(`${DIM}${text}${RESET}\n`);
   }
 
-  function redraw_line(action: string | null): void {
+  function redraw_line(action: string | null, force = false): void {
     if (!options.is_tty) {
       return;
-    } else if (is_line_active && action === current_action) {
+    } else if (!force && is_line_active && action === current_action) {
       // The line already shows this action: a rewrite would only flicker.
       return;
     } else {
       // A rewrite always starts by erasing the previous live line.
       clear_line();
       const suffix = action === null ? '' : ` · ${action}`;
-      options.write(`${DIM}${RUNNING_GLYPH} ${label}${suffix}${RESET}`);
+      const head = `${glyph} `;
+      const width = options.columns > 0 ? options.columns : DEFAULT_COLUMNS;
+      // The objective gives way first: the action stays visible.
+      const label_budget = Math.max(1, width - 1 - head.length - suffix.length);
+      const line = fit_line(`${head}${cut_line(label, label_budget)}${suffix}`, width);
+      options.write(`${DIM}${line}${RESET}`);
       is_line_active = true;
       current_action = action;
     }
@@ -339,7 +505,17 @@ export function create_delegation_display(options: DelegationDisplayOptions): De
         redraw_line(null);
       } else {
         // A pipe or the verbose mode keeps the start line on its own row.
-        write_line(`${RUNNING_GLYPH} ${label}`);
+        write_line(`${glyph} ${label}`);
+      }
+    },
+
+    tick(): void {
+      if (is_finished || !options.is_tty || options.is_verbose) {
+        // The verbose mode has no live line to animate.
+        return;
+      } else {
+        glyph = spinner.next().frame;
+        redraw_line(current_action, true);
       }
     },
 
@@ -369,13 +545,7 @@ export function create_delegation_display(options: DelegationDisplayOptions): De
 
     finish(summary: DelegationSummary): void {
       clear_line();
-      const line = format_delegation_line(
-        summary.kind,
-        summary.objective,
-        summary.status,
-        summary.facts,
-        summary.elapsed_ms,
-      );
+      const line = fit_summary_line(summary, options.columns);
       options.write(`${line}\n`);
       is_finished = true;
     },

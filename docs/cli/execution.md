@@ -29,6 +29,7 @@ Per command (single `<RUN>` block per round; only the first block runs):
 * Outside-cwd gate (`script_touches_outside_cwd`): with `-y`, any command referencing a path that resolves outside the working directory (reads included, mirroring the `@path` mention gate) needs confirmation. Tokens matched: absolute `/…`, `~/…`, `$HOME/…`, `../…`, `./…`, bare `..`/`~`, after `=`, inside quotes; resolution reuses `is_outside_cwd` from `mentions.ts` (lexical + symlink/realpath). When cwd IS `$HOME`, `~/x` resolves inside and stays allowed.
 * `--require-approval` makes the approval posture explicit: combined with `-y` the behavior is unchanged (safe commands auto-run, high-risk asks); alone every command asks, same as the default. It never weakens the gate and is forwarded by `-w`/`--web` to seed the sandbox's Require Approval toggle.
 * Non-TTY stdin: always reject (return `false`) — automation cannot be tricked into approving.
+* A skipped or disabled command prints the reason **and the script** (`  $ <script>`, sanitized), so the run says which command it was.
 * TTY prompt `Execute this command? [o]nce / [a]lways / [N]o` accepts `o`/`once`/`y`/`yes` (case-insensitive), `a`/`always`, and anything else rejects. Auto-rejects after `EXEC_TIMEOUT` (120s).
 
 ```bash

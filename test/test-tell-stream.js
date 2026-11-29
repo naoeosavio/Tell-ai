@@ -183,8 +183,8 @@ async function run_tell(args, response, opts = {}) {
     argv: ['node', 'Tell.js', ...args],
     env: sanitizedFakeEnv(home),
     stdin: fake_stdin(opts.stdin || '', opts),
-    stdout: { isTTY: false, write: write_stdout },
-    stderr: { isTTY: false, write: write_stderr },
+    stdout: { isTTY: Boolean(opts.stdoutTty), write: write_stdout },
+    stderr: { isTTY: false, write: write_stderr, columns: opts.columns ?? 80 },
     cwd: () => work,
     platform: process.platform,
     exitCode: undefined,
@@ -433,8 +433,10 @@ async function test_stream_chain_streams_each_round() {
     execStdout: 'OK\n',
   });
   assert.strictEqual(result.streamCalls.length, 2);
-  assert_includes(result.stdout, 'Checking now.');
+  // The round that requests work is narration (stderr); the answer keeps stdout.
+  assert_includes(result.stderr, 'Checking now.');
   assert_includes(result.stdout, 'All good.');
+  assert_not_includes(result.stdout, 'Checking now.');
   // The final visible answer is not printed twice.
   const occurrences = result.stdout.split('All good.').length - 1;
   assert.strictEqual(occurrences, 1, 'final streamed answer must appear exactly once');
@@ -456,6 +458,74 @@ async function test_stream_commands_still_detected_and_run() {
   assert_not_includes(result.stderr, 'HIDDEN_OUT');
   const occurrences = result.stdout.split('Done.').length - 1;
   assert.strictEqual(occurrences, 1, 'final answer must be streamed exactly once');
+}
+
+async function test_stream_chain_routes_narration_to_stderr() {
+  const result = await run_tell(['d', '--stream', '--chain', '-y', 'run it'], [
+    'Checking the tree.\n<RUN>echo hi</RUN>',
+    'All good.',
+  ], { execStdout: 'HIDDEN_OUT\n' });
+  // Redirected stdout: narration streams on stderr, stdout keeps the answer.
+  assert_includes(result.stderr, 'Checking the tree.');
+  assert_not_includes(result.stdout, 'Checking the tree.');
+  assert.strictEqual(result.stdout.trim(), 'All good.');
+  assert_not_includes(result.stdout, '<RUN>');
+  assert_not_includes(result.stdout, 'HIDDEN_OUT');
+}
+
+async function test_stream_chain_same_round_answer_keeps_stdout() {
+  const result = await run_tell(['d', '--stream', '--chain', '-y', 'run it'], [
+    '<RUN>echo hi</RUN>Clean answer',
+    'Done.',
+  ], { execStdout: 'OK\n' });
+  // Text after the last block is the answer of that round, not narration.
+  assert_includes(result.stdout, 'Clean answer');
+}
+
+async function test_stream_chain_splits_on_a_terminal() {
+  const result = await run_tell(['d', '--stream', '--chain', '-y', 'run it'], [
+    'Checking the tree.\n<RUN>echo hi</RUN>',
+    'All good.',
+  ], { stdoutTty: true });
+  // A terminal shows the same layout: narration on stderr, answer on stdout.
+  assert_includes(result.stderr, 'Checking the tree.');
+  assert_not_includes(result.stdout, 'Checking the tree.');
+  assert.strictEqual(result.stdout.trim(), 'All good.');
+}
+
+async function test_stream_chain_prints_one_line_per_paragraph() {
+  const result = await run_tell(['d', '--stream', '--chain', '-y', 'run it'], [
+    'First paragraph that is far too long for a narrow terminal and keeps going.\nSecond paragraph.\n<RUN>echo hi</RUN>',
+    'Done.',
+  ], { columns: 40 });
+  const clean = result.stderr.replace(/\x1b\[[0-9;]*m/g, '');
+  // One line per paragraph, each cut at the terminal width.
+  const first = clean.match(/First paragraph[^\r\n]*/);
+  assert.ok(first !== null, clean);
+  assert.ok(first[0].length <= 39, `narration line was ${first[0].length}`);
+  assert.ok(first[0].endsWith(' ...'));
+  assert.ok(clean.includes('Second paragraph.'));
+  assert.strictEqual((clean.match(/Second paragraph\./g) ?? []).length, 1);
+  assert.strictEqual(result.stdout.trim(), 'Done.');
+}
+
+async function test_stream_repairs_tool_call_closer() {
+  const closer = `</｜DSML｜ parameter>`;
+  const result = await run_tell(['d', '--stream', '--chain', '-y', 'run it'], [
+    ['<RUN>', 'echo hi', closer, `</｜DSML｜ invoke>`].join('\n'),
+    'done',
+  ], { execStdout: 'OK\n' });
+  // The native closer ends the block: the command runs and the noise is gone.
+  assert.deepStrictEqual(result.execCalls, ['echo hi']);
+  assert_not_includes(result.stderr, 'DSML');
+  assert.strictEqual(result.stdout.trim(), 'done');
+}
+
+async function test_stream_chain_keeps_unclosed_mention_on_stdout() {
+  const answer = 'Delega sub-tarefas (`<DELEGATE>`) para manter o contexto.\nFim da resposta.';
+  const result = await run_tell(['d', '--stream', '--chain', '-y', 'explain it'], [answer, 'All good.']);
+  // A mention that never closes is prose: it stays complete on stdout.
+  assert_includes(result.stdout, 'Fim da resposta.');
 }
 
 async function test_chain_tty_decline_skips_and_resumes() {
@@ -607,6 +677,12 @@ describe('tell stream output', () => {
   it('shows raw markup with --tags', test_tags_flag_shows_raw_markup);
   it('handles split deltas in the tag hider', test_default_tag_hider_handles_split_deltas);
   it('shows command output with --output', test_output_flag_shows_command_output);
+  it('routes chain narration to stderr and the answer to stdout', test_stream_chain_routes_narration_to_stderr);
+  it('keeps a same-round answer on stdout', test_stream_chain_same_round_answer_keeps_stdout);
+  it('keeps an unclosed mention on stdout in chain mode', test_stream_chain_keeps_unclosed_mention_on_stdout);
+  it('repairs a native tool-call closer', test_stream_repairs_tool_call_closer);
+  it('splits the streams on a terminal too', test_stream_chain_splits_on_a_terminal);
+  it('prints one narration line per paragraph', test_stream_chain_prints_one_line_per_paragraph);
 });
 
 describe('tell think without streaming', () => {
