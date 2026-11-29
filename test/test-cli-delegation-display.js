@@ -312,11 +312,16 @@ describe('create_delegation_display', () => {
   });
 
   it('advances the live glyph on tick', () => {
+    // The display takes the first frame at creation, so `begin` writes `⋮`
+    // and the first `tick` writes the next frame. Discovery (task 067): the
+    // old assertion pinned `⋯`, the third frame, and could never pass.
     const { view, text } = make_display({ is_tty: true });
     view.begin('research', 'list the files');
     view.tick();
     const raw = text().replace(/\x1b\[[0-9;]*m/g, '');
-    assert.ok(raw.includes('⋯ research — list the files'), raw);
+    assert.ok(raw.includes('⋮ research — list the files'), raw);
+    assert.ok(raw.includes('⋰ research — list the files'), raw);
+    assert.ok(!raw.includes('⋯ research — list the files'), 'one tick moves one frame');
   });
 
   it('erases the live line when the run ends without a summary', () => {
