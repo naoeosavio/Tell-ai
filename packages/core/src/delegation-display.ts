@@ -1,13 +1,19 @@
 /**
  * Terminal rendering of one delegated child run.
  *
- * The module never reads the process, so the caller injects the writer and the
- * TTY flag. The message shape is the contract: one live line while the child
- * works, one summary line with the host facts, and optional tree lines under
- * `--delegation` (never inside the parent context or log).
+ * Owned by `@tell-ai/core` so every host (CLI, Web, community agents) shares
+ * one renderer. The module never reads the process, so the caller injects the
+ * writer and the TTY flag. Events and facts are structural (`DisplayEvent`,
+ * `DisplayFacts`): any host whose shapes carry the same fields renders without
+ * importing the core delegation domain types. Kind labels and glyphs are
+ * injectable (`DisplayTheme`); the defaults are the CLI look. The message
+ * shape is the contract: one live line while the child works, one summary
+ * line with the host facts, and optional tree lines under `--delegation`
+ * (never inside the parent context or log).
  */
 
-import type { DelegationChildEvent, DelegationFacts, DelegationKind, DelegationStatus } from '@tell-ai/core';
+import type { DelegationStatus } from './delegation-status';
+import type { DelegationKind } from './delegation-tags';
 
 /** Glyph shown while the child works. */
 const RUNNING_GLYPH = '⋮';
@@ -58,16 +64,77 @@ const KIND_LABELS: Record<DelegationKind, string> = {
   build: 'subtask',
 };
 
-/** Glyph of one status line. */
-const STATUS_GLYPHS: Record<DelegationStatus, string> = {
-  DONE: DONE_GLYPH,
-  BLOCKED: BLOCKED_GLYPH,
-  'IN PROGRESS': PROGRESS_GLYPH,
-  SUPERSEDED: REUSED_GLYPH,
+/**
+ * One child activity a host can render, in structural form.
+ *
+ * Only the discriminant and the fields of the handled shapes are read;
+ * unknown shapes (approval life-cycle events, community extensions) render
+ * no detail lines. Core's `DelegationChildEvent` stays assignable, and any
+ * community shape carrying the same fields renders the same way.
+ */
+export type DisplayEvent = {
+  /** Discriminant (`command`, `text`, `skipped`, `error`, others pass through). */
+  type: string;
+  /** Script of a `command`, `skipped` or `error` event. */
+  script?: string | undefined;
+  /** Output of a `command` event. */
+  output?: string | undefined;
+  /** Body of a `text` event. */
+  text?: string | undefined;
+  /** Outcome label of a `skipped` event. */
+  status?: string | undefined;
+  /** Detail of a `skipped` event. */
+  reason?: string | undefined;
+  /** Message of an `error` event. */
+  error?: string | undefined;
 };
 
-/** Caller surfaces the display writes to and the two detail switches. */
-export type DelegationDisplayOptions = {
+/**
+ * Host facts of a finished child run, in structural form.
+ *
+ * Core's `DelegationFacts` stays assignable; community hosts report the
+ * subset they track.
+ */
+export type DisplayFacts = {
+  /** How many model rounds the child ran. */
+  rounds: number;
+  /** How many commands actually ran. */
+  commands_run: number;
+  /** How many commands were blocked. */
+  denied: number;
+  /** True when the round cap stopped the child with work pending. */
+  hit_cap?: boolean | undefined;
+};
+
+/** Glyph set of the delegation renderer. */
+export type DisplayGlyphs = {
+  /** Glyph shown while the child works. */
+  running: string;
+  /** Glyph of a finished child. */
+  done: string;
+  /** Glyph of a child blocked by policy or by an empty answer. */
+  blocked: string;
+  /** Glyph of a child stopped by its round cap. */
+  progress: string;
+  /** Glyph of a reused record (dedup hit, no child ran). */
+  reused: string;
+};
+
+/**
+ * Display overrides a host can inject (absent keeps the CLI defaults).
+ *
+ * Another lib or agent sets its own glyphs or kind labels without forking
+ * the renderer.
+ */
+export type DisplayTheme = {
+  /** Glyph overrides (missing glyphs keep the defaults). */
+  glyphs?: Partial<DisplayGlyphs> | undefined;
+  /** Kind label overrides, keyed by kind (unknown kinds print as-is). */
+  kind_labels?: Record<string, string> | undefined;
+};
+
+/** Caller surfaces the display writes to and the detail switches. */
+export type DelegationDisplayOptions<E extends DisplayEvent = DisplayEvent> = {
   /** Writes one chunk to the terminal (stderr in the CLI). */
   write: (text: string) => void;
   /** True when the writer is a TTY and the live line can be rewritten. */
@@ -78,30 +145,34 @@ export type DelegationDisplayOptions = {
   is_show_output: boolean;
   /** Terminal width; the live line never wraps past it. */
   columns: number;
+  /** Glyph and kind-label overrides (absent keeps the CLI defaults). */
+  theme?: DisplayTheme | undefined;
+  /** Custom event renderer (defaults to `format_child_event_lines`). */
+  format_event_lines?: ((event: E) => string[]) | undefined;
 };
 
 /** Host facts printed by the summary line. */
-export type DelegationSummary = {
+export type DelegationSummary<F extends DisplayFacts = DisplayFacts> = {
   /** Host-assigned status of the finished child. */
   status: DelegationStatus;
-  /** Kind of the delegation. */
-  kind: DelegationKind;
+  /** Kind of the delegation (unknown kinds print as-is). */
+  kind: string;
   /** One-line objective (already sanitized by the caller). */
   objective: string;
   /** Wall time of the child run in milliseconds. */
   elapsed_ms: number;
   /** Host-observed facts of the child run. */
-  facts: DelegationFacts;
+  facts: F;
 };
 
 /** Stateful renderer of one delegation on the terminal. */
-export type DelegationDisplay = {
+export type DelegationDisplay<E extends DisplayEvent = DisplayEvent, F extends DisplayFacts = DisplayFacts> = {
   /** Opens the delegation (live line on a TTY, persistent line otherwise). */
-  begin: (kind: DelegationKind, objective: string) => void;
+  begin: (kind: string, objective: string) => void;
   /** Renders one live child event. */
-  event: (event: DelegationChildEvent) => void;
+  event: (event: E) => void;
   /** Replaces the live line with the summary line. */
-  finish: (summary: DelegationSummary) => void;
+  finish: (summary: DelegationSummary<F>) => void;
   /** Advances the live glyph and rewrites the line (call a few times a second). */
   tick: () => void;
   /** Erases the live line when the child ends without a summary. */
@@ -137,6 +208,59 @@ export type TextAnimation = {
   /** Next frame and how long it stays on screen. */
   next: () => { frame: string; delay_ms: number };
 };
+
+/**
+ * Resolves the glyph set, filling missing overrides with the CLI defaults.
+ *
+ * @param theme - Host overrides (absent keeps every default).
+ * @returns The effective glyph set.
+ */
+function resolve_glyphs(theme?: DisplayTheme): DisplayGlyphs {
+  return {
+    running: theme?.glyphs?.running ?? RUNNING_GLYPH,
+    done: theme?.glyphs?.done ?? DONE_GLYPH,
+    blocked: theme?.glyphs?.blocked ?? BLOCKED_GLYPH,
+    progress: theme?.glyphs?.progress ?? PROGRESS_GLYPH,
+    reused: theme?.glyphs?.reused ?? REUSED_GLYPH,
+  };
+}
+
+/**
+ * Labels one delegation kind, falling back to the kind id for unknown kinds.
+ *
+ * @param kind - Delegation kind (community agents may use their own ids).
+ * @param theme - Host label overrides.
+ * @returns The label shown before the objective.
+ */
+function kind_label(kind: string, theme?: DisplayTheme): string {
+  const override = theme?.kind_labels?.[kind];
+  if (override !== undefined) {
+    return override;
+  } else if (kind === 'research' || kind === 'build') {
+    return KIND_LABELS[kind];
+  } else {
+    return kind;
+  }
+}
+
+/**
+ * Returns the glyph of one finished status.
+ *
+ * @param status - Host status of the finished child.
+ * @param glyphs - Effective glyph set.
+ * @returns The glyph shown before the summary line.
+ */
+function status_glyph(status: DelegationStatus, glyphs: DisplayGlyphs): string {
+  if (status === 'DONE') {
+    return glyphs.done;
+  } else if (status === 'BLOCKED') {
+    return glyphs.blocked;
+  } else if (status === 'IN PROGRESS') {
+    return glyphs.progress;
+  } else {
+    return glyphs.reused;
+  }
+}
 
 /**
  * Builds the frame generator of an in-place text animation.
@@ -249,11 +373,11 @@ export function format_duration(elapsed_ms: number): string {
  * Denied commands appear only when present: the common success line stays
  * short.
  *
- * @param facts - Host-observed facts of the child run.
+ * @param facts - Host-observed facts of the finished child.
  * @returns Text such as `2 rounds · 3 commands · 1 denied`.
  */
-export function format_facts(facts: DelegationFacts): string {
-  const rounds = `${facts.rounds} ${facts.rounds === 1 ? 'round' : 'rounds'}${facts.hit_cap ? ' (cap)' : ''}`;
+export function format_facts(facts: DisplayFacts): string {
+  const rounds = `${facts.rounds} ${facts.rounds === 1 ? 'round' : 'rounds'}${facts.hit_cap === true ? ' (cap)' : ''}`;
   const commands = `${facts.commands_run} ${facts.commands_run === 1 ? 'command' : 'commands'}`;
   const parts = [rounds, commands];
   if (facts.denied > 0) {
@@ -270,25 +394,28 @@ export function format_facts(facts: DelegationFacts): string {
  * Without a status the line is the running form. A superseded record has no
  * child facts, so it prints the reuse instead of counts and time.
  *
- * @param kind - Delegation kind.
+ * @param kind - Delegation kind (unknown kinds print as-is).
  * @param objective - One-line objective.
  * @param status - Host status (undefined while the child works).
  * @param facts - Host facts of a finished child.
  * @param elapsed_ms - Wall time of the child run.
+ * @param theme - Glyph and kind-label overrides.
  * @returns The one-line status text.
  */
 export function format_delegation_line(
-  kind: DelegationKind,
+  kind: string,
   objective: string,
   status?: DelegationStatus,
-  facts?: DelegationFacts,
+  facts?: DisplayFacts,
   elapsed_ms = 0,
+  theme?: DisplayTheme,
 ): string {
-  const label = `${KIND_LABELS[kind]} — ${one_line(objective, OBJECTIVE_MAX_CHARS)}`;
+  const glyphs = resolve_glyphs(theme);
+  const label = `${kind_label(kind, theme)} — ${one_line(objective, OBJECTIVE_MAX_CHARS)}`;
   if (status === undefined) {
-    return `${RUNNING_GLYPH} ${label}`;
+    return `${glyphs.running} ${label}`;
   } else if (status === 'SUPERSEDED') {
-    return `${REUSED_GLYPH} ${label} · reused record`;
+    return `${glyphs.reused} ${label} · reused record`;
   } else {
     const parts = [label];
     if (facts !== undefined) {
@@ -297,7 +424,7 @@ export function format_delegation_line(
       // No facts to print (defensive: the runner always supplies them).
     }
     parts.push(format_duration(elapsed_ms));
-    return `${STATUS_GLYPHS[status]} ${parts.join(' · ')}`;
+    return `${status_glyph(status, glyphs)} ${parts.join(' · ')}`;
   }
 }
 
@@ -327,26 +454,27 @@ function cap_lines(text: string, max_lines: number): string[] {
  * Formats the detail lines of one child event.
  *
  * Approval life-cycle events are dropped: the CLI child never asks, so they
- * would only add noise.
+ * would only add noise. Unknown shapes render no lines.
  *
  * @param event - Child event observed by the host.
  * @returns The lines to print, already prefixed; empty when nothing prints.
  */
-export function format_child_event_lines(event: DelegationChildEvent): string[] {
+export function format_child_event_lines(event: DisplayEvent): string[] {
   if (event.type === 'command') {
-    const lines = [`${DETAIL_PREFIX}$ ${one_line(event.script, DETAIL_SCRIPT_MAX_CHARS)}`];
-    for (const line of cap_lines(event.output, OUTPUT_MAX_LINES)) {
+    const lines = [`${DETAIL_PREFIX}$ ${one_line(event.script ?? '', DETAIL_SCRIPT_MAX_CHARS)}`];
+    for (const line of cap_lines(event.output ?? '', OUTPUT_MAX_LINES)) {
       lines.push(`${DETAIL_PREFIX}${line}`);
     }
     return lines;
   } else if (event.type === 'text') {
-    return cap_lines(event.text, TEXT_MAX_LINES).map((line) => `${DETAIL_PREFIX}${line}`);
+    return cap_lines(event.text ?? '', TEXT_MAX_LINES).map((line) => `${DETAIL_PREFIX}${line}`);
   } else if (event.type === 'skipped') {
+    const outcome = event.status ?? 'skipped';
     const reason = event.reason === undefined || event.reason.trim() === '' ? '' : ` (${event.reason.trim()})`;
-    return [`${DETAIL_PREFIX}${event.status}${reason}: ${one_line(event.script, DETAIL_SCRIPT_MAX_CHARS)}`];
+    return [`${DETAIL_PREFIX}${outcome}${reason}: ${one_line(event.script ?? '', DETAIL_SCRIPT_MAX_CHARS)}`];
   } else if (event.type === 'error') {
-    const message = one_line(event.error, DETAIL_SCRIPT_MAX_CHARS);
-    return [`${DETAIL_PREFIX}error: ${one_line(event.script, DETAIL_SCRIPT_MAX_CHARS)}: ${message}`];
+    const message = one_line(event.error ?? '', DETAIL_SCRIPT_MAX_CHARS);
+    return [`${DETAIL_PREFIX}error: ${one_line(event.script ?? '', DETAIL_SCRIPT_MAX_CHARS)}: ${message}`];
   } else {
     return [];
   }
@@ -394,9 +522,14 @@ function fit_line(text: string, columns: number): string {
  *
  * @param summary - Finished child facts.
  * @param columns - Terminal width.
+ * @param theme - Glyph and kind-label overrides.
  * @returns One actionable line.
  */
-function fit_summary_line(summary: DelegationSummary, columns: number): string {
+function fit_summary_line<F extends DisplayFacts>(
+  summary: DelegationSummary<F>,
+  columns: number,
+  theme?: DisplayTheme,
+): string {
   const width = columns > 0 ? columns : DEFAULT_COLUMNS;
   const full = format_delegation_line(
     summary.kind,
@@ -404,17 +537,23 @@ function fit_summary_line(summary: DelegationSummary, columns: number): string {
     summary.status,
     summary.facts,
     summary.elapsed_ms,
+    theme,
   );
   if (full.length <= width - 1) {
     return full;
   } else {
-    const label = `${KIND_LABELS[summary.kind]} — `;
-    const head = `${STATUS_GLYPHS[summary.status]} ${label}`;
+    const glyphs = resolve_glyphs(theme);
+    const label = `${kind_label(summary.kind, theme)} — `;
+    const head = `${status_glyph(summary.status, glyphs)} ${label}`;
     const objective = one_line(summary.objective, OBJECTIVE_MAX_CHARS);
     const tail = full.slice(head.length + objective.length);
     const budget = width - 1 - head.length - tail.length;
     const line = `${head}${cut_line(objective, Math.max(1, budget))}${tail}`;
-    return line.length <= width - 1 ? line : cut_line(line, width - 1);
+    if (line.length <= width - 1) {
+      return line;
+    } else {
+      return cut_line(line, width - 1);
+    }
   }
 }
 
@@ -424,13 +563,13 @@ function fit_summary_line(summary: DelegationSummary, columns: number): string {
  * @param event - Child event observed by the host.
  * @returns The suffix text, or null when the event adds no action.
  */
-function live_action(event: DelegationChildEvent): string | null {
+function live_action(event: DisplayEvent): string | null {
   if (event.type === 'command') {
-    return `$ ${one_line(event.script, LIVE_SCRIPT_MAX_CHARS)}`;
+    return `$ ${one_line(event.script ?? '', LIVE_SCRIPT_MAX_CHARS)}`;
   } else if (event.type === 'skipped') {
-    return `${event.status}: ${one_line(event.script, LIVE_SCRIPT_MAX_CHARS)}`;
+    return `${event.status ?? 'skipped'}: ${one_line(event.script ?? '', LIVE_SCRIPT_MAX_CHARS)}`;
   } else if (event.type === 'error') {
-    return `error: ${one_line(event.script, LIVE_SCRIPT_MAX_CHARS)}`;
+    return `error: ${one_line(event.script ?? '', LIVE_SCRIPT_MAX_CHARS)}`;
   } else {
     return null;
   }
@@ -445,11 +584,15 @@ function live_action(event: DelegationChildEvent): string | null {
  * @param options - Writer and display switches of the host.
  * @returns The display object for one delegation.
  */
-export function create_delegation_display(options: DelegationDisplayOptions): DelegationDisplay {
+export function create_delegation_display<E extends DisplayEvent = DisplayEvent, F extends DisplayFacts = DisplayFacts>(
+  options: DelegationDisplayOptions<E>,
+): DelegationDisplay<E, F> {
   let label = '';
   let is_line_active = false;
   let is_finished = false;
   let current_action: string | null = null;
+  const glyphs = resolve_glyphs(options.theme);
+  const format_lines: (event: E) => string[] = options.format_event_lines ?? format_child_event_lines;
   const spinner = create_text_animation({ frames: SPINNER_FRAMES, per_second: SPINNER_RATE, random: false });
   let glyph = spinner.next().frame;
 
@@ -488,7 +631,7 @@ export function create_delegation_display(options: DelegationDisplayOptions): De
     }
   }
 
-  function has_detail(event: DelegationChildEvent): boolean {
+  function has_detail(event: E): boolean {
     if (options.is_verbose) {
       return true;
     } else if (options.is_show_output) {
@@ -499,13 +642,13 @@ export function create_delegation_display(options: DelegationDisplayOptions): De
   }
 
   return {
-    begin(kind: DelegationKind, objective: string): void {
-      label = `${KIND_LABELS[kind]} — ${one_line(objective, OBJECTIVE_MAX_CHARS)}`;
+    begin(kind: string, objective: string): void {
+      label = `${kind_label(kind, options.theme)} — ${one_line(objective, OBJECTIVE_MAX_CHARS)}`;
       if (options.is_tty && !options.is_verbose) {
         redraw_line(null);
       } else {
         // A pipe or the verbose mode keeps the start line on its own row.
-        write_line(`${glyph} ${label}`);
+        write_line(`${glyphs.running} ${label}`);
       }
     },
 
@@ -519,11 +662,11 @@ export function create_delegation_display(options: DelegationDisplayOptions): De
       }
     },
 
-    event(child_event: DelegationChildEvent): void {
+    event(child_event: E): void {
       if (is_finished) {
         return;
       } else if (has_detail(child_event)) {
-        const lines = format_child_event_lines(child_event);
+        const lines = format_lines(child_event);
         clear_line();
         for (const line of lines) {
           write_line(line);
@@ -543,9 +686,9 @@ export function create_delegation_display(options: DelegationDisplayOptions): De
       }
     },
 
-    finish(summary: DelegationSummary): void {
+    finish(summary: DelegationSummary<F>): void {
       clear_line();
-      const line = fit_summary_line(summary, options.columns);
+      const line = fit_summary_line(summary, options.columns, options.theme);
       options.write(`${line}\n`);
       is_finished = true;
     },

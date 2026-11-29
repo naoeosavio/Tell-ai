@@ -1,8 +1,8 @@
-// CLI delegation display tests — offline, no provider, no terminal.
-// Proves the message shape of `packages/cli/src/delegation-display.ts`: one
+// Core delegation display tests — offline, no provider, no terminal.
+// Proves the message shape of `packages/core/src/delegation-display.ts`: one
 // live line while the child works, one summary line with the host facts, the
 // optional `--delegation` tree and the `--output` command output.
-// Run with: node --test test/test-cli-delegation-display.js
+// Run with: node --test test/test-core-delegation-display.js
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -13,15 +13,15 @@ const DIM = '\x1b[2m';
 const RESET = '\x1b[0m';
 const CLEAR_LINE = '\r\x1b[K';
 
-function compile_cli_source(relative) {
-  const source = fs.readFileSync(path.join(__dirname, '..', 'packages', 'cli', 'src', relative), 'utf8');
+function compile_core_source(relative) {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'packages', 'core', 'src', relative), 'utf8');
   return ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText;
 }
 
 const display_module = { exports: {} };
-new Function('require', 'module', 'exports', compile_cli_source('delegation-display.ts'))(
+new Function('require', 'module', 'exports', compile_core_source('delegation-display.ts'))(
   require,
   display_module,
   display_module.exports,
@@ -344,7 +344,11 @@ describe('create_delegation_display', () => {
     // The TTY stream keeps the erased live line before the summary: take the
     // text after the last carriage return.
     const raw = text().replace(/\x1b\[[0-9;]*m/g, '');
-    const line = raw.split('\r').pop().split('\n')[0].replace(/^\x1b\[K/, '');
+    const line = raw
+      .split('\r')
+      .pop()
+      .split('\n')[0]
+      .replace(/^\x1b\[K/, '');
     assert.ok(line.length <= 59, `summary was ${line.length} chars: ${line}`);
     // The objective gives way; the facts never do.
     assert.ok(line.includes('2 rounds'));

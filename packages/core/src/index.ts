@@ -36,6 +36,34 @@ export {
   sanitize_briefing_context,
   sanitize_objective,
 } from './delegation';
+export type {
+  DelegationDisplay,
+  DelegationDisplayOptions,
+  DelegationSummary,
+  DisplayEvent,
+  DisplayFacts,
+  DisplayGlyphs,
+  DisplayTheme,
+  TextAnimation,
+  TextAnimationOptions,
+} from './delegation-display';
+export {
+  create_delegation_display,
+  create_text_animation,
+  fit_round_line,
+  format_child_event_lines,
+  format_delegation_line,
+  format_duration,
+  format_facts,
+  indent_record,
+  MAX_ANIMATION_RATE,
+  MIN_ANIMATION_RATE,
+  one_line,
+  SPINNER_FRAMES,
+  SPINNER_RATE,
+  THINKING_FRAMES,
+  THINKING_RATE,
+} from './delegation-display';
 export type { DelegationPromptMode } from './delegation-prompt';
 export { delegation_prompt_section } from './delegation-prompt';
 export type { DelegationFacts, DelegationStatus } from './delegation-status';

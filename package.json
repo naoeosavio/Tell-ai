@@ -17,7 +17,7 @@
     "test:task": "node test/test-tell-task.js",
     "test:mentions": "node test/test-tell-mentions.js",
     "test:cli-adapters": "node --test test/test-cli-core-adapters.js",
-    "test:display": "node --test test/test-cli-delegation-display.js",
+    "test:display": "node --test test/test-core-delegation-display.js",
     "test:fuzz": "node --test test/test-fuzz-coverage.js",
     "test:live-model": "node test/test-live-model.js",
     "test:sdk": "node test/test-sdk.js",
