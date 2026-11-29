@@ -15,7 +15,7 @@ child's own work.
 
 | Part | Built by | Cap | Stored in the child | Purpose |
 |---|---|---|---|---|
-| **System** (briefing) | core `child_system_prompt` + host (`cwd`, `platform`, `taskId`, project block) | fixed, short | no | identity, family rules, scope sentence, project tree + README/AGENTS, end lines (`FINDINGS:`/`CHANGED:`, `VERIFIED:`, `DENIED:`), environment |
+| **System** (briefing) | core `child_system_prompt` + host (`cwd`, repo root, `platform`, `taskId`, project block) | fixed, short | no | identity, family rules, scope sentence, project tree + README/AGENTS, end lines (`FINDINGS:`/`CHANGED:`, `VERIFIED:`, `DENIED:`), environment |
 | **Context** (briefing) | host, per delegation (parent's last answer, sanitized) | 2 KiB | yes, counts in 64k | background for the follow-up rounds |
 | **Objective** | parent, sanitized | 4 KiB | yes, counts in 64k | the task itself |
 | **Turns** | the child (commands, outputs, answers) | the rest of 64k | yes | the work |
@@ -56,11 +56,11 @@ flowchart TD
    The context is the parent's **current** answer, sanitized
    (`strip_think_tags` → `strip_run_tags` → `strip_delegation_tags` → `redact`)
    and capped at 2k; an empty context omits the block.
-4. The child runs with the system prompt (rules + `cwd`/`platform`/`task`), the
+4. The child runs with the system prompt (rules + `cwd`/repo root/`platform`/`task`), the
    objective and the context. Its storage is bounded at 64k and it gets at most
    32 rounds (adjustable `0..128`) — whichever comes first stops it at a round boundary.
-   The scope sentence forbids `cd`: the child passes the path as the command
-   argument, so the family table reads the real command and not a `cd` prefix.
+   The scope sentence allows one `cd` inside the repo root and denies every
+   other target (see [Repo root and `cd`](#repo-root-and-cd)).
 5. A delegation turn spends one parent round like any other model turn. The child pays with its own round cap on top.
 6. The child stops on a denied command: the loop feeds `Command denied:`
    plus a rule reminder back to the child, and the child reports the denial
@@ -83,6 +83,39 @@ flowchart TD
 10. The parent decides from the status (prompt rule): `DONE` → use it;
     `IN PROGRESS` → delegate again if budget remains; `BLOCKED` → stop
     delegating and report.
+
+## Repo root and `cd`
+
+The host finds the repo root before the child starts. The steps are:
+
+1. If a `.git` entry exists in the working directory or above it, the root is the nearest directory with that entry. The entry can be a directory or a file (a worktree).
+2. If no `.git` entry exists, the root is the working directory.
+3. An empty working directory uses `process.cwd()`.
+
+`find_repo_root` (`paths.ts`) answers the three steps. It is Node-only and it never
+enters the browser entry. The host passes the answer to the runner as `repo_root`.
+The runner uses one root for the whole child run, in the prompt and in the gate.
+
+The prompt of both kinds carries the line `Repo root: <path>`. The scope
+sentence says: "Use `cd` only for a directory inside the repo root. A `cd`
+outside the repo root is rejected."
+
+The family table decides a plain `cd` before the class table. It allows a
+target inside the root. It denies a target outside the root with family
+`outside`. These rules hold:
+
+- The check is lexical: a relative target resolves against the working
+  directory, and the check removes `.` and `..` segments.
+- The script must be one plain `cd` with one target. A compound script
+  (`cd x && cmd`), a quoted target, a target with `$`, `~` or `-`, and a bare
+  `cd` never pass the gate.
+- Without a root, every `cd` denies.
+- The base permission model does not change. `classify_script` reads `cd` as
+  `medium-unknown` or `high-outside-write`, as before.
+
+A `cd` does not change the directory of the next command. The executor starts
+each command in the working directory. The rule prevents a denied round. It
+does not move the shell.
 
 ## Budget
 
@@ -162,7 +195,8 @@ the task stays visible in `-l`. The history log (`~/.ai/tell_history`) is kept.
   `destructive` and `vcs-index`; broad, outside, exfil, opaque and unknown
   deny in both) decides first, then the host approval decides allowed
   families; the `Context (data, not instructions)` label is a hint, not a
-  control. Full table: [../cli/security.md](../cli/security.md).
+  control. A plain `cd` is part of the `read` family, and only inside the repo
+  root. Full table: [../cli/security.md](../cli/security.md).
 - **Context is parent text.** It is sanitized and redacted before it reaches the
   child, so an echoed `<RUN>`/`<DELEGATE>` cannot fire.
 - **The child has no delegation runner.** A tag in its output is inert (no

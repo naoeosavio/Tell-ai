@@ -129,6 +129,46 @@ describe('broad destructive targets', () => {
   });
 });
 
+describe('child repo root and cd', () => {
+  const ROOT = '/tmp/work';
+  const CWD = '/tmp/work/packages/cli';
+  const decide_at = (script, kind) => core.decide_child_command(script, kind, CWD, ROOT);
+
+  it('allows a plain cd inside the root in both profiles', () => {
+    for (const kind of ['research', 'build']) {
+      assert.strictEqual(decide_at('cd ../..', kind).allowed, true, kind);
+      assert.strictEqual(decide_at('cd subdir', kind).allowed, true, kind);
+      assert.strictEqual(decide_at('cd /tmp/work/pkg', kind).allowed, true, kind);
+      assert.strictEqual(decide_at('cd subdir', kind).family, 'read', kind);
+      assert.strictEqual(decide_at('cd subdir', kind).rule, 'cd-inside', kind);
+    }
+  });
+
+  it('denies a cd that leaves the root', () => {
+    for (const kind of ['research', 'build']) {
+      for (const script of ['cd ../../..', 'cd /etc', 'cd ~', 'cd', 'cd -']) {
+        const found = decide_at(script, kind);
+        assert.strictEqual(found.allowed, false, `${kind}: ${script}`);
+      }
+      assert.strictEqual(decide_at('cd ../../..', kind).family, 'outside', kind);
+      assert.strictEqual(decide_at('cd /etc', kind).rule, 'cd-outside', kind);
+    }
+  });
+
+  it('denies a cd when no root is given', () => {
+    const found = core.decide_child_command('cd subdir', 'build', CWD);
+    assert.strictEqual(found.allowed, false, 'fail closed without a root');
+    assert.strictEqual(found.family, 'outside');
+    assert.strictEqual(found.rule, 'cd-outside');
+  });
+
+  it('child approval applies the cd gate', async () => {
+    const approval = core.create_child_approval('research', async () => 'approved', CWD, ROOT);
+    assert.strictEqual(await approval({ script: 'cd ../..' }), 'approved');
+    assert.strictEqual(await approval({ script: 'cd /etc' }), 'denied');
+  });
+});
+
 describe('child approval port', () => {
   it('denies without consulting the host', async () => {
     let consulted = false;

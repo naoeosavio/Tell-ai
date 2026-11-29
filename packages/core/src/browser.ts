@@ -122,6 +122,8 @@ export {
 export {
   create_read_only_approval,
   has_file_redirect,
+  is_cd_inside_root,
+  is_cd_script,
   is_read_only_script,
   is_sensitive_rel_path,
   is_token_inside_cwd,

@@ -325,6 +325,80 @@ export function has_file_redirect(script: string): boolean {
   return false;
 }
 
+/** Shell characters that make a script more than one plain command. */
+const COMPOUND_SCRIPT_PATTERN = /[;&|<>`]|\$\(/;
+
+/**
+ * Returns the target of one plain `cd` script.
+ *
+ * A compound script (`cd x && ...`, `cd x; ...`) never counts, so the caller
+ * never sees a `cd` prefix that hides another command. A target that only the
+ * shell resolves (`~`, `$HOME`, `-`) never counts. A bare `cd` (the home
+ * directory) never counts. A target that keeps a quote character fails an
+ * unbalanced quote, so it never counts.
+ *
+ * @param script - Command script to inspect.
+ * @returns The target word, or null when the script is not one plain `cd`.
+ */
+function cd_target(script: string): string | null {
+  const trimmed = script.trim();
+  if (trimmed === '' || COMPOUND_SCRIPT_PATTERN.test(trimmed)) {
+    return null;
+  } else if (base_command(trimmed) !== 'cd') {
+    return null;
+  } else {
+    // One plain `cd` — the target checks follow.
+  }
+  const words = script_words(trimmed);
+  if (words.length !== 2) {
+    return null;
+  } else {
+    // One target word — check it below.
+  }
+  const target = words[1] ?? '';
+  if (target === '-' || target.startsWith('~') || target.includes('$') || /["']/.test(target)) {
+    return null;
+  } else {
+    return target;
+  }
+}
+
+/**
+ * Reports whether a script is one plain `cd` command with one target.
+ *
+ * @param script - Command script to inspect.
+ * @returns True when the script is one plain `cd`.
+ */
+export function is_cd_script(script: string): boolean {
+  return cd_target(script) !== null;
+}
+
+/**
+ * Reports whether a script is one plain `cd` that stays inside the root.
+ *
+ * The check is lexical, like the scope check in `is_token_inside_cwd`. A `cd`
+ * reads no file, so the real path does not change the verdict. A relative
+ * target resolves against `cwd`. Without a `cwd`, only an absolute target can
+ * pass.
+ *
+ * @param script - Command script to inspect.
+ * @param cwd - Working directory for a relative target (empty when absent).
+ * @param root - Directory the target must stay inside.
+ * @returns True when the script is one plain `cd` to a directory inside the root.
+ */
+export function is_cd_inside_root(script: string, cwd: string, root: string): boolean {
+  const target = cd_target(script);
+  if (target === null) {
+    return false;
+  } else if (target.startsWith('/')) {
+    return is_token_inside_cwd(target, root);
+  } else if (cwd === '') {
+    return false;
+  } else {
+    return is_token_inside_cwd(`${cwd}/${target}`, root);
+  }
+}
+
 /**
  * Returns true when a script is read-only under the delegation allowlist.
  *
@@ -333,13 +407,15 @@ export function has_file_redirect(script: string): boolean {
  * `ENV=.env; cat $ENV` denies on `;` (not a gap); `cat ${ENV}` passes
  * here (the `${}` gap, later caught by the strict risk profile on the Web).
  * Fd duplication (`2>&1`) is not a file redirect and stays allowed; every
- * other `>`/`&` still denies.
+ * other `>`/`&` still denies. A plain `cd` is allowed only with a `root`, and
+ * only when the target stays inside the root.
  *
  * @param script - Command script to classify.
  * @param cwd - Host working directory for absolute-token scope (optional).
+ * @param root - Repository root for a plain `cd` (absent denies every `cd`).
  * @returns True when the script may run inside a research child.
  */
-export function is_read_only_script(script: string, cwd?: string): boolean {
+export function is_read_only_script(script: string, cwd?: string, root?: string): boolean {
   const trimmed = script.trim();
   if (trimmed.length === 0) {
     return false;
@@ -365,6 +441,15 @@ export function is_read_only_script(script: string, cwd?: string): boolean {
     return false;
   }
   const base = base_command(trimmed);
+  if (base === 'cd') {
+    if (cwd === undefined || root === undefined) {
+      return false;
+    } else {
+      return is_cd_inside_root(trimmed, cwd, root);
+    }
+  } else {
+    // Not a `cd` — the allowlist below decides.
+  }
   if (!READ_ONLY_COMMANDS.has(base)) {
     return false;
   }
@@ -402,18 +487,19 @@ export function is_read_only_script(script: string, cwd?: string): boolean {
  * then delegates to the host approval (so outside-cwd and high-risk gates
  * keep working). With no inner approval, allowed scripts are approved.
  * Absolute tokens are scoped by the host cwd when given (lexically; the
- * host still resolves the real path).
+ * host still resolves the real path). A plain `cd` needs the root.
  *
  * @param inner - Host approval to consult for allowed scripts.
  * @param cwd - Host working directory for absolute-token scope (optional).
+ * @param root - Repository root for a plain `cd` (optional).
  * @returns An `ApprovalPort` for a research child.
  */
-export function create_read_only_approval(inner?: ApprovalPort, cwd?: string): ApprovalPort {
+export function create_read_only_approval(inner?: ApprovalPort, cwd?: string, root?: string): ApprovalPort {
   return async (request: { script: string }): Promise<'approved' | 'denied' | 'skipped'> => {
     if (script_touches_sensitive_path(request.script, cwd)) {
       return 'denied';
     }
-    if (!is_read_only_script(request.script, cwd)) {
+    if (!is_read_only_script(request.script, cwd, root)) {
       return 'denied';
     }
     if (inner === undefined) {

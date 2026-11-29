@@ -213,6 +213,15 @@ describe('Phase 1 scope rule', () => {
     assert.strictEqual(core.classify_script('cat "$F"', { cwd: '/work' }).class, 'medium');
     assert.strictEqual(core.classify_script('echo $(date)', { cwd: '/work' }).class, 'low');
   });
+
+  it('keeps the base model unchanged for cd (the child gate owns it)', () => {
+    // Task 067: the repo-root rule lives in the child family table. The
+    // parent classification must not change, or -y would run an outside cd.
+    assert.strictEqual(core.classify_script('cd subdir', { cwd: '/work' }).class, 'medium');
+    assert.strictEqual(core.classify_script('cd subdir', { cwd: '/work' }).rule, 'medium-unknown');
+    assert.strictEqual(core.classify_script('cd /etc', { cwd: '/work' }).rule, 'high-outside-write');
+    assert.strictEqual(core.classify_script('cd ../..', { cwd: '/work/pkg' }).rule, 'high-outside-write');
+  });
 });
 
 describe('Phase 1 flag matrix', () => {

@@ -209,6 +209,8 @@ export function merge_tell_results(aggregated: TellResult, next: TellResult): Te
  * with its own round cap on top, and the record becomes the next parent
  * message. A denied command feeds back to the model only when `retry_denied`
  * is set (delegated children); every other host keeps the fail-closed stop.
+ * A child gets one retry per script: the next denial of the same script ends
+ * the attempt.
  *
  * Cancellation travels with the runner: the token from `runtime_options` is
  * checked at every turn boundary *and* forwarded to the single turn, so a
@@ -240,6 +242,9 @@ export async function run_primitive_loop(message: string, options: CoreLoopOptio
   // One escalation per denied script (normalized): a high denial feeds the
   // hint once, the next denial of the same script ends the attempt.
   const escalated = new Set<string>();
+  // One retry per denied script (child runs only): a child that repeats the
+  // same denied command ends the attempt instead of burning the round cap.
+  const retried = new Set<string>();
 
   while (rounds_used < max_rounds) {
     if (token?.cancelled) {
@@ -323,14 +328,21 @@ export async function run_primitive_loop(message: string, options: CoreLoopOptio
       last.reason !== 'disabled'
     ) {
       // A policy denial or an approval skip is self-healable inside a child
-      // run; `--no-exec` is not.
-      if (rounds_used >= max_rounds) {
+      // run; `--no-exec` is not. The child gets one retry per script, as the
+      // child prompt says: a repeat ends the attempt.
+      const key = last.script.trim();
+      if (retried.has(key)) {
+        return { status: 'completed', text, timeline, commands };
+      } else if (rounds_used >= max_rounds) {
         timeline.push(chain_limit_notice(max_rounds));
         return { status: 'completed', text, timeline, commands };
-      } else if (last.status === 'skipped') {
-        current_message = format_skipped_feedback(last.script, last.reason);
       } else {
-        current_message = format_denied_feedback(last.script, last.reason);
+        retried.add(key);
+        if (last.status === 'skipped') {
+          current_message = format_skipped_feedback(last.script, last.reason);
+        } else {
+          current_message = format_denied_feedback(last.script, last.reason);
+        }
       }
     } else if (last.status === 'denied' && last.reason !== 'disabled' && is_escalatable_reason(last.reason)) {
       // One-shot escalation (high only, never forbidden): the denial ends

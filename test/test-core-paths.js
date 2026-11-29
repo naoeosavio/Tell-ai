@@ -123,3 +123,48 @@ describe('is_path_inside_base', () => {
     assert.strictEqual(core.canonical_path(base, 'linkdir/passwd'), null);
   });
 });
+
+describe('find_repo_root', () => {
+  function make_repo(marker) {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'core-root-'));
+    if (marker === 'dir') {
+      fs.mkdirSync(path.join(base, '.git'));
+    } else {
+      fs.writeFileSync(path.join(base, '.git'), 'gitdir: /elsewhere\n');
+    }
+    fs.mkdirSync(path.join(base, 'packages', 'cli'), { recursive: true });
+    return base;
+  }
+
+  it('climbs to the directory that holds .git', () => {
+    const base = make_repo('dir');
+    const deep = path.join(base, 'packages', 'cli');
+    assert.strictEqual(core.find_repo_root(deep), base);
+    assert.strictEqual(core.find_repo_root(base), base);
+  });
+
+  it('accepts a .git file (worktree)', () => {
+    const base = make_repo('file');
+    assert.strictEqual(core.find_repo_root(path.join(base, 'packages', 'cli')), base);
+  });
+
+  it('stops at the nearest .git', () => {
+    const base = make_repo('dir');
+    const inner = path.join(base, 'inner');
+    fs.mkdirSync(path.join(inner, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(inner, 'deep'));
+    assert.strictEqual(core.find_repo_root(path.join(inner, 'deep')), inner);
+  });
+
+  it('falls back to the resolved workspace without .git', () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'core-norepo-'));
+    const deep = path.join(base, 'a', 'b');
+    fs.mkdirSync(deep, { recursive: true });
+    assert.strictEqual(core.find_repo_root(deep), path.resolve(deep));
+  });
+
+  it('uses process.cwd() for an empty path', () => {
+    assert.strictEqual(core.find_repo_root(''), core.find_repo_root(process.cwd()));
+    assert.ok(path.isAbsolute(core.find_repo_root('')));
+  });
+});

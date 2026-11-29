@@ -127,6 +127,38 @@ export function has_lexical_target(base_dir: string, candidate: string): boolean
   }
 }
 
+/** Directory or file name that marks a repository root. */
+const GIT_MARKER = '.git';
+
+/**
+ * Finds the repository root of a working directory.
+ *
+ * The search starts at `cwd` and goes up until it finds a `.git` entry. The
+ * entry can be a directory or a file (a worktree). An empty `cwd` uses
+ * `process.cwd()`. When no `.git` entry exists, the function returns the
+ * resolved `cwd`, which is the tell workspace.
+ *
+ * @param cwd - Working directory to start from.
+ * @returns The absolute repository root, or the resolved workspace.
+ */
+export function find_repo_root(cwd: string): string {
+  const workspace = cwd.trim() === '' ? process.cwd() : path.resolve(cwd.trim());
+  let current = workspace;
+  for (;;) {
+    if (has_lexical_target(current, GIT_MARKER)) {
+      return current;
+    } else {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        // The filesystem root has no `.git` above it.
+        return workspace;
+      } else {
+        current = parent;
+      }
+    }
+  }
+}
+
 /** Options for `canonical_write_path`. */
 export type CanonicalWriteOptions = {
   /**
