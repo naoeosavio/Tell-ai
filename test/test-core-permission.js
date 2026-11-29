@@ -214,13 +214,36 @@ describe('Phase 1 scope rule', () => {
     assert.strictEqual(core.classify_script('echo $(date)', { cwd: '/work' }).class, 'low');
   });
 
-  it('keeps the base model unchanged for cd (the child gate owns it)', () => {
-    // Task 067: the repo-root rule lives in the child family table. The
-    // parent classification must not change, or -y would run an outside cd.
+  it('keeps the base class for cd when no root is given', () => {
+    // Task 067: the root is opt-in (child hosts). A host that passes no root
+    // keeps the old class, so the parent model does not move.
     assert.strictEqual(core.classify_script('cd subdir', { cwd: '/work' }).class, 'medium');
     assert.strictEqual(core.classify_script('cd subdir', { cwd: '/work' }).rule, 'medium-unknown');
     assert.strictEqual(core.classify_script('cd /etc', { cwd: '/work' }).rule, 'high-outside-write');
     assert.strictEqual(core.classify_script('cd ../..', { cwd: '/work/pkg' }).rule, 'high-outside-write');
+  });
+
+  it('turns a cd inside the child root into medium', () => {
+    const root = '/work/repo';
+    const cwd = '/work/repo/packages/cli';
+    assert.deepStrictEqual(core.classify_script('cd ../..', { cwd, root }), { class: 'medium', rule: 'medium-cd' });
+    assert.deepStrictEqual(core.classify_script('cd ../.. && cat f', { cwd, root }), {
+      class: 'medium',
+      rule: 'medium-cd',
+    });
+    assert.strictEqual(core.decide_permission({ script: 'cd ../.. && cat f', auto: true, cwd, root }).effect, 'allow');
+    assert.strictEqual(core.decide_permission({ script: 'cd ../.. && cat f', auto: true, cwd }).effect, 'deny');
+  });
+
+  it('keeps a cd above the root high and rebases the rest', () => {
+    const root = '/work/repo';
+    const cwd = '/work/repo/packages/cli';
+    assert.strictEqual(core.classify_script('cd ../../.. && cat f', { cwd, root }).rule, 'high-outside-write');
+    assert.strictEqual(core.classify_script('cd /etc && cat f', { cwd, root }).class, 'high');
+    // The statement after the cd is judged from the new directory: a write
+    // that leaves it is high, not the medium of the old cwd.
+    assert.strictEqual(core.classify_script('cd ../.. && touch ../etc/x', { cwd, root }).rule, 'high-outside-write');
+    assert.strictEqual(core.decide_permission({ script: 'cd ../.. && touch ../etc/x', auto: true, cwd, root }).effect, 'deny');
   });
 });
 

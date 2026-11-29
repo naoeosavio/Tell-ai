@@ -120,18 +120,21 @@ hold:
 - Only `&&` connects the `cd` to the next command. With `;`, `||` or `|` the
   next command runs even when the `cd` fails, so the new directory is not
   reliable and the script denies.
-- Without a root, every `cd` denies.
-- The base permission model does not change. `classify_script` reads `cd` as
-  `medium-unknown` or `high-outside-write`, as before.
+- Without a root, every `cd` denies, and the class table keeps reading `cd` as
+  `medium-unknown` or `high-outside-write`. The parent gate passes no root.
+- The child host passes the same root to the class table: a `cd` inside the
+  root is `medium` (`medium-cd`) there too, so `-y` runs it. The statements
+  after a `cd` are judged from the new directory in the class table as well.
 
 A plain `cd` does not change the directory of the next command. The executor
 starts each command in the working directory. The `cd <dir> && <command>` form
 runs in the shell, so the command after the `cd` starts in the target
 directory.
 
-The child gate does not replace the host approval. When a `cd` goes above the
-host working directory, the host class is `high-outside-write`. The host
-approval then decides the case.
+The child gate does not replace the host approval. The child host passes the
+root to the class table, so a `cd` inside the root is medium and `-y` runs it.
+A `cd` above the root stays `high-outside-write`. The parent gate passes no
+root, so its class does not change.
 
 ## Budget
 

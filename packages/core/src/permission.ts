@@ -11,7 +11,13 @@
  * reads (`/etc`, `/boot`).
  */
 
-import { has_file_redirect, is_token_inside_cwd, script_path_tokens } from './read-only';
+import {
+  cd_target_path,
+  has_file_redirect,
+  is_cd_inside_root,
+  is_token_inside_cwd,
+  script_path_tokens,
+} from './read-only';
 import { MAX_SCRIPT_CHARS } from './runtime-limits';
 
 /** Graded class of one script (maximum over its parts). */
@@ -36,6 +42,12 @@ export type ClassifyPermissionOptions = {
   cwd?: string | undefined;
   /** When true, read-verb system reads (`/etc`, `/boot`) are forbidden (Web). */
   strict?: boolean | undefined;
+  /**
+   * Repository root for a `cd` (absent keeps `cd` at its scope class). A
+   * plain `cd` inside the root is `medium`: it moves the shell and nothing
+   * else, so the host can run it with `-y` instead of denying it as outside.
+   */
+  root?: string | undefined;
 };
 
 /** Input for `decide_permission`. */
@@ -52,6 +64,8 @@ export type DecidePermissionInput = {
   cwd?: string | undefined;
   /** When true, read-verb system reads are forbidden (Web). */
   strict?: boolean | undefined;
+  /** Repository root for a `cd` (absent keeps the scope class). */
+  root?: string | undefined;
 };
 
 /** Rank of each class (higher means more dangerous). */
@@ -1409,6 +1423,7 @@ function classify_script_depth(
 ): { class: PermissionClass; rule: string } {
   const cwd = options?.cwd;
   const strict = options?.strict ?? false;
+  const root = options?.root;
   // `${IFS}` is shell whitespace: normalize it before any check, or
   // `rm${IFS}-rf /` hides the destroy rule like a quote splice would.
   const text = script.replace(/\$\{IFS\}|\$IFS(?![A-Za-z0-9_])/g, ' ');
@@ -1437,6 +1452,9 @@ function classify_script_depth(
   let best: PermissionClass = 'low';
   let best_rule = 'low-read';
   let seen = false;
+  // The statement after a `cd` runs in the new directory, so the scope check
+  // must use that directory. Without a root the scope never changes.
+  let scope = cwd;
   for (const part of split.parts) {
     const sub = extract_substitutions(part);
     if (sub.opaque) {
@@ -1455,7 +1473,7 @@ function classify_script_depth(
           seen = true;
         }
       } else {
-        const inner_found = classify_script_depth(inner, options, depth + 1);
+        const inner_found = classify_script_depth(inner, { ...options, cwd: scope }, depth + 1);
         if (!seen || CLASS_RANK[inner_found.class] >= CLASS_RANK[best]) {
           best = inner_found.class;
           best_rule = inner_found.rule;
@@ -1468,12 +1486,20 @@ function classify_script_depth(
     if (outer_found.class === 'low' && has_file_redirect(sub.outer.replace(DISCARD_REDIRECT_PATTERN, ' '))) {
       outer_found = { class: 'medium', rule: 'medium-write' };
     }
-    if (cwd !== undefined && cwd.trim() !== '' && touches_outside_cwd(sub.outer, cwd)) {
+    if (scope !== undefined && scope.trim() !== '' && touches_outside_cwd(sub.outer, scope)) {
       if (outer_found.class === 'low') {
         outer_found = { class: 'medium', rule: 'medium-outside-read' };
       } else if (outer_found.class === 'medium') {
         outer_found = { class: 'high', rule: 'high-outside-write' };
       }
+    }
+    // A plain `cd` inside the repo root only moves the shell. The class table
+    // reads it as unknown, and the scope check above escalates it to high
+    // outside `cwd`; for a `cd` the root is the boundary, not `cwd`. The next
+    // statement keeps the new directory, so its paths are judged there.
+    if (root !== undefined && is_cd_inside_root(sub.outer, scope ?? '', root)) {
+      outer_found = { class: 'medium', rule: 'medium-cd' };
+      scope = cd_target_path(sub.outer, scope ?? '') ?? scope;
     }
     if (strict && STRICT_SYSTEM_READ_PATTERN.test(sub.outer) && STRICT_READ_VERBS.has(base_command_of(sub.outer))) {
       outer_found = { class: 'forbidden', rule: 'strict-system-read' };
@@ -1495,10 +1521,11 @@ function classify_script_depth(
  * the maximum over statements and nested substitutions. An
  * unknown command is medium. A write outside `cwd` is high, a read outside
  * is medium. `/tmp` counts as inside. With `strict`, system reads are
- * forbidden.
+ * forbidden. With `root`, a plain `cd` inside the root is medium, so a host
+ * with `-y` can run it.
  *
  * @param script - Command script to classify.
- * @param options - Scope check and strict flag.
+ * @param options - Scope check, strict flag and repo root.
  * @returns The class and the rule id.
  */
 export function classify_script(
@@ -1631,7 +1658,7 @@ export function matches_always_pattern(script: string, pattern: string): boolean
  * @returns The verdict with class, effect and rule id.
  */
 export function decide_permission(input: DecidePermissionInput): PermissionVerdict {
-  const found = classify_script(input.script, { cwd: input.cwd, strict: input.strict });
+  const found = classify_script(input.script, { cwd: input.cwd, strict: input.strict, root: input.root });
   if (input.enabled === false) {
     return { class: found.class, effect: 'block', rule: found.rule };
   }
