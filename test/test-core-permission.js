@@ -511,6 +511,26 @@ describe('sed and awk programs (task 067 follow-up)', () => {
     assert.strictEqual(core.classify_script("cat $'\\x2e'$'env'", { cwd: CWD }).rule, 'forbidden-credential');
     // `git fetch` is a network read, never a low read.
     assert.strictEqual(core.classify_script('git fetch origin', { cwd: CWD }).rule, 'medium-vcs');
+    // `source`/namerefs run code in the current shell; bare `import()` loads it.
+    assert.strictEqual(core.classify_script('source lib.sh', { cwd: CWD }).rule, 'high-privilege');
+    assert.strictEqual(core.classify_script('. lib.sh', { cwd: CWD }).rule, 'high-privilege');
+    assert.strictEqual(core.classify_script('declare -n r=x', { cwd: CWD }).rule, 'high-privilege');
+    assert.strictEqual(core.classify_script('node -e "await import(\'evil-pkg\')"', { cwd: CWD }).rule, 'forbidden-eval');
+    // A bare `trap` only lists handlers; arming one runs code at exit.
+    assert.strictEqual(core.classify_script('trap', { cwd: CWD }).class, 'medium');
+    assert.strictEqual(core.classify_script('trap -p EXIT', { cwd: CWD }).class, 'medium');
+    assert.strictEqual(core.classify_script('trap -p', { cwd: CWD }).class, 'medium');
+    // A bare `https` mention is not a load; `require/import('https')` is.
+    assert.strictEqual(core.classify_script('node -e "console.log(\'https ready\')"', { cwd: CWD }).rule, 'medium-eval');
+    assert.strictEqual(core.classify_script('node -e "require(\'https\').get(u)"', { cwd: CWD }).rule, 'forbidden-eval');
+    // Deliberately unchanged: reads, local builds and data-only requires stay usable.
+    assert.strictEqual(core.classify_script('declare -A m', { cwd: CWD }).class, 'medium');
+    assert.strictEqual(core.classify_script('PROMPT_COMMAND=x', { cwd: CWD }).class, 'medium');
+    assert.strictEqual(core.classify_script('git config --get user.name', { cwd: CWD }).class, 'medium');
+    assert.strictEqual(core.classify_script('bash script.sh', { cwd: CWD }).class, 'medium');
+    assert.strictEqual(core.classify_script('go run .', { cwd: CWD }).class, 'medium');
+    assert.strictEqual(core.classify_script('pip download pkg', { cwd: CWD }).rule, 'medium-install');
+    assert.strictEqual(core.classify_script('node -e "console.log(require(\'./package.json\').version)"', { cwd: CWD }).rule, 'medium-eval');
   });
 
   it('skips the program in the path check and keeps the file operands', () => {

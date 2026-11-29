@@ -143,9 +143,10 @@ const EVAL_FLAGS = new Set(['-e', '-c', '-r', '--eval', 'eval', '-p', '--print',
 const EVAL_FORBIDDEN_SUBSTRINGS = [
   'http://',
   'https://',
-  // Bare `https` catches `require('https')` / `import('https')`: the TLS
-  // module is always network. (`http` alone stays allowed: too generic.)
-  'https',
+  // `require('https')` / `import('https')` load the TLS module, always
+  // network. Bare `https` alone stays allowed: too generic.
+  'require(https',
+  'import(https',
   'urllib',
   'requests.',
   'ftplib',
@@ -175,6 +176,7 @@ const EVAL_FORBIDDEN_SUBSTRINGS = [
   'https.request',
   'websocket',
   'fetch(',
+  'import(',
   'deno.run',
   'deno.command',
   'bun.spawn',
@@ -2271,7 +2273,8 @@ function is_high_privilege(statement: string, words: string[]): boolean {
     base === 'timeout' ||
     base === 'time' ||
     base === 'coproc' ||
-    base === 'trap' ||
+    base === 'source' ||
+    base === '.' ||
     base === 'su' ||
     base === 'runuser' ||
     base === 'chroot' ||
@@ -2281,7 +2284,21 @@ function is_high_privilege(statement: string, words: string[]): boolean {
     base === 'parallel' ||
     base === 'watch'
   ) {
-    // Wrappers run something else; `trap` runs code when the shell exits.
+    // Wrappers run something else; `source`/`.` run a file as shell code
+    // in the current shell.
+    return true;
+  } else if (base === 'trap' && words.slice(1).some((word) => word === '-p' || word === '-l')) {
+    // Bare `trap` only lists handlers; `-p`/`-l` only list, even with a
+    // signal filter after them.
+    return false;
+  } else if (base === 'trap' && words.slice(1).some((word) => !word.startsWith('-'))) {
+    // Arming a trap (`trap 'cmd' EXIT`) runs code when the shell exits.
+    return true;
+  } else if (
+    (base === 'declare' || base === 'typeset' || base === 'local') &&
+    words.slice(1).some((word) => /^-[^-]*n/.test(word))
+  ) {
+    // A nameref (`declare -n ref=cmd`) turns a later `$ref` into code.
     return true;
   } else if (STDIN_EXEC_COMMANDS.has(base) && has_input_redirect(words)) {
     return true;

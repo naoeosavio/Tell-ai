@@ -161,6 +161,53 @@ A quoted heredoc (`cat > f <<'EOF'`) writes its body as data. Only `cat` and
 because that body is code. A marker between quotes (`echo "cat <<'EOF'"`) is
 text, not a heredoc. Two heredocs on one line are read in marker order.
 
+## Operations per profile (research × build)
+
+The real gate is `decide_child_command` (`read` family in research; `read`,
+`write`, named `destructive`, and `vcs-index` in build), not the prompt text.
+The general conditions apply: everything only inside the workspace (outside
+denies as `outside`), research denies writes, history, network, and installs,
+and build denies out-of-scope paths, network, installs, and privileges.
+
+| Operation | Research | Build | Allowed commands |
+|---|---|---|---|
+| Create | no | yes | `mkdir`, `touch`, `tee`, `cat > file`, heredoc `<<'EOF'`, `printf … > file` |
+| Overwrite | no | yes | `tee`, `tee -a`, `sed -i`, `sort -o`, `cp`, `install`, `patch`, `git apply`, `>` / `>>` |
+| Edit | no | yes | `sed -i`, `patch`, `git apply` |
+| Copy | no | yes | `cp`, `cp -a`, `ln` |
+| Move / Rename | no | yes | `mv` |
+| Delete | no | named paths in the root | `rm f`, `rm -rf sub/dir`, `rmdir`, `unlink` (broad targets like `/`, `.`, `~`, `*` deny as `destructive-broad`/`forbidden`) |
+| List | yes | yes | `ls`, `dir`, `tree`, `pwd`, `stat`, `file`, `wc`, `du`, `df`, `git ls-files`, `git status`, `nl`, `tac`, `zcat`, `strings`, `date`, `whoami`, `hostname`, `uname`, `id`, `uptime`, `echo`, `printf`, `which`, `type` |
+| Undo / Redo | no | yes | `git stash` (stow/undo), `git stash pop` (restore/redo), `git add`, `git switch -c` |
+| Filter | yes | yes | `grep`, `rg`, `ag`, `jq`, `fd`, `sort`, `diff`, `head`, `tail`, `less`, `more`, `nl`, `tac`, `cat`, `zcat` |
+| Find | yes | yes | `find` (no `-delete`/`-exec`/`-ok`/`-fprint`), `grep -r`, `rg`, `fd` |
+
+Denied in both profiles: `git commit`, `git push`, `git checkout` (`vcs-history`),
+remote `git clone`/`fetch`/`pull`/`push` (`vcs-remote`), `npm install`
+(`install`), `curl` (`network-read`), dangerous flags (`sed` with `w`/`e`,
+`sort --compress-program` outside the allowlist, `find -ok`/`-exec`).
+
+### Prompt vs gate (real example)
+
+The research prompt lists a subset (`ls cat git log grep…`), but the gate
+allows everything it classifies as a read — including what the prompt omits,
+like `fd` and `jq`:
+
+```
+Allowed commands: ag, cat, diff, dir, file, find, git, grep, head, less, ls,
+more, pwd, rg, sort, stat, tail, tree, wc. Allowed git subcommands: blame,
+diff, grep, log, ls-files, rev-parse, shortlog, show, status.
+```
+
+```
+"fd pattern ."   → allowed: true,  family: read, rule: low-read
+"jq '.a' f.json"  → allowed: true,  family: read, rule: low-read
+"mkdir newdir"    → allowed: false, family: write (research) / allowed: true (build)
+"touch f"         → allowed: false, family: write (research) / allowed: true (build)
+"git stash"       → allowed: false, family: vcs-index (research) / allowed: true (build)
+"git checkout main" → allowed: false, family: vcs-history (ambos)
+```
+
 ## Budget
 
 - 2 delegations per invocation (`DELEGATION_MAX_DELEGATIONS`), `0` when the
