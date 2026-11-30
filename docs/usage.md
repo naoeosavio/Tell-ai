@@ -273,6 +273,28 @@ tell -t -y "..."                  # auto-run safe commands (default task mode as
 The saved context, run log, model feedback and execution are never affected by
 these display flags.
 
+## Only the final answer (`--quiet`)
+
+`-q/--quiet` keeps the terminal clean: the run shows everything live — the
+stream, `Thinking...`, narration, commands and the delegation lines — and when
+the final answer arrives the progress is erased, so only the answer stays.
+
+```bash
+tell -q -t -y "fix the failing test"   # full run, then only the answer
+```
+
+The run marks the cursor before it starts and writes the progress on stderr.
+At the end it returns to the mark and erases everything below it (the same
+ANSI clear the `Thinking...` line uses), then prints the answer on the clean
+line. There is no alternate screen: the terminal keeps its own content, and
+the run does not touch anything above the mark. In task/chain mode the forced
+stream is not held until the round ends: the answer prints token by token and
+the wipe runs after the last one. Without a terminal there is nothing to
+erase: `tell -q … > answer.txt` prints no progress and writes exactly the
+final answer to the file. `--tags`, `--output` and `--delegation`
+still apply during the run; they are erased with the rest. Warnings, errors
+and approval prompts still work.
+
 ## Persistent context (`-c`, `--ctx`, `-n`)
 
 Context flags are explicit — no value guessing. The first word of `--ctx` is a ref only when it is `@N` or `%id`; the rest is the prompt:

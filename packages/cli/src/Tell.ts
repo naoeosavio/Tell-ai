@@ -203,6 +203,7 @@ type CliOptions = {
   tags?: boolean;
   output?: boolean;
   delegation?: boolean;
+  quiet?: boolean;
   cwd?: string;
   models?: boolean;
   requireApproval?: boolean;
@@ -267,6 +268,10 @@ type ConversationState = {
   showTags: boolean;
   showOutput: boolean;
   showDelegation: boolean;
+  /** Pipe fallback: no terminal, so progress is suppressed (one answer). */
+  silent: boolean;
+  /** Terminal: the run prints everything, then the progress block is erased. */
+  erase: boolean;
   coreConfig: CoreConfig;
   customSystemText?: string;
   temperature?: number;
@@ -1043,6 +1048,7 @@ function build_program(argv: string[]): Command {
     .option('--tags', 'show <RUN>/<DELEGATE>/<SUBTASK> tag text on stdout (hidden by default)')
     .option('--output', 'show the output of executed commands (hidden by default)')
     .option('--delegation', 'show the delegated child activity and the result record')
+    .option('-q, --quiet', 'show the full run, then clear it and print only the final answer')
     .option('-i, --input', 'read stdin and include it with the prompt')
     .option('-w, --web', 'launch the interactive Tell Web sandbox')
     .option('--cwd <path>', 'working directory for the sandbox (created if missing)')
@@ -1150,7 +1156,7 @@ async function run_response_loop(
   contextPath: string,
   previousContext: string,
   redact?: Redactor,
-): Promise<void> {
+): Promise<string> {
   // The execution contract is built once from the resolved limits (single
   // owner in `@tell-ai/core`): timeout/buffer flow to the injected
   // executor, the output cap to delivered text, rounds to the loop budget.
@@ -1215,6 +1221,8 @@ async function run_response_loop(
     think: state.think,
     hide_tags: !state.showTags,
     is_chain: state.autoContinue,
+    is_silent: state.silent,
+    is_erase: state.erase,
     ...(state.temperature !== undefined ? { temperature: state.temperature } : {}),
     on_raw: (response) => {
       last_raw = response;
@@ -1309,9 +1317,13 @@ async function run_response_loop(
           const objective = sanitize_label(request.objective);
           const display = create_delegation_display({
             write: (text) => {
-              process.stderr.write(text);
+              if (state.silent) {
+                // Pipe fallback: the child activity never reaches a terminal.
+              } else {
+                process.stderr.write(text);
+              }
             },
-            is_tty: process.stderr.isTTY === true,
+            is_tty: !state.silent && process.stderr.isTTY === true,
             is_verbose: state.showDelegation,
             is_show_output: state.showOutput && !state.showDelegation,
             columns: process.stderr.columns ?? 0,
@@ -1320,7 +1332,7 @@ async function run_response_loop(
           display.begin(request.kind, objective);
           const started_ms = Date.now();
           const spinner =
-            process.stderr.isTTY === true
+            !state.silent && process.stderr.isTTY === true
               ? setInterval(() => {
                   display.tick();
                 }, DELEGATION_SPINNER_MS)
@@ -1388,7 +1400,7 @@ async function run_response_loop(
       } else {
         // Every tag was consumed.
       }
-      if (state.showDelegation) {
+      if (!state.silent && state.showDelegation) {
         process.stderr.write(`\x1b[2m${indent_record(event.record)}\x1b[0m`);
       }
       remember_delegation(state, log, event.record);
@@ -1397,7 +1409,7 @@ async function run_response_loop(
     onCommandOutput: (event) => {
       const capped = truncate_output(event.output, exec_options.max_output_bytes);
       const result_text = format_command_result(event.script, capped, event.exit_code);
-      if (state.showOutput) {
+      if (!state.silent && state.showOutput) {
         print_command_output(capped);
       }
 
@@ -1474,10 +1486,10 @@ async function run_response_loop(
     result = merge_tell_results(result, latest);
   }
   const budget_ended = state.autoContinue && parent_turns >= chain_budget;
-  if (budget_ended) {
+  if (budget_ended && !state.silent) {
     process.stderr.write(`\x1b[33m${chain_limit_notice(chain_budget)}\x1b[0m\n`);
   } else {
-    // Limit not reached — nothing to announce.
+    // Limit not reached, or the pipe fallback: nothing to announce.
   }
   // Final answer (legacy `handle_final_answer`): the rule lives in the core
   // (`needs_final_answer`) — commands ran but the visible answer is empty, so
@@ -1487,7 +1499,7 @@ async function run_response_loop(
   // final call at the round cap, never a budget end without one (F9).
   let visible_answer = result.text;
   if (needs_final_answer({ commands_ran: result.commands.length > 0, delegated: did_delegate, text: result.text })) {
-    if (budget_ended) {
+    if (budget_ended && !state.silent) {
       process.stderr.write(`\x1b[33mChain limit reached (${chain_budget}); asking for final answer.\x1b[0m\n`);
     } else {
       // Mid-budget runs ask silently (legacy behavior, no extra line).
@@ -1496,19 +1508,15 @@ async function run_response_loop(
     const final_response = await model.ask(final_prompt, { system, stream: false });
     const final_text = strip_delegation_tags(strip_run_tags(strip_think_tags(final_response)));
     visible_answer = final_text;
-    if (final_text && !state.stream) console.log(final_text);
-  } else if (result.text && !state.stream) {
+    if (final_text && !state.stream && !state.erase) console.log(final_text);
+  } else if (result.text && !state.stream && !state.erase) {
     console.log(result.text);
   } else {
-    // Streaming already printed live (trailing newline handled in the port).
+    // Streaming already printed live (the erase mode reprints after the run).
   }
-  if (visible_answer.trim() === '') {
-    // The model can stay silent after the final-answer ask; say so, or the run
-    // ends with a blank terminal and looks broken.
-    process.stderr.write('\x1b[33mNo visible answer — the model returned no text.\x1b[0m\n');
-  } else {
-    // The answer reached the screen (or stdout).
-  }
+  // The caller prints it once the progress block is erased (and warns when it
+  // is empty); the loop must not print it twice.
+  return visible_answer;
 }
 
 async function maybe_summarize_context(
@@ -1526,7 +1534,8 @@ async function maybe_summarize_context(
         write_context(contextPath, `${previousContext}\n${turn}`, state.limits.context_max_chars);
       } else {
         // One extra model call: say so, or the process looks hung after the
-        // task/context line already printed.
+        // task/context line already printed. The line clears itself, so the
+        // erased block leaves only the answer.
         process.stderr.write('\x1b[2mResumindo contexto...\x1b[0m');
         try {
           const summary = await summarize_context(ai, previousContext);
@@ -1801,6 +1810,44 @@ function resolve_invocation_tellrc(opts: CliOptions, cwd: string, quiet = false)
   return resolved;
 }
 
+// `--quiet` keeps the terminal clean without hiding the run: the progress
+// (task line, Thinking..., narration, commands, delegation lines) prints on
+// stderr as usual, and when the final answer arrives the saved cursor is
+// restored and everything below it is erased. No alternate screen: the
+// terminal keeps its own content, and anything above the run stays.
+const SAVE_CURSOR = '\x1b7';
+const RESTORE_CURSOR = '\x1b8';
+const ERASE_BELOW_CURSOR = '\x1b[0J';
+let is_progress_region_active = false;
+
+function is_progress_erase_supported(): boolean {
+  // Both streams must be the terminal: a piped stdout would keep the streamed
+  // answer (and the reprint) and cannot be erased.
+  return process.stdout.isTTY === true && process.stderr.isTTY === true && process.env['TERM'] !== 'dumb';
+}
+
+/**
+ * Marks where the run starts: the cursor position the progress is erased from.
+ */
+function enter_progress_region(): void {
+  process.stderr.write(SAVE_CURSOR);
+  is_progress_region_active = true;
+}
+
+/**
+ * Returns to the mark and erases the progress block. This is the `Thinking...`
+ * clear for every line of the run. Idempotent: an error path may erase before
+ * printing its message.
+ */
+function leave_progress_region(): void {
+  if (!is_progress_region_active) {
+    return;
+  } else {
+    is_progress_region_active = false;
+    process.stderr.write(`${RESTORE_CURSOR}${ERASE_BELOW_CURSOR}`);
+  }
+}
+
 async function run_tell(
   model: string,
   prompt: string,
@@ -1808,6 +1855,12 @@ async function run_tell(
   has_positional_prompt: boolean,
   task?: TaskPlan,
 ): Promise<void> {
+  // `--quiet` runs loud on a terminal and erases the progress when the answer
+  // arrives; a pipe has no terminal to erase, so it keeps the silent one-answer
+  // path (stdout gets exactly the final answer).
+  const wants_clean = Boolean(opts.quiet);
+  const is_erase = wants_clean && is_progress_erase_supported();
+  const is_silent = wants_clean && !is_erase;
   // Tellrc resolution (files + env + flags): aliases resolve without
   // mutating MODELS; temperature and custom system flow into the run;
   // deny/limits stay validated data (enforcement lives elsewhere).
@@ -1843,16 +1896,17 @@ async function run_tell(
     return;
   }
 
-  // The task announcement waits for a successful run: a model failure
-  // before the first save would otherwise report a task that was never
-  // persisted (a retry reuses the same id, so the early message also lied twice).
-  let task_verb: string | null = null;
+  // The announcement prints with the run (the erase mode removes it). The
+  // task line waits for a successful setup: a model failure before the first
+  // save would otherwise report a task that was never persisted (a retry
+  // reuses the same id, so the early message also lied twice).
+  let announcement: string | null = null;
   if (task !== undefined) {
-    task_verb = `${task.resumed ? 'Using task' : 'Created task'}: ${sanitize_label(task.id)}${task.reset ? ' (reset)' : ''}`;
+    announcement = `${task.resumed ? 'Using task' : 'Created task'}: ${sanitize_label(task.id)}${task.reset ? ' (reset)' : ''}`;
   } else if (plan.$ === 'create') {
-    process.stderr.write(`\x1b[2mCreated context: ${sanitize_label(plan.label)}\x1b[0m\n`);
+    announcement = `Created context: ${sanitize_label(plan.label)}`;
   } else if (plan.$ === 'existing') {
-    process.stderr.write(`\x1b[2mUsing context: ${sanitize_label(plan.label)}\x1b[0m\n`);
+    announcement = `Using context: ${sanitize_label(plan.label)}`;
   } else {
     // 'none' and 'default' reuse the legacy per-directory/model context silently — nothing to announce.
   }
@@ -1924,11 +1978,15 @@ async function run_tell(
     autoContinue: task !== undefined ? true : core_config.chain,
     exec_input: exec_input,
     saveContext: save_context,
-    stream: task !== undefined ? true : Boolean(opts.stream),
-    think: Boolean(opts.think),
+    // A pipe has no screen to erase: hold the text and print one answer. The
+    // terminal keeps the normal stream, narration and child display.
+    stream: !is_silent && (task !== undefined || Boolean(opts.stream)),
+    think: !is_silent && Boolean(opts.think),
     showTags: Boolean(opts.tags),
     showOutput: Boolean(opts.output),
     showDelegation: Boolean(opts.delegation),
+    silent: is_silent,
+    erase: is_erase,
     coreConfig: core_config,
     limits,
     ...(custom_system_text ? { customSystemText: custom_system_text } : {}),
@@ -1940,11 +1998,19 @@ async function run_tell(
   append_log(log, `Model: ${label}\nUser:\n${full_prompt}`);
 
   let ai: AskInstance | null = null;
+  let final_answer = '';
+  if (is_erase) {
+    enter_progress_region();
+  } else {
+    // No terminal to erase, or no `--quiet`.
+  }
   try {
     const config = await load_sdk_config();
     const spec = resolve_model_spec(effective_model);
     const missing = missing_vendor_key(spec.vendor, config.keys);
     if (missing !== undefined) {
+      // Erase the progress before the error, or the message goes with it.
+      leave_progress_region();
       discard_unused_task(task);
       console.error(
         `\x1b[31mMissing API key for ${spec.vendor}. Set ${missing.env_names.join(' or ')}, or create ~/.config/${missing.token_file}.token.\x1b[0m`,
@@ -1971,24 +2037,40 @@ async function run_tell(
       ...collect_sensitive_file_secrets(process.cwd()),
     ];
     const redact = create_secret_redactor(secret_values);
-    if (task_verb !== null) {
-      process.stderr.write(`\x1b[2m${task_verb}\x1b[0m\n`);
+    if (announcement !== null && !is_silent) {
+      process.stderr.write(`\x1b[2m${announcement}\x1b[0m\n`);
     } else {
-      // Legacy context paths announce themselves before the run.
+      // The pipe fallback prints no progress line.
     }
     lock_process_environment();
-    await run_response_loop(ai, state, log, context_path, previous_context, redact);
+    final_answer = await run_response_loop(ai, state, log, context_path, previous_context, redact);
   } catch (error) {
-    // A run that never persisted its context must not keep the claimed number.
+    // Erase the progress before the error, then drop a task that never ran.
+    leave_progress_region();
     discard_unused_task(task);
     console.error('\x1b[31m%s\x1b[0m', format_model_error(error));
     process.exitCode = EXIT_MODEL_ERROR;
     return;
+  } finally {
+    // The run is over: the progress block is erased. The caller prints the
+    // answer (and the empty-answer warning) below.
+    leave_progress_region();
   }
 
   // Summarize if context grew too large; otherwise incremental saves already handled it
   if (save_context) {
     await maybe_summarize_context(ai, state, previous_context, context_path);
+  }
+  if (final_answer.trim() === '') {
+    // The model can stay silent after the final-answer ask; say so, or the run
+    // ends with a blank terminal and looks broken.
+    process.stderr.write('\x1b[33mNo visible answer — the model returned no text.\x1b[0m\n');
+  } else if (is_erase) {
+    // The stream already showed it, but the erase took it: print the answer
+    // once on the clean line.
+    process.stdout.write(final_answer.endsWith('\n') ? final_answer : `${final_answer}\n`);
+  } else {
+    // The loop already printed it (stream or console.log).
   }
 }
 

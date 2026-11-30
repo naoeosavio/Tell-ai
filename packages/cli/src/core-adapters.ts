@@ -325,6 +325,10 @@ export type CliModelIO = {
   temperature?: number;
   /** Silent port for delegation children (no stdout/stderr writes, no `on_raw`). */
   silent?: boolean;
+  /** Silent host (the delegation child or the `--quiet` pipe fallback): no progress indicator. */
+  is_silent?: boolean;
+  /** `--quiet` on a terminal: stream live; the erase reprints the final answer. */
+  is_erase?: boolean;
 };
 
 /**
@@ -368,7 +372,11 @@ function print_reasoning(reasoning: string): void {
  * @returns The raw model response (sanitized reasoning span).
  */
 async function ask_silently(ai: AskInstance, message: string, system: string, io: CliModelIO): Promise<string> {
-  if (io.silent !== true) {
+  // The delegation child and `--quiet` print no progress line.
+  const is_silent = io.silent === true || io.is_silent === true;
+  if (is_silent) {
+    // Nothing on stderr.
+  } else {
     process.stderr.write('\x1b[2mThinking...\x1b[0m');
   }
   let response: string;
@@ -378,7 +386,9 @@ async function ask_silently(ai: AskInstance, message: string, system: string, io
       io.temperature !== undefined ? { system, stream: false, temperature: io.temperature } : { system, stream: false },
     );
   } finally {
-    if (io.silent !== true) {
+    if (is_silent) {
+      // Nothing on screen to clear.
+    } else {
       process.stderr.write('\r\x1b[K');
     }
   }
@@ -386,10 +396,10 @@ async function ask_silently(ai: AskInstance, message: string, system: string, io
   if (io.silent === true) {
     return response;
   }
-  if (io.think) {
+  if (io.think && io.is_silent !== true) {
     print_reasoning(extract_think_content(response));
   } else {
-    // Reasoning stays hidden without --think.
+    // Reasoning stays hidden without --think, and in quiet mode.
   }
   io.on_raw?.(response);
   return response;
@@ -642,8 +652,9 @@ async function ask_streaming(ai: AskInstance, message: string, system: string, i
   // Chain/task mode holds the round's prose until it ends: narration then
   // prints one line per paragraph on stderr (cut to the terminal width) and
   // the answer prints on stdout, so `tell … > answer.txt` keeps only the
-  // answer. `--tags` keeps the live raw stream.
-  const holds_prose = io.is_chain === true && hider !== null;
+  // answer. `--tags` keeps the live raw stream. The erase mode streams the
+  // answer as it arrives; the block (and this live text) is wiped after it.
+  const holds_prose = io.is_chain === true && hider !== null && io.is_erase !== true;
   // The animated indicator is the live signal while a held round runs.
   const animation =
     holds_prose && process.stderr.isTTY === true

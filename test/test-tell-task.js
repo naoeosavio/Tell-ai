@@ -41,7 +41,6 @@ function transpile(relative) {
 }
 
 const tell_source = transpile('packages/cli/src/Tell.ts');
-const delegation_display_source = transpile('packages/cli/src/delegation-display.ts');
 const mentions_source = transpile('packages/cli/src/mentions.ts');
 const history_source = transpile('packages/cli/src/history.ts');
 const core_adapters_source = transpile('packages/cli/src/core-adapters.ts');
@@ -111,17 +110,22 @@ async function run_tell(args, response, opts = {}) {
 
   let stdout = '';
   let stderr = '';
+  const stdout_writes = [];
   const tell_messages = [];
   const tell_calls = [];
   const stream_calls = [];
   const exec_calls = [];
   const responses = Array.isArray(response) ? response.slice() : [response];
+  // The terminal wipe models the screen: the erase sequence removes what was
+  // printed above the mark (the stream too), so only later writes reach stdout.
   const write_stdout = (text) => {
     stdout += String(text);
+    stdout_writes.push(String(text));
     return true;
   };
   const write_stderr = (text) => {
     stderr += String(text);
+    if (String(text).includes('\x1b[0J')) stdout = '';
     return true;
   };
   const log = (...items) => {
@@ -132,10 +136,10 @@ async function run_tell(args, response, opts = {}) {
   };
   const fake_process = {
     argv: ['node', 'Tell.js', ...args],
-    env: sanitizedFakeEnv(home),
+    env: { ...sanitizedFakeEnv(home), ...(opts.tty === true ? { TERM: 'xterm-256color' } : {}) },
     stdin: fake_stdin(opts.stdin || ''),
-    stdout: { isTTY: false, write: write_stdout },
-    stderr: { isTTY: false, write: write_stderr },
+    stdout: { isTTY: opts.tty === true, write: write_stdout },
+    stderr: { isTTY: opts.tty === true, write: write_stderr },
     cwd: () => work,
     platform: process.platform,
     exitCode: undefined,
@@ -164,15 +168,6 @@ async function run_tell(args, response, opts = {}) {
         name === './mentions' ? mentions_source : name === './history' ? history_source : tellrc_source;
       const loaded = { exports: {} };
       const factory = vm.runInContext(`(function(require, module, exports) {${source}\n})`, active_context);
-      factory(mock_require, loaded, loaded.exports);
-      return loaded.exports;
-    }
-    if (name === './delegation-display') {
-      const loaded = { exports: {} };
-      const factory = vm.runInContext(
-        `(function(require, module, exports) {${delegation_display_source}\n})`,
-        active_context,
-      );
       factory(mock_require, loaded, loaded.exports);
       return loaded.exports;
     }
@@ -254,6 +249,7 @@ async function run_tell(args, response, opts = {}) {
     return {
       stdout,
       stderr,
+      stdoutWrites: stdout_writes,
       execCalls: exec_calls,
       spawnCalls: spawn_calls,
       tellMessages: tell_messages,
@@ -515,6 +511,63 @@ async function test_task_delegation_flag_shows_indicator_and_record() {
     assert_includes(shown.stderr, '✓ research — list the files · ');
     assert_includes(shown.stderr, '│ $ ls');
     assert_includes(shown.stderr, '  └ Research result (DONE):');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function test_task_quiet_pipe_prints_only_the_answer() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
+  try {
+    const responses = ['<DELEGATE>list the files</DELEGATE>', '<RUN>ls</RUN>', 'found: hello.txt', 'done'];
+    const result = await run_tell(['-t', '%quiet', '-q', '-y', 'look'], responses, { dir });
+    // No terminal to erase: one line on stdout, no progress on stderr.
+    assert.strictEqual(result.stdout, 'done\n');
+    assert_not_includes(result.stderr, 'Created task');
+    assert_not_includes(result.stderr, 'Using task');
+    assert_not_includes(result.stderr, 'research —');
+    assert_not_includes(result.stderr, 'Thinking...');
+    assert.strictEqual(result.streamCalls.length, 0, 'the pipe fallback turns the stream off');
+
+    // An explicit display flag stays silent too.
+    const shown = await run_tell(
+      ['-t', '%quiet-shown', '-q', '--delegation', '-y', 'look'],
+      ['<DELEGATE>probe</DELEGATE>', 'child answer', 'final'],
+      { dir },
+    );
+    assert.strictEqual(shown.stdout, 'final\n');
+    assert_not_includes(shown.stderr, 'research —');
+    assert_not_includes(shown.stderr, 'Research result (DONE):');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function test_task_quiet_erases_the_progress_on_a_terminal() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
+  try {
+    const responses = ['<DELEGATE>list the files</DELEGATE>', 'found: hello.txt', 'the final answer text'];
+    const result = await run_tell(['-t', '%screen', '-q', '-y', 'look'], responses, { dir, tty: true });
+    // The run prints everything (task line, child line, stream) on stderr and
+    // marks the start; the end restores the mark and erases the block.
+    assert_includes(result.stderr, '\x1b7');
+    assert_includes(result.stderr, 'Created task: task-001-screen');
+    assert_includes(result.stderr, '⋮ research — list the files');
+    assert_includes(result.stderr, '✓ research — list the files');
+    assert_includes(result.stderr, '\x1b8\x1b[0J');
+    assert.ok(result.stderr.indexOf('\x1b7') < result.stderr.indexOf('Created task'));
+    assert.ok(result.stderr.indexOf('\x1b8\x1b[0J') > result.stderr.indexOf('✓ research —'));
+    // Only the answer survives the wipe; the stream stays live (chunk by
+    // chunk, then the single reprint after the erase).
+    assert.strictEqual(result.stdout, 'the final answer text\n');
+    assert.ok(result.streamCalls.length > 0, 'the terminal keeps the live stream');
+    assert.ok(result.stdoutWrites.length >= 3, 'the answer streams before the wipe');
+
+    // A non-stream run keeps the answer until the block is erased (one print).
+    const plain = await run_tell(['-q', 'hi'], 'plain answer', { dir, tty: true });
+    assert.strictEqual(plain.stdout, 'plain answer\n');
+    assert_includes(plain.stderr, 'Thinking...');
+    assert_includes(plain.stderr, '\x1b8\x1b[0J');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1119,6 +1172,8 @@ describe('task create, numbering and resume', () => {
   it('shows command output with --output', test_task_output_flag_shows_command_output);
   it('asks and skips commands without -y', test_task_without_yes_asks_and_skips_commands);
   it('shows the delegation indicator with --delegation', test_task_delegation_flag_shows_indicator_and_record);
+  it('prints one answer on a pipe with --quiet', test_task_quiet_pipe_prints_only_the_answer);
+  it('erases the progress on a terminal with --quiet', test_task_quiet_erases_the_progress_on_a_terminal);
   it('wipes on reset but keeps the directory', test_task_reset_full_wipe_keeps_dir);
 });
 
