@@ -284,14 +284,14 @@ tell -q -t -y "fix the failing test"   # full run, then only the answer
 ```
 
 The run marks the cursor before it starts and writes the progress on stderr.
-At the end it returns to the mark and erases everything below it (the same
-ANSI clear the `Thinking...` line uses), then prints the answer on the clean
-line. There is no alternate screen: the terminal keeps its own content, and
-the run does not touch anything above the mark. In task/chain mode the forced
-stream is not held until the round ends: the answer prints token by token and
-the wipe runs after the last one. Without a terminal there is nothing to
-erase: `tell -q … > answer.txt` prints no progress and writes exactly the
-final answer to the file. `--tags`, `--output` and `--delegation`
+When the model's text begins, it returns to the mark and erases the block (the
+same ANSI clear the `Thinking...` line uses); the text then streams on the
+clean line. Text from a round that delegated (narration) is printed live and
+dropped at the round end; the final answer streams token by token and stays.
+There is no alternate screen and no reprint: the terminal keeps its own
+content, and the run does not touch anything above the mark. Without a
+terminal there is nothing to erase: `tell -q … > answer.txt` prints no
+progress and writes exactly the final answer to the file. `--tags`, `--output` and `--delegation`
 still apply during the run; they are erased with the rest. Warnings, errors
 and approval prompts still work.
 

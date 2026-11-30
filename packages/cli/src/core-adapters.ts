@@ -327,8 +327,15 @@ export type CliModelIO = {
   silent?: boolean;
   /** Silent host (the delegation child or the `--quiet` pipe fallback): no progress indicator. */
   is_silent?: boolean;
-  /** `--quiet` on a terminal: stream live; the erase reprints the final answer. */
+  /** `--quiet` on a terminal: stream live and erase the progress when text starts. */
   is_erase?: boolean;
+  /** Erase mode: called once, before the first visible chunk of the round. */
+  on_visible_start?: () => void;
+  /**
+   * Erase mode: called after the round's visible text. `is_narration` tells
+   * the host the text led to a tag, so it can drop it and keep only answers.
+   */
+  on_visible_end?: (is_narration: boolean) => void;
 };
 
 /**
@@ -648,6 +655,18 @@ async function ask_streaming(ai: AskInstance, message: string, system: string, i
   let text = '';
   let visible = '';
   let reasoning = '';
+  let did_print_visible = false;
+  // The first visible chunk replaces the progress block (the Thinking... clear,
+  // for the whole block), so the answer starts on a clean line.
+  const print_visible = (chunk: string): void => {
+    if (!did_print_visible) {
+      did_print_visible = true;
+      io.on_visible_start?.();
+    } else {
+      // The block is already gone.
+    }
+    process.stdout.write(chunk);
+  };
   const hider = io.hide_tags === true ? create_tag_hider() : null;
   // Chain/task mode holds the round's prose until it ends: narration then
   // prints one line per paragraph on stderr (cut to the terminal width) and
@@ -736,7 +755,7 @@ async function ask_streaming(ai: AskInstance, message: string, system: string, i
           if (holds_prose) {
             // Printed at the round end, one line per paragraph.
           } else {
-            process.stdout.write(chunk);
+            print_visible(chunk);
           }
         }
       } else {
@@ -752,7 +771,7 @@ async function ask_streaming(ai: AskInstance, message: string, system: string, i
         if (holds_prose) {
           // Printed at the round end with the rest of the round.
         } else {
-          process.stdout.write(tail);
+          print_visible(tail);
         }
       }
     }
@@ -768,6 +787,12 @@ async function ask_streaming(ai: AskInstance, message: string, system: string, i
       process.stdout.write('\n');
     } else {
       // Already terminated (or empty) — no extra newline.
+    }
+    if (did_print_visible) {
+      // Narration (a tag followed) is dropped by the host; an answer stays.
+      io.on_visible_end?.(hider?.is_narration() === true);
+    } else {
+      // No visible text: the block stays up for the next phase.
     }
   }
   const repaired = repair_tell_tags(text);

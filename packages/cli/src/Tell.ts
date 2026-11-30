@@ -1223,6 +1223,26 @@ async function run_response_loop(
     is_chain: state.autoContinue,
     is_silent: state.silent,
     is_erase: state.erase,
+    ...(state.erase
+      ? {
+          // The first text replaces the progress block (Thinking... style).
+          // Mark again so narration can be dropped at the round end.
+          on_visible_start: () => {
+            erase_progress_region();
+            mark_progress_region();
+          },
+          // Narration led to a tag: drop it, and the next block starts here.
+          // An answer stays, and the next block starts after it.
+          on_visible_end: (is_narration: boolean) => {
+            if (is_narration) {
+              erase_progress_region();
+            } else {
+              // Keep the answer.
+            }
+            mark_progress_region();
+          },
+        }
+      : {}),
     ...(state.temperature !== undefined ? { temperature: state.temperature } : {}),
     on_raw: (response) => {
       last_raw = response;
@@ -1508,14 +1528,40 @@ async function run_response_loop(
     const final_response = await model.ask(final_prompt, { system, stream: false });
     const final_text = strip_delegation_tags(strip_run_tags(strip_think_tags(final_response)));
     visible_answer = final_text;
-    if (final_text && !state.stream && !state.erase) console.log(final_text);
-  } else if (result.text && !state.stream && !state.erase) {
-    console.log(result.text);
+    if (final_text) {
+      if (state.erase) {
+        // The round printed no visible text: erase the block, then print the
+        // follow-up answer on the clean line.
+        erase_progress_region();
+        console.log(final_text);
+      } else if (!state.stream) {
+        console.log(final_text);
+      } else {
+        // Streaming already printed live.
+      }
+    } else {
+      // Empty follow-up: the caller warns about it.
+    }
+  } else if (result.text) {
+    if (state.erase) {
+      // A non-stream run prints after the block is gone; a streamed run
+      // already printed the text (the block was erased when it started).
+      if (!state.stream) {
+        erase_progress_region();
+        console.log(result.text);
+      } else {
+        // Streaming already printed live.
+      }
+    } else if (!state.stream) {
+      console.log(result.text);
+    } else {
+      // Streaming already printed live.
+    }
   } else {
-    // Streaming already printed live (the erase mode reprints after the run).
+    // No visible text: the caller warns about it.
   }
-  // The caller prints it once the progress block is erased (and warns when it
-  // is empty); the loop must not print it twice.
+  // The caller warns when the answer is empty; the loop owns the print so it
+  // always lands on the clean line.
   return visible_answer;
 }
 
@@ -1811,39 +1857,40 @@ function resolve_invocation_tellrc(opts: CliOptions, cwd: string, quiet = false)
 }
 
 // `--quiet` keeps the terminal clean without hiding the run: the progress
-// (task line, Thinking..., narration, commands, delegation lines) prints on
-// stderr as usual, and when the final answer arrives the saved cursor is
-// restored and everything below it is erased. No alternate screen: the
-// terminal keeps its own content, and anything above the run stays.
+// (task line, Thinking..., commands, delegation lines) prints on stderr as
+// usual, and the block is erased when the model's text starts, like the
+// `Thinking...` line. The text then prints on the clean line and the terminal
+// keeps its own content above the run. No alternate screen.
 const SAVE_CURSOR = '\x1b7';
 const RESTORE_CURSOR = '\x1b8';
 const ERASE_BELOW_CURSOR = '\x1b[0J';
-let is_progress_region_active = false;
+let is_progress_marked = false;
 
 function is_progress_erase_supported(): boolean {
-  // Both streams must be the terminal: a piped stdout would keep the streamed
-  // answer (and the reprint) and cannot be erased.
+  // Both streams must be the terminal: a piped stdout cannot be erased.
   return process.stdout.isTTY === true && process.stderr.isTTY === true && process.env['TERM'] !== 'dumb';
 }
 
 /**
- * Marks where the run starts: the cursor position the progress is erased from.
+ * Marks where the next progress block starts (the run start, and the end of
+ * every printed round).
  */
-function enter_progress_region(): void {
+function mark_progress_region(): void {
   process.stderr.write(SAVE_CURSOR);
-  is_progress_region_active = true;
+  is_progress_marked = true;
 }
 
 /**
- * Returns to the mark and erases the progress block. This is the `Thinking...`
- * clear for every line of the run. Idempotent: an error path may erase before
- * printing its message.
+ * Returns to the mark and erases the progress block: the `Thinking...` clear
+ * for every line. Called before visible text, so a long answer never pushes
+ * the block past the saved position. Idempotent: an error path may erase
+ * before printing its message.
  */
-function leave_progress_region(): void {
-  if (!is_progress_region_active) {
+function erase_progress_region(): void {
+  if (!is_progress_marked) {
     return;
   } else {
-    is_progress_region_active = false;
+    is_progress_marked = false;
     process.stderr.write(`${RESTORE_CURSOR}${ERASE_BELOW_CURSOR}`);
   }
 }
@@ -2000,7 +2047,7 @@ async function run_tell(
   let ai: AskInstance | null = null;
   let final_answer = '';
   if (is_erase) {
-    enter_progress_region();
+    mark_progress_region();
   } else {
     // No terminal to erase, or no `--quiet`.
   }
@@ -2010,7 +2057,7 @@ async function run_tell(
     const missing = missing_vendor_key(spec.vendor, config.keys);
     if (missing !== undefined) {
       // Erase the progress before the error, or the message goes with it.
-      leave_progress_region();
+      erase_progress_region();
       discard_unused_task(task);
       console.error(
         `\x1b[31mMissing API key for ${spec.vendor}. Set ${missing.env_names.join(' or ')}, or create ~/.config/${missing.token_file}.token.\x1b[0m`,
@@ -2046,7 +2093,7 @@ async function run_tell(
     final_answer = await run_response_loop(ai, state, log, context_path, previous_context, redact);
   } catch (error) {
     // Erase the progress before the error, then drop a task that never ran.
-    leave_progress_region();
+    erase_progress_region();
     discard_unused_task(task);
     console.error('\x1b[31m%s\x1b[0m', format_model_error(error));
     process.exitCode = EXIT_MODEL_ERROR;
@@ -2054,7 +2101,7 @@ async function run_tell(
   } finally {
     // The run is over: the progress block is erased. The caller prints the
     // answer (and the empty-answer warning) below.
-    leave_progress_region();
+    erase_progress_region();
   }
 
   // Summarize if context grew too large; otherwise incremental saves already handled it
@@ -2065,12 +2112,8 @@ async function run_tell(
     // The model can stay silent after the final-answer ask; say so, or the run
     // ends with a blank terminal and looks broken.
     process.stderr.write('\x1b[33mNo visible answer — the model returned no text.\x1b[0m\n');
-  } else if (is_erase) {
-    // The stream already showed it, but the erase took it: print the answer
-    // once on the clean line.
-    process.stdout.write(final_answer.endsWith('\n') ? final_answer : `${final_answer}\n`);
   } else {
-    // The loop already printed it (stream or console.log).
+    // The loop already printed it (stream, or console.log after the erase).
   }
 }
 

@@ -111,25 +111,46 @@ async function run_tell(args, response, opts = {}) {
   let stdout = '';
   let stderr = '';
   const stdout_writes = [];
+  // Raw order of every write (for the erase-before-answer assertion).
+  const trace = [];
+  // Screen model: `\x1b7` marks the block start; `\x1b8\x1b[0J` erases
+  // everything written after the mark, so the answer that survives is real.
+  const screen = [];
+  let mark_at = -1;
   const tell_messages = [];
   const tell_calls = [];
   const stream_calls = [];
   const exec_calls = [];
   const responses = Array.isArray(response) ? response.slice() : [response];
-  // The terminal wipe models the screen: the erase sequence removes what was
-  // printed above the mark (the stream too), so only later writes reach stdout.
   const write_stdout = (text) => {
-    stdout += String(text);
-    stdout_writes.push(String(text));
+    const value = String(text);
+    stdout += value;
+    stdout_writes.push(value);
+    trace.push({ stream: 'out', text: value });
+    screen.push({ stream: 'out', text: value });
     return true;
   };
   const write_stderr = (text) => {
-    stderr += String(text);
-    if (String(text).includes('\x1b[0J')) stdout = '';
+    const value = String(text);
+    stderr += value;
+    trace.push({ stream: 'err', text: value });
+    if (value.includes('\x1b8\x1b[0J')) {
+      if (mark_at >= 0) {
+        screen.length = mark_at + 1;
+        stdout = screen
+          .filter((entry) => entry.stream === 'out')
+          .map((entry) => entry.text)
+          .join('');
+      }
+      mark_at = -1;
+      return true;
+    }
+    screen.push({ stream: 'err', text: value });
+    if (value.includes('\x1b7')) mark_at = screen.length - 1;
     return true;
   };
   const log = (...items) => {
-    stdout += `${items.join(' ')}\n`;
+    write_stdout(`${items.join(' ')}\n`);
   };
   const error = (...items) => {
     stderr += `${util.format(...items)}\n`;
@@ -250,6 +271,7 @@ async function run_tell(args, response, opts = {}) {
       stdout,
       stderr,
       stdoutWrites: stdout_writes,
+      trace,
       execCalls: exec_calls,
       spawnCalls: spawn_calls,
       tellMessages: tell_messages,
@@ -546,28 +568,51 @@ async function test_task_quiet_pipe_prints_only_the_answer() {
 async function test_task_quiet_erases_the_progress_on_a_terminal() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
   try {
-    const responses = ['<DELEGATE>list the files</DELEGATE>', 'found: hello.txt', 'the final answer text'];
+    const long_answer = Array.from({ length: 12 }, (_, index) => `answer line ${index + 1}`).join(' ');
+    const responses = ['<DELEGATE>list the files</DELEGATE>', 'found: hello.txt', long_answer];
     const result = await run_tell(['-t', '%screen', '-q', '-y', 'look'], responses, { dir, tty: true });
-    // The run prints everything (task line, child line, stream) on stderr and
-    // marks the start; the end restores the mark and erases the block.
+    // The run prints everything on stderr, then the first answer chunk erases
+    // the block and the answer streams on the clean line.
     assert_includes(result.stderr, '\x1b7');
     assert_includes(result.stderr, 'Created task: task-001-screen');
     assert_includes(result.stderr, '⋮ research — list the files');
     assert_includes(result.stderr, '✓ research — list the files');
     assert_includes(result.stderr, '\x1b8\x1b[0J');
-    assert.ok(result.stderr.indexOf('\x1b7') < result.stderr.indexOf('Created task'));
-    assert.ok(result.stderr.indexOf('\x1b8\x1b[0J') > result.stderr.indexOf('✓ research —'));
-    // Only the answer survives the wipe; the stream stays live (chunk by
-    // chunk, then the single reprint after the erase).
-    assert.strictEqual(result.stdout, 'the final answer text\n');
+    assert.strictEqual(result.stdout, `${long_answer}\n`);
     assert.ok(result.streamCalls.length > 0, 'the terminal keeps the live stream');
-    assert.ok(result.stdoutWrites.length >= 3, 'the answer streams before the wipe');
+    assert.ok(result.stdoutWrites.length >= 3, 'the answer streams in chunks');
+    const erase_at = result.trace.findIndex((entry) => entry.stream === 'err' && entry.text.includes('\x1b[0J'));
+    const answer_at = result.trace.findIndex((entry) => entry.stream === 'out' && entry.text.includes('answer line'));
+    assert.ok(erase_at >= 0 && answer_at >= 0 && erase_at < answer_at, 'the block is erased before the answer');
 
-    // A non-stream run keeps the answer until the block is erased (one print).
+    // A non-stream run also erases the block before its single print.
     const plain = await run_tell(['-q', 'hi'], 'plain answer', { dir, tty: true });
     assert.strictEqual(plain.stdout, 'plain answer\n');
     assert_includes(plain.stderr, 'Thinking...');
-    assert_includes(plain.stderr, '\x1b8\x1b[0J');
+    const plain_erase = plain.trace.findIndex((entry) => entry.stream === 'err' && entry.text.includes('\x1b[0J'));
+    const plain_answer = plain.trace.findIndex((entry) => entry.stream === 'out' && entry.text.includes('plain answer'));
+    assert.ok(plain_erase >= 0 && plain_erase < plain_answer);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function test_task_quiet_drops_round_narration() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
+  try {
+    const responses = [
+      'Vou investigar o pacote.\n<DELEGATE>list the files</DELEGATE>',
+      'found: hello.txt',
+      'final answer',
+    ];
+    const result = await run_tell(['-t', '%narration', '-q', '-y', 'look'], responses, { dir, tty: true });
+    // The narration of the delegating round prints live, then is dropped with
+    // the block; only the final answer stays.
+    assert.strictEqual(result.stdout, 'final answer\n');
+    assert_not_includes(result.stdout, 'Vou investigar');
+    assert_includes(result.stderr, 'Created task');
+    assert_includes(result.stderr, '✓ research — list the files');
+    assert.ok(result.trace.some((entry) => entry.stream === 'out' && entry.text.includes('Vou investigar')));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1174,6 +1219,7 @@ describe('task create, numbering and resume', () => {
   it('shows the delegation indicator with --delegation', test_task_delegation_flag_shows_indicator_and_record);
   it('prints one answer on a pipe with --quiet', test_task_quiet_pipe_prints_only_the_answer);
   it('erases the progress on a terminal with --quiet', test_task_quiet_erases_the_progress_on_a_terminal);
+  it('drops round narration with --quiet', test_task_quiet_drops_round_narration);
   it('wipes on reset but keeps the directory', test_task_reset_full_wipe_keeps_dir);
 });
 
