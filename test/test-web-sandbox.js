@@ -3348,6 +3348,177 @@ describe('web sandbox: delegation (sub-tell)', () => {
     });
   });
 
+  describe('APPR-1: two parked delegate builds never share a decision id (stub model)', () => {
+    let stub;
+    let handle;
+    let base;
+    let parkedA;
+    let parkedB;
+
+    before(async () => {
+      stub = await startDelegateStub((content) => {
+        // Feedback first: follow-up turns repost the objective text.
+        if (content.includes('Executed command:')) return 'Built.';
+        if (content.includes('The user declined the command above')) return 'Skipped.';
+        if (content.includes('build-alpha')) return '<RUN>echo alpha > alpha.txt</RUN>';
+        if (content.includes('build-beta')) return '<RUN>echo beta > beta.txt</RUN>';
+        return 'Final answer.';
+      });
+      // No -y: both builds park on awaiting_approval (v2 nested bridge).
+      handle = bootDelegate(['-m', 'q', '-t', '%appr1', '--prompt', 'approval ids'], {
+        LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1`,
+      });
+      base = await handle.basePromise;
+      const resA = await postJson(base, '/api/delegate', { kind: 'build', objective: 'build-alpha now' });
+      assert.strictEqual(resA.status, 202, 'build A parks without -y');
+      parkedA = await resA.json();
+      const resB = await postJson(base, '/api/delegate', { kind: 'build', objective: 'build-beta now' });
+      assert.strictEqual(resB.status, 202, 'build B parks without -y');
+      parkedB = await resB.json();
+    });
+
+    after(async () => {
+      await shutdown(handle);
+      stub.server.closeAllConnections?.();
+      stub.server.close();
+    });
+
+    it('exposes disjoint UUID decision ids for the two parked tasks', () => {
+      assert.strictEqual(parkedA.status, 'awaiting_approval');
+      assert.strictEqual(parkedB.status, 'awaiting_approval');
+      assert.match(parkedA.script, /alpha\.txt/);
+      assert.match(parkedB.script, /beta\.txt/);
+      const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+      assert.match(parkedA.decisionId, uuid, 'task A gets an opaque UUID decision id');
+      assert.match(parkedB.decisionId, uuid, 'task B gets an opaque UUID decision id');
+      assert.notStrictEqual(parkedA.decisionId, parkedB.decisionId, 'two parked tasks never share a decision id');
+    });
+
+    it('approving A runs only the script of A and replays idempotently', async () => {
+      const res = await postJson(base, `/api/delegate/${parkedA.decisionId}/confirm`, { decision: 'approve' });
+      assert.strictEqual(res.status, 200);
+      const done = await res.json();
+      assert.ok(done.record.includes('Task result ('), 'approve wakes task A to its summary');
+      assert.ok(fs.existsSync(path.join(handle.dir, 'alpha.txt')), 'script of A executed');
+      assert.ok(!fs.existsSync(path.join(handle.dir, 'beta.txt')), 'script of B never executed by A confirm');
+      const replay = await postJson(base, `/api/delegate/${parkedA.decisionId}/confirm`, { decision: 'approve' });
+      assert.strictEqual(replay.status, 200, 'same id + same verdict replays');
+      assert.strictEqual((await replay.json()).record, done.record);
+      const conflict = await postJson(base, `/api/delegate/${parkedA.decisionId}/confirm`, { decision: 'skip' });
+      assert.strictEqual(conflict.status, 409, 'same id + rival verdict conflicts');
+      await conflict.json().catch(() => ({}));
+    });
+
+    it('skipping B resolves only B and never runs its script', async () => {
+      const res = await postJson(base, `/api/delegate/${parkedB.decisionId}/confirm`, { decision: 'skip' });
+      assert.strictEqual(res.status, 200);
+      const done = await res.json();
+      assert.ok(done.record.includes('Task result ('), 'skip wakes task B to its summary');
+      assert.ok(!fs.existsSync(path.join(handle.dir, 'beta.txt')), 'skipped script of B never executed');
+    });
+  });
+
+  describe('APPR-1: two chain runs park child approvals under namespaced keys (stub model)', () => {
+    let stub;
+    let handle;
+    let base;
+    let runA;
+    let runB;
+    let snapA;
+    let snapB;
+    let confirmA;
+
+    // The chain rate limit is 10/min per IP across POST, GET and confirm,
+    // so polls sleep first and expect the predicate to hold on attempt one.
+    const pollRun = async (runId, predicate, label) => {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        await sleep(600);
+        const res = await fetch(`${base}/api/chain/${runId}`);
+        assert.strictEqual(res.status, 200, `GET ${label}: ${res.status}`);
+        const snapshot = await res.json();
+        if (predicate(snapshot)) return snapshot;
+      }
+      assert.fail(`timed out waiting for ${label}`);
+    };
+
+    before(async () => {
+      stub = await startDelegateStub((content) => {
+        if (content === 'please build alpha') return '<SUBTASK>make alpha file</SUBTASK>';
+        if (content === 'please build beta') return '<SUBTASK>make beta file</SUBTASK>';
+        if (content.includes('Task result (')) return 'Build done.';
+        if (content.includes('Executed command:')) return 'Child built.';
+        if (content.includes('The user declined the command above')) return 'Child skipped.';
+        if (content.includes('make alpha file')) return '<RUN>echo alpha > alpha.txt</RUN>';
+        if (content.includes('make beta file')) return '<RUN>echo beta > beta.txt</RUN>';
+        return 'Final answer.';
+      });
+      // No -y: each child parks on the run snapshot until confirm answers.
+      handle = bootDelegate(['-m', 'q', '-t', '%appr1-chain', '--prompt', 'chain approval ids'], {
+        LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1`,
+      });
+      base = await handle.basePromise;
+      const resA = await postJson(base, '/api/chain', { messages: [{ role: 'user', content: 'please build alpha' }] });
+      assert.strictEqual(resA.status, 200);
+      runA = await resA.json();
+      const resB = await postJson(base, '/api/chain', { messages: [{ role: 'user', content: 'please build beta' }] });
+      assert.strictEqual(resB.status, 200);
+      runB = await resB.json();
+    });
+
+    after(async () => {
+      await shutdown(handle);
+      stub.server.closeAllConnections?.();
+      stub.server.close();
+    });
+
+    it('parks both children with disjoint decision ids', async () => {
+      snapA = await pollRun(runA.runId, (run) => run.childPending !== null, 'childPending of A');
+      snapB = await pollRun(runB.runId, (run) => run.childPending !== null, 'childPending of B');
+      assert.match(snapA.childPending.script, /alpha\.txt/);
+      assert.match(snapB.childPending.script, /beta\.txt/);
+      assert.notStrictEqual(snapA.childPending.decisionId, snapB.childPending.decisionId);
+    });
+
+    it('rejects the decision id of B against run A without waking any waiter', async () => {
+      const res = await postJson(base, `/api/chain/${runA.runId}/confirm`, {
+        decisionId: snapB.childPending.decisionId,
+        expectedVersion: snapA.childPending.expectedVersion,
+        decision: 'approve',
+      });
+      assert.strictEqual(res.status, 409);
+      await res.json().catch(() => ({}));
+      // Run A stays parked: the approve below still finds its child waiter.
+    });
+
+    it('approving the child of A runs only its script, completes A and replays', async () => {
+      confirmA = {
+        decisionId: snapA.childPending.decisionId,
+        expectedVersion: snapA.childPending.expectedVersion,
+        decision: 'approve',
+      };
+      const res = await postJson(base, `/api/chain/${runA.runId}/confirm`, confirmA);
+      assert.strictEqual(res.status, 200);
+      await res.json().catch(() => ({}));
+      const done = await pollRun(runA.runId, (run) => run.status === 'completed', 'run A completed');
+      assert.ok(done.events.some((e) => typeof e.text === 'string' && e.text.startsWith('Task result (')));
+      assert.ok(fs.existsSync(path.join(handle.dir, 'alpha.txt')), 'script of child A executed');
+      assert.ok(!fs.existsSync(path.join(handle.dir, 'beta.txt')), 'script of child B never executed');
+      // Run B stays parked: the skip below still finds its child waiter.
+    });
+
+    it('skipping the child of B completes B without running its script', async () => {
+      const res = await postJson(base, `/api/chain/${runB.runId}/confirm`, {
+        decisionId: snapB.childPending.decisionId,
+        expectedVersion: snapB.childPending.expectedVersion,
+        decision: 'skip',
+      });
+      assert.strictEqual(res.status, 200);
+      await res.json().catch(() => ({}));
+      await pollRun(runB.runId, (run) => run.status === 'completed', 'run B completed');
+      assert.ok(!fs.existsSync(path.join(handle.dir, 'beta.txt')), 'skipped script of child B never executed');
+    });
+  });
+
   describe('chain delegation budget (stub model)', () => {
     let stub;
     let handle;

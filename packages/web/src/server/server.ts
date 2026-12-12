@@ -433,8 +433,10 @@ const chainContinuations = new Map<
 >();
 
 /**
- * Pending child approvals (v2 nested): decisionId to runId + resolver.
+ * Pending child approvals (v2 nested): composite key to runId + resolver.
  *
+ * The key is `child_resolver_key(runId, decisionId)`. The run id namespaces
+ * the decision id, so a confirm never resolves a waiter of another run.
  * The chain `advanceChainRun` blocks on the promise while the client answers
  * via `POST /api/chain/:runId/confirm`. Restart drops the map (fail-closed,
  * never resumed blindly); TTL/cancel resolve outstanding waits as denied.
@@ -445,14 +447,25 @@ const childResolvers = new Map<
 >();
 
 /**
+ * Map key for one child wait. The run id namespaces the decision id.
+ *
+ * @param runId - Run that owns the wait.
+ * @param decisionId - Decision id of the wait.
+ * @returns The composite key `runId:decisionId`.
+ */
+function child_resolver_key(runId: string, decisionId: string): string {
+  return `${runId}:${decisionId}`;
+}
+
+/**
  * Resolves outstanding child waits for a run as denied (cancel/TTL/terminal).
  *
  * @param runId - Run whose child waits must unblock without execution.
  */
 function resolveChildResolversDenied(runId: string): void {
-  for (const [decisionId, entry] of [...childResolvers]) {
+  for (const [resolver_key, entry] of [...childResolvers]) {
     if (entry.runId === runId) {
-      childResolvers.delete(decisionId);
+      childResolvers.delete(resolver_key);
       entry.resolve('denied');
     }
   }
@@ -576,9 +589,9 @@ function pruneContinuations(): void {
       resolveChildResolversDenied(runId);
     }
   }
-  for (const [decisionId, entry] of [...childResolvers]) {
+  for (const [resolver_key, entry] of [...childResolvers]) {
     if (chainStore.getRun(entry.runId) === null) {
-      childResolvers.delete(decisionId);
+      childResolvers.delete(resolver_key);
       entry.resolve('denied');
     }
   }
@@ -1196,6 +1209,12 @@ app.post('/api/delegate', async (req, res) => {
     const delegationId = crypto.randomUUID();
     let task: DelegateTask;
     const approvals = create_pending_approvals({
+      make_id: () => crypto.randomUUID(),
+      on_error: (error) =>
+        console.error(
+          'Pending approval park failed (script denied):',
+          error instanceof Error ? error.message : String(error),
+        ),
       on_request: (event) => {
         delegateDecisionToTask.set(event.decision_id, delegationId);
         delegate_task_notify(task);
@@ -1830,7 +1849,7 @@ function new_web_runner(modelSpec: string, cancellation?: CancellationToken, run
         return 'denied';
       } else {
         const verdict = await new Promise<'approved' | 'denied' | 'skipped'>((resolve) => {
-          childResolvers.set(pending.decisionId, { runId, resolve });
+          childResolvers.set(child_resolver_key(runId, pending.decisionId), { runId, resolve });
         });
         return verdict;
       }
@@ -2374,7 +2393,8 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
     // v2 nested approval: the child waits on a deferred promise in
     // `childResolvers`. The confirm only records approved/skipped/denied and
     // wakes the delegation; execution stays inside the delegation runner.
-    const resolver = childResolvers.get(decisionId);
+    const resolver_key = child_resolver_key(runId, decisionId);
+    const resolver = childResolvers.get(resolver_key);
     if (NO_EXEC) {
       const snapshot = chainStore.finishConfirm(runId, decisionId, {
         type: 'denied',
@@ -2383,7 +2403,7 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
         status: 'running',
       });
       if (resolver !== undefined) {
-        childResolvers.delete(decisionId);
+        childResolvers.delete(resolver_key);
         resolver.resolve('denied');
       }
       dropContinuationIfTerminal(runId, snapshot);
@@ -2396,7 +2416,7 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
         status: 'running',
       });
       if (resolver !== undefined) {
-        childResolvers.delete(decisionId);
+        childResolvers.delete(resolver_key);
         resolver.resolve('denied');
       }
       dropContinuationIfTerminal(runId, snapshot);
@@ -2411,7 +2431,7 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
         return res.status(404).json({ error: 'Unknown or expired chain run' });
       } else {
         if (resolver !== undefined) {
-          childResolvers.delete(decisionId);
+          childResolvers.delete(resolver_key);
           resolver.resolve('skipped');
         }
         const settled = chainStore.settleDecision(runId, decisionId);
@@ -2428,7 +2448,7 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
         return res.status(404).json({ error: 'Unknown or expired chain run' });
       } else {
         if (resolver !== undefined) {
-          childResolvers.delete(decisionId);
+          childResolvers.delete(resolver_key);
           resolver.resolve('approved');
         }
         const settled = chainStore.settleDecision(runId, decisionId);
