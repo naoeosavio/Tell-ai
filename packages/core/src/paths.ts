@@ -82,6 +82,55 @@ export function canonical_path(base_dir: string, candidate: string): string | nu
 }
 
 /**
+ * Resolves a path token to its real path, fail-closed.
+ *
+ * A missing final segment (a new file) resolves from the deepest existing
+ * ancestor plus the missing remainder. A path that exists but does not
+ * resolve — a broken link, a loop, a denied ancestor — returns null. The
+ * caller must treat null as "outside": it never falls back to the lexical
+ * path when this resolver was requested.
+ *
+ * @param base_dir - Directory a relative candidate resolves against.
+ * @param candidate - Path token, absolute or relative to `base_dir`.
+ * @returns The real absolute path, or null when it cannot be proven.
+ */
+export function resolve_path_token(base_dir: string, candidate: string): string | null {
+  const resolved = path.resolve(base_dir, candidate);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    try {
+      fs.lstatSync(resolved);
+      // The path exists but does not resolve (broken link or loop): no proof.
+      return null;
+    } catch {
+      let current = resolved;
+      const rest: string[] = [];
+      for (;;) {
+        const parent = path.dirname(current);
+        if (parent === current) {
+          return null;
+        } else {
+          rest.unshift(path.basename(current));
+          current = parent;
+        }
+        try {
+          fs.lstatSync(current);
+        } catch {
+          continue;
+        }
+        try {
+          return path.join(fs.realpathSync(current), ...rest);
+        } catch {
+          // The ancestor exists but does not resolve: no proof either.
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/**
  * Reports whether a candidate stays lexically inside a base directory.
  *
  * Pure and I/O-free: it answers only "is this path inside the base" for the

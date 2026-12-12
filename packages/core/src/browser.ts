@@ -147,6 +147,7 @@ export {
   matches_always_pattern,
   split_statements,
 } from './permission';
+export type { ResolvePathToken } from './read-only';
 export {
   cd_target_path,
   create_read_only_approval,
@@ -156,6 +157,7 @@ export {
   is_read_only_script,
   is_sensitive_rel_path,
   is_token_inside_cwd,
+  is_token_real_inside_cwd,
   script_path_tokens,
   script_touches_sensitive_path,
 } from './read-only';

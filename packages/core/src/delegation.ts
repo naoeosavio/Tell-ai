@@ -10,6 +10,8 @@ import {
   is_cd_inside_root,
   is_cd_script,
   is_token_inside_cwd,
+  is_token_real_inside_cwd,
+  type ResolvePathToken,
   read_only_commands,
   read_only_git_subcommands,
 } from './read-only';
@@ -149,6 +151,8 @@ export type DelegationRunnerOptions = {
   repost_chars?: number | undefined;
   /** Child round cap (defaults to `DELEGATION_MAX_ROUNDS`). */
   max_rounds?: number | undefined;
+  /** Realpath port for the child scope check (Node hosts; absent stays lexical). */
+  resolve_path_token?: ResolvePathToken | undefined;
 };
 
 /**
@@ -416,6 +420,7 @@ function child_git_subcommand(words: string[]): string {
  * @param kind - Whether the child investigates or builds.
  * @param cwd - Working directory for the scope check (absent means no check).
  * @param root - Repository root for the `cd` gate (absent denies every `cd`).
+ * @param resolve_path_token - Realpath port (Node hosts; absent stays lexical).
  * @returns The family verdict (allowed plus family and rule).
  */
 export function decide_child_command(
@@ -423,6 +428,7 @@ export function decide_child_command(
   kind: DelegationKind,
   cwd?: string | undefined,
   root?: string | undefined,
+  resolve_path_token?: ResolvePathToken | undefined,
 ): ChildDecision {
   const trimmed = script.trim();
   if (trimmed === '') {
@@ -442,11 +448,16 @@ export function decide_child_command(
   const rest = split.parts.length > 1 ? effective.slice(first.length).trimStart() : '';
   if (root !== undefined && rest.startsWith('&&') && is_cd_script(first)) {
     const target = cd_target_path(first, cwd ?? '');
-    if (target === null || !is_token_inside_cwd(target, root)) {
+    const inside_root =
+      target !== null &&
+      (resolve_path_token !== undefined
+        ? is_token_real_inside_cwd(target, root, resolve_path_token)
+        : is_token_inside_cwd(target, root));
+    if (!inside_root) {
       return { allowed: false, family: 'outside', rule: 'cd-outside' };
     } else {
       // One recursive call per `cd` level; each call shortens the script.
-      return decide_child_command(split.parts.slice(1).join(' && '), kind, target, root);
+      return decide_child_command(split.parts.slice(1).join(' && '), kind, target, root, resolve_path_token);
     }
   } else if (shell_script !== null && split.parts.length > 1) {
     // The family table reads the base command of the whole script, so a
@@ -454,7 +465,7 @@ export function decide_child_command(
     // git commit` read as `vcs-index`). Decide every statement instead.
     let first_allowed: ChildDecision | null = null;
     for (const part of split.parts) {
-      const decided = decide_child_command(part, kind, cwd, root);
+      const decided = decide_child_command(part, kind, cwd, root, resolve_path_token);
       if (!decided.allowed) {
         return decided;
       } else {
@@ -468,14 +479,23 @@ export function decide_child_command(
   }
   // A plain `cd` needs its own branch: the class table reads `cd` as
   // `medium-unknown` and would deny the case inside the root too.
-  if (root !== undefined && is_cd_inside_root(trimmed, cwd ?? '', root)) {
+  const cd_target = cd_target_path(trimmed, cwd ?? '');
+  const cd_inside =
+    root !== undefined &&
+    (resolve_path_token !== undefined
+      ? cd_target !== null && is_token_real_inside_cwd(cd_target, root, resolve_path_token)
+      : is_cd_inside_root(trimmed, cwd ?? '', root));
+  if (cd_inside) {
     return { allowed: true, family: 'read', rule: 'cd-inside' };
   } else if (is_cd_script(trimmed)) {
     return { allowed: false, family: 'outside', rule: 'cd-outside' };
   } else {
     // Not a plain `cd` — the family table decides below.
   }
-  const found = classify_script(effective, cwd === undefined ? undefined : { cwd });
+  const found = classify_script(
+    effective,
+    cwd === undefined ? undefined : { cwd, resolve_path_token: resolve_path_token ?? undefined },
+  );
   if (found.rule === 'medium-outside-read' || found.rule === 'high-outside-write') {
     return { allowed: false, family: 'outside', rule: found.rule };
   } else if (is_broad_destructive_script(effective)) {
@@ -578,6 +598,7 @@ export function decide_child_command(
  * @param inner - Host approval for allowed families.
  * @param cwd - Working directory for the scope check.
  * @param root - Repository root for the `cd` gate (absent denies every `cd`).
+ * @param resolve_path_token - Realpath port (Node hosts; absent stays lexical).
  * @returns An `ApprovalPort` for a delegated child.
  */
 export function create_child_approval(
@@ -585,9 +606,10 @@ export function create_child_approval(
   inner?: ApprovalPort,
   cwd?: string | undefined,
   root?: string | undefined,
+  resolve_path_token?: ResolvePathToken | undefined,
 ): ApprovalPort {
   return async (request: { script: string }): Promise<'approved' | 'denied' | 'skipped'> => {
-    const decided = decide_child_command(request.script, kind, cwd, root);
+    const decided = decide_child_command(request.script, kind, cwd, root, resolve_path_token);
     if (!decided.allowed) {
       return 'denied';
     } else if (inner === undefined) {
@@ -822,7 +844,13 @@ export function create_delegation_runner(options: DelegationRunnerOptions): Dele
     const raw_context = request.context ?? options.context ?? '';
     const context = sanitize_briefing_context(raw_context, redact);
     const exec_enabled = options.exec_enabled ?? true;
-    const base_approval = create_child_approval(request.kind, options.approval, options.cwd, repo_root);
+    const base_approval = create_child_approval(
+      request.kind,
+      options.approval,
+      options.cwd,
+      repo_root,
+      options.resolve_path_token,
+    );
     const emit_child = options.on_child_event;
     // Approval stays host-owned; the core only narrates the park so every
     // host renders the same waiting line without sniffing the port.

@@ -188,6 +188,41 @@ export function is_token_inside_cwd(token: string, cwd: string): boolean {
 }
 
 /**
+ * Resolves one path token against a cwd to its real path.
+ *
+ * Node hosts inject the realpath implementation (`resolve_path_token` in
+ * `paths.ts`); the pure browser surface passes none and keeps the lexical
+ * check. A null result means the token cannot be proven inside — callers
+ * treat it as outside (fail-closed).
+ *
+ * @param cwd - Working directory the token resolves against.
+ * @param candidate - Absolute or relative path token.
+ * @returns The real absolute path, or null when it cannot be proven.
+ */
+export type ResolvePathToken = (cwd: string, candidate: string) => string | null;
+
+/**
+ * Returns true when a token stays inside the cwd after real resolution.
+ *
+ * Both sides go through the resolver, so a symlinked cwd and a symlink to
+ * inside both count as inside. An unprovable token or cwd fails closed.
+ *
+ * @param token - Absolute or relative path-like token.
+ * @param cwd - Host working directory the token resolves against.
+ * @param resolve_path_token - Injected realpath port (Node hosts only).
+ * @returns True when the real token path is inside the real cwd.
+ */
+export function is_token_real_inside_cwd(token: string, cwd: string, resolve_path_token: ResolvePathToken): boolean {
+  const real_cwd = resolve_path_token(cwd, cwd);
+  const real_token = resolve_path_token(cwd, token);
+  if (real_cwd === null || real_token === null) {
+    return false;
+  } else {
+    return is_token_inside_cwd(real_token, real_cwd);
+  }
+}
+
+/**
  * Returns true when any token of a script touches a sensitive path.
  *
  * The check is substring-based on purpose: `git show HEAD:.env` never

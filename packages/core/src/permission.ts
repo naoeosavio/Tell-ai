@@ -16,7 +16,9 @@ import {
   has_file_redirect,
   is_cd_inside_root,
   is_token_inside_cwd,
+  is_token_real_inside_cwd,
   normalize_posix_path,
+  type ResolvePathToken,
   script_path_tokens,
 } from './read-only';
 import { MAX_SCRIPT_CHARS } from './runtime-limits';
@@ -49,6 +51,12 @@ export type ClassifyPermissionOptions = {
    * else, so the host can run it with `-y` instead of denying it as outside.
    */
   root?: string | undefined;
+  /**
+   * Realpath port (Node hosts only; absent keeps the lexical scope check).
+   * With it, each path token resolves through symlinks and an unprovable
+   * token counts as outside.
+   */
+  resolve_path_token?: ResolvePathToken | undefined;
 };
 
 /** Input for `decide_permission`. */
@@ -67,6 +75,8 @@ export type DecidePermissionInput = {
   strict?: boolean | undefined;
   /** Repository root for a `cd` (absent keeps the scope class). */
   root?: string | undefined;
+  /** Realpath port for the scope check (Node hosts; absent stays lexical). */
+  resolve_path_token?: ResolvePathToken | undefined;
 };
 
 /** Rank of each class (higher means more dangerous). */
@@ -2036,13 +2046,16 @@ function touches_credential_path(script: string): boolean {
  * `/tmp` counts as inside. `~` and `$HOME` count as outside (fail-closed).
  * Relative globs are skipped (inside); absolute globs are checked lexically
  * so `/etc/*.conf` counts as outside. A `$` inside an absolute token fails
- * closed to outside.
+ * closed to outside. With a realpath port, each token resolves through
+ * symlinks and an unprovable token counts as outside; without one (the
+ * browser surface) the check stays lexical.
  *
  * @param statement - Statement text without substitutions.
  * @param cwd - Working directory.
+ * @param resolve_path_token - Injected realpath port (Node hosts only).
  * @returns True when any path token resolves outside `cwd`.
  */
-function touches_outside_cwd(statement: string, cwd: string): boolean {
+function touches_outside_cwd(statement: string, cwd: string, resolve_path_token?: ResolvePathToken): boolean {
   const base = cwd.trim().replace(/\/+$/, '') || '/';
   if (base === '') {
     return false;
@@ -2088,10 +2101,19 @@ function touches_outside_cwd(statement: string, cwd: string): boolean {
       return true;
     }
     const absolute = token.startsWith('/') ? token : `${base}/${token}`;
-    if (is_token_inside_cwd(absolute, '/tmp')) {
+    const inside_lexical = is_token_inside_cwd(absolute, base);
+    // The `/tmp` exception covers scratch paths outside the cwd only: a
+    // token lexically inside the cwd still goes through the resolver, so a
+    // workspace under `/tmp` cannot hide a symlink escape behind it.
+    if (!inside_lexical && is_token_inside_cwd(absolute, '/tmp')) {
       continue;
     }
-    if (is_token_inside_cwd(absolute, base)) {
+    if (resolve_path_token !== undefined) {
+      if (is_token_real_inside_cwd(absolute, base, resolve_path_token)) {
+      } else {
+        return true;
+      }
+    } else if (inside_lexical) {
     } else {
       return true;
     }
@@ -3460,7 +3482,11 @@ function classify_script_depth(
     if (outer_found.class === 'low' && has_file_redirect(sub.outer.replace(DISCARD_REDIRECT_PATTERN, ' '))) {
       outer_found = { class: 'medium', rule: 'medium-write' };
     }
-    if (scope !== undefined && scope.trim() !== '' && touches_outside_cwd(sub.outer, scope)) {
+    if (
+      scope !== undefined &&
+      scope.trim() !== '' &&
+      touches_outside_cwd(sub.outer, scope, options?.resolve_path_token)
+    ) {
       if (outer_found.class === 'low') {
         outer_found = { class: 'medium', rule: 'medium-outside-read' };
       } else if (outer_found.class === 'medium') {
@@ -3475,9 +3501,15 @@ function classify_script_depth(
     // reads it as unknown, and the scope check above escalates it to high
     // outside `cwd`; for a `cd` the root is the boundary, not `cwd`. The next
     // statement keeps the new directory, so its paths are judged there.
-    if (root !== undefined && is_cd_inside_root(sub.outer, scope ?? '', root)) {
+    const cd_target = root !== undefined ? cd_target_path(sub.outer, scope ?? '') : null;
+    const cd_inside =
+      root !== undefined &&
+      (options?.resolve_path_token !== undefined
+        ? cd_target !== null && is_token_real_inside_cwd(cd_target, root, options.resolve_path_token)
+        : is_cd_inside_root(sub.outer, scope ?? '', root));
+    if (cd_inside) {
       outer_found = { class: 'medium', rule: 'medium-cd' };
-      scope = cd_target_path(sub.outer, scope ?? '') ?? scope;
+      scope = cd_target ?? scope;
     }
     if (strict && STRICT_READ_VERBS.has(base_command_of(sub.outer))) {
       const dequoted = decode_ansi_c_script(sub.outer).replace(/['"\\]/g, '');
@@ -3641,7 +3673,12 @@ export function matches_always_pattern(script: string, pattern: string): boolean
  * @returns The verdict with class, effect and rule id.
  */
 export function decide_permission(input: DecidePermissionInput): PermissionVerdict {
-  const found = classify_script(input.script, { cwd: input.cwd, strict: input.strict, root: input.root });
+  const found = classify_script(input.script, {
+    cwd: input.cwd,
+    strict: input.strict,
+    root: input.root,
+    resolve_path_token: input.resolve_path_token,
+  });
   if (input.enabled === false) {
     return { class: found.class, effect: 'block', rule: found.rule };
   }
