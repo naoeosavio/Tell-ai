@@ -4,6 +4,8 @@
 // Run with: node --test test/test-core-permission.js (after the core build).
 const assert = require('node:assert');
 const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { describe, it } = require('node:test');
 
 const core = require('../packages/core/dist/index.cjs');
@@ -957,5 +959,103 @@ describe('Task 073 classifier bypasses (audit PERM-1/2/3, §7.2)', () => {
     assert.strictEqual(core.classify_script(`env -S 'git "clean -fdx"'`).class, 'high');
     assert.strictEqual(core.classify_script(`env -S 'echo "x; rm -rf src"'`).class, 'medium');
     assert.strictEqual(core.classify_script(`env -S 'echo "hello world"'`).class, 'medium');
+  });
+});
+
+describe('outside-cwd scope with the realpath port (PATH-1)', () => {
+  function make_workspace() {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'path1-ws-'));
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'path1-out-'));
+    fs.mkdirSync(path.join(ws, 'sub'));
+    fs.symlinkSync(out, path.join(ws, 'x'), 'dir');
+    fs.symlinkSync(path.join(ws, 'sub'), path.join(ws, 'yin'), 'dir');
+    fs.symlinkSync(path.join(out, 'nope'), path.join(ws, 'broken'), 'dir');
+    fs.writeFileSync(path.join(out, 'secret.txt'), 's');
+    fs.writeFileSync(path.join(ws, 'sub', 'note.txt'), 'n');
+    return { ws, out };
+  }
+
+  it('raises a symlink write to high and a symlink read to medium', () => {
+    const { ws, out } = make_workspace();
+    try {
+      const options = { cwd: ws, resolve_path_token: core.resolve_path_token };
+      assert.deepStrictEqual(core.classify_script('echo pwned > x/victim', options), {
+        class: 'high',
+        rule: 'high-outside-write',
+      });
+      assert.deepStrictEqual(core.classify_script('cat x/secret.txt', options), {
+        class: 'medium',
+        rule: 'medium-outside-read',
+      });
+      assert.deepStrictEqual(core.classify_script('cd x && touch victim', { ...options, root: ws }), {
+        class: 'high',
+        rule: 'high-outside-write',
+      });
+      // An absolute path through the link raises the same way.
+      assert.strictEqual(
+        core.classify_script(`cat ${path.join(ws, 'x', 'secret.txt')}`, options).rule,
+        'medium-outside-read',
+      );
+      assert.ok(out.length > 0);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps inside symlinks, new files and /tmp scratch unchanged', () => {
+    const { ws, out } = make_workspace();
+    try {
+      const options = { cwd: ws, resolve_path_token: core.resolve_path_token };
+      assert.strictEqual(core.classify_script('echo hi > yin/new.txt', options).class, 'medium');
+      assert.strictEqual(core.classify_script('echo hi > yin/new.txt', options).rule, 'medium-write');
+      assert.strictEqual(core.classify_script('cat yin/note.txt', options).class, 'low');
+      assert.strictEqual(core.classify_script('echo hi > sub/new.txt', options).class, 'medium');
+      assert.strictEqual(core.classify_script('echo hi > /tmp/tell-path1-scratch', options).class, 'medium');
+      assert.strictEqual(core.classify_script('echo hi > /tmp/tell-path1-scratch', options).rule, 'medium-write');
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed on a broken link and stays lexical without the port', () => {
+    const { ws, out } = make_workspace();
+    try {
+      const options = { cwd: ws, resolve_path_token: core.resolve_path_token };
+      assert.deepStrictEqual(core.classify_script('echo hi > broken/victim', options), {
+        class: 'high',
+        rule: 'high-outside-write',
+      });
+      // The browser surface passes no port: the documented lexical fallback.
+      assert.strictEqual(core.classify_script('echo pwned > x/victim', { cwd: ws }).class, 'medium');
+      assert.strictEqual(core.decide_permission({ script: 'echo pwned > x/victim', cwd: ws, auto: true }).effect, 'allow');
+      assert.strictEqual(
+        core.decide_permission({ script: 'echo pwned > x/victim', cwd: ws, auto: true, resolve_path_token: core.resolve_path_token }).effect,
+        'deny',
+      );
+      assert.strictEqual(
+        core.decide_permission({ script: 'cat x/secret.txt', cwd: ws, auto: true, resolve_path_token: core.resolve_path_token }).effect,
+        'allow',
+      );
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves a symlinked cwd against its real base', () => {
+    const { ws, out } = make_workspace();
+    const linked = `${ws}-link`;
+    try {
+      fs.symlinkSync(ws, linked, 'dir');
+      const options = { cwd: linked, resolve_path_token: core.resolve_path_token };
+      assert.strictEqual(core.classify_script('echo hi > sub/new.txt', options).class, 'medium');
+      assert.strictEqual(core.classify_script('echo pwned > x/victim', options).class, 'high');
+    } finally {
+      fs.rmSync(linked, { force: true });
+      fs.rmSync(ws, { recursive: true, force: true });
+      fs.rmSync(out, { recursive: true, force: true });
+    }
   });
 });

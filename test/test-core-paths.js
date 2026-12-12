@@ -168,3 +168,54 @@ describe('find_repo_root', () => {
     assert.ok(path.isAbsolute(core.find_repo_root('')));
   });
 });
+
+describe('resolve_path_token', () => {
+  it('resolves existing paths and missing finals through the real parent', () => {
+    const base = make_base();
+    assert.strictEqual(core.resolve_path_token(base, 'inside.txt'), fs.realpathSync(path.join(base, 'inside.txt')));
+    assert.strictEqual(core.resolve_path_token(base, 'new.txt'), path.join(fs.realpathSync(base), 'new.txt'));
+    assert.strictEqual(
+      core.resolve_path_token(base, path.join('sub', 'deep', 'new.txt')),
+      path.join(fs.realpathSync(base), 'sub', 'deep', 'new.txt'),
+    );
+  });
+
+  it('follows symlinks instead of rejecting them', () => {
+    const base = make_base();
+    const outside = make_base();
+    fs.symlinkSync(outside, path.join(base, 'x'), 'dir');
+    fs.symlinkSync(path.join(base, 'sub'), path.join(base, 'yin'), 'dir');
+    assert.strictEqual(
+      core.resolve_path_token(base, path.join('x', 'victim')),
+      path.join(fs.realpathSync(outside), 'victim'),
+    );
+    assert.strictEqual(
+      core.resolve_path_token(base, path.join('yin', 'new.txt')),
+      path.join(fs.realpathSync(base), 'sub', 'new.txt'),
+    );
+  });
+
+  it('fails closed on broken links and loops', () => {
+    const base = make_base();
+    const outside = make_base();
+    fs.symlinkSync(path.join(outside, 'nope'), path.join(base, 'broken'), 'dir');
+    fs.symlinkSync(path.join(base, 'loop'), path.join(base, 'loop'));
+    assert.strictEqual(core.resolve_path_token(base, 'broken'), null);
+    assert.strictEqual(core.resolve_path_token(base, path.join('broken', 'victim')), null);
+    assert.strictEqual(core.resolve_path_token(base, 'loop'), null);
+    // A missing base anchors at the deepest existing ancestor: the result
+    // is deterministic, and hosts always pass an existing cwd.
+    assert.strictEqual(
+      core.resolve_path_token(path.join(base, 'missing-base'), 'inside.txt'),
+      path.join(fs.realpathSync(base), 'missing-base', 'inside.txt'),
+    );
+  });
+
+  it('resolves through a symlinked base', () => {
+    const base = make_base();
+    const linked = path.join(path.dirname(base), `${path.basename(base)}-link`);
+    fs.symlinkSync(base, linked, 'dir');
+    assert.strictEqual(core.resolve_path_token(linked, 'new.txt'), path.join(fs.realpathSync(base), 'new.txt'));
+    fs.rmSync(linked, { force: true });
+  });
+});

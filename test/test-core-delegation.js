@@ -7,6 +7,9 @@
 // `strip_think_tags`/`strip_markdown_code_blocks`/`get_system_prompt`.
 // Run with: node --test test/test-core-delegation.js (after core build).
 const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { describe, it } = require('node:test');
 
 const core = require('../packages/core/dist/index.cjs');
@@ -1436,5 +1439,34 @@ describe('pending approvals (v2 lifecycle)', () => {
     const resolved = seen.find((event) => event.type === 'approval_resolved');
     assert.ok(request !== undefined && request.script === 'cat f');
     assert.ok(resolved !== undefined && resolved.verdict === 'approved');
+  });
+});
+
+describe('child scope with the realpath port (PATH-1)', () => {
+  it('denies symlink escapes in both kinds and allows inside symlinks', () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'path1-child-ws-'));
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'path1-child-out-'));
+    try {
+      fs.mkdirSync(path.join(ws, 'sub'));
+      fs.symlinkSync(out, path.join(ws, 'x'), 'dir');
+      fs.symlinkSync(path.join(ws, 'sub'), path.join(ws, 'yin'), 'dir');
+      const resolve = core.resolve_path_token;
+      assert.deepStrictEqual(core.decide_child_command('echo pwned > x/victim', 'build', ws, ws, resolve), {
+        allowed: false,
+        family: 'outside',
+        rule: 'high-outside-write',
+      });
+      assert.deepStrictEqual(core.decide_child_command('cat x/secret.txt', 'research', ws, ws, resolve), {
+        allowed: false,
+        family: 'outside',
+        rule: 'medium-outside-read',
+      });
+      assert.strictEqual(core.decide_child_command('cat yin/note.txt', 'research', ws, ws, resolve).allowed, true);
+      assert.strictEqual(core.decide_child_command('cd x && touch victim', 'build', ws, ws, resolve).family, 'outside');
+      assert.strictEqual(core.decide_child_command('cd yin && touch new.txt', 'build', ws, ws, resolve).allowed, true);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+      fs.rmSync(out, { recursive: true, force: true });
+    }
   });
 });
