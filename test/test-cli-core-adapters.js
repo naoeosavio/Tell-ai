@@ -347,6 +347,60 @@ describe('cli approval port realizes the permission verdict', () => {
     const no_tty = adapters.create_cli_approval(input, throwing_confirm(), undefined, false);
     assert.strictEqual(await no_tty({ script }), 'denied');
   });
+  it('task 075: a throwing confirm resolves denied and reports the cause via on_error', async () => {
+    // Before: a rejecting prompt killed the run. After: fail-closed denial.
+    const silent = adapters.create_cli_approval(
+      { enabled: true },
+      async () => {
+        throw new Error('readline died');
+      },
+      undefined,
+      true,
+    );
+    assert.strictEqual(await silent({ script: 'echo hi' }), 'denied', 'no hook: denied, no throw');
+    const causes = [];
+    const approval = adapters.create_cli_approval(
+      {
+        enabled: true,
+        on_error: (error) => causes.push(error),
+      },
+      async () => {
+        throw new Error('readline died');
+      },
+      undefined,
+      true,
+    );
+    assert.strictEqual(await approval({ script: 'echo hi' }), 'denied');
+    assert.strictEqual(causes.length, 1);
+    assert.match(String(causes[0].message), /readline died/);
+  });
+
+  it('task 075: escalation prompt failure denies and a throwing on_error hook changes nothing', async () => {
+    const causes = [];
+    const approval = adapters.create_cli_approval(
+      {
+        enabled: true,
+        auto: true,
+        approve_high: true,
+        on_error: (error) => {
+          causes.push(error);
+          throw new Error('hook fail');
+        },
+      },
+      async () => {
+        throw new Error('readline died');
+      },
+      undefined,
+      true,
+    );
+    assert.strictEqual(
+      await approval({ script: 'git push --force origin main', escalation: 'need it' }),
+      'denied',
+      'channel failure is a denial, not a user skip',
+    );
+    assert.strictEqual(causes.length, 1);
+  });
+
   it('denies --no-exec for every class without a prompt', async () => {
     for (const script of Object.values(SCRIPTS)) {
       const approval = adapters.create_cli_approval({ enabled: false }, throwing_confirm(), undefined, true);

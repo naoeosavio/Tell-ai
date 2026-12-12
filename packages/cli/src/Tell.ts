@@ -1998,6 +1998,11 @@ async function run_tell(
   } else {
     // No stored grant: every ask prompts.
   }
+  exec_input.on_error = (error) => {
+    process.stderr.write(
+      `\x1b[33mWarning: approval prompt failed (${error instanceof Error ? error.message : String(error)}); command denied\x1b[0m\n`,
+    );
+  };
   // 'create' always starts empty, even if it reuses an existing name (an explicit reset).
   const active_task = task;
   if (active_task?.reset === true) {

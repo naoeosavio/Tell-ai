@@ -49,6 +49,12 @@ export type CliExecInput = {
   /** Stored `<prefix> *` patterns from the project `.tellrc` (ask only). */
   always?: readonly string[] | undefined;
   /**
+   * Cause reporter for a failed prompt (the CLI analog of the core park
+   * `on_error`). A throwing `confirm` resolves `denied`; the hook only makes
+   * the cause visible to the host.
+   */
+  on_error?: ((error: unknown) => void) | undefined;
+  /**
    * Repository root for a `cd` (child runs only). A `cd` inside the root is
    * medium, so `-y` runs it. The parent gate gets no root and keeps its class.
    */
@@ -221,6 +227,20 @@ export function create_cli_approval(
   on_always?: (pattern: string) => void,
 ): ApprovalPort {
   const escalated = new Set<string>();
+  // A dead prompt channel fails closed as a denial (like a missing TTY),
+  // never as a crash. The cause reaches the host through `input.on_error`.
+  async function ask_confirm(script: string, justification?: string): Promise<boolean | CliConfirmAnswer | null> {
+    try {
+      return justification === undefined ? await confirm(script) : await confirm(script, justification);
+    } catch (error) {
+      try {
+        input.on_error?.(error);
+      } catch {
+        // A broken error hook never changes the verdict.
+      }
+      return null;
+    }
+  }
   return async (request: {
     script: string;
     risk?: RiskAssessment;
@@ -251,8 +271,10 @@ export function create_cli_approval(
       if (!tty) {
         return 'denied';
       }
-      const answer = await confirm(request.script, justification);
-      if (answer === true || answer === 'once' || answer === 'always') {
+      const answer = await ask_confirm(request.script, justification);
+      if (answer === null) {
+        return 'denied';
+      } else if (answer === true || answer === 'once' || answer === 'always') {
         return 'approved';
       } else {
         return 'skipped';
@@ -268,8 +290,10 @@ export function create_cli_approval(
       if (!tty) {
         return 'denied';
       }
-      const answer = await confirm(request.script);
-      if (answer === true || answer === 'once') {
+      const answer = await ask_confirm(request.script);
+      if (answer === null) {
+        return 'denied';
+      } else if (answer === true || answer === 'once') {
         return 'approved';
       } else if (answer === 'always') {
         const pattern = derive_always_prefix(request.script);
