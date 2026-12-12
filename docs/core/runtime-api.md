@@ -108,6 +108,24 @@ through this validator first. Covered by `test/test-core-chain-decision.js`
 (validator) plus the chain blocks in `test/test-web-backend.js` (store) and
 `test/test-web-sandbox.js` (live routes).
 
+## Approval decision ids
+
+Each parked approval has one decision id. The id is unique per decision.
+Two tasks never share one id. The server keeps the script. Confirm uses
+the id only.
+
+`create_pending_approvals` accepts a `make_id` factory. The Web server
+injects `crypto.randomUUID()`. Without a factory, the core uses the
+`crypto` global when the host provides it. Without the global, the core
+uses a per-instance counter. The counter is a fallback only.
+
+A duplicate id never overwrites a waiter. The core makes the id unique
+before the park. An empty, non-string or throwing factory resolves the
+park as `denied`. No waiter stays parked. If the request observer
+throws, the core removes the waiter and resolves `denied` too. The host
+can pass `on_error`. The core calls it with the cause. The verdict does
+not change. Without the hook, the denial is the only signal.
+
 ## Structural contracts (no DOM, no globals)
 
 - `StorageLike` (`getItem`/`setItem`/`removeItem`, sync) — the browser adapter

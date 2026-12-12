@@ -6,6 +6,12 @@
  * confirm (same id + same verdict replays), and fail-closed cancel. This helper
  * owns exactly that. Transport stays in the host: HTTP status, TTL sweeps,
  * rate limits and concurrency caps never move here.
+ *
+ * Each decision id is unique in the instance. A duplicate id from `make_id`
+ * never overwrites a waiter. An empty, non-string or throwing factory
+ * resolves the park as `denied` with no waiter. Node hosts inject
+ * `crypto.randomUUID()` as `make_id`; the default also uses it when the
+ * host provides the global.
  */
 
 import type { ApprovalDecision, ApprovalPort } from './runtime-api';
@@ -35,10 +41,21 @@ export type PendingApprovals = {
 
 /** Options for `create_pending_approvals` (all optional). */
 export type PendingApprovalsOptions = {
-  /** Id factory (default `pending-N`; keeps the browser bundle global-free). */
+  /**
+   * Id factory. The default uses `crypto.randomUUID()` when the host provides
+   * the global; else a per-instance counter (`pending-N`). A duplicate value
+   * is made unique here; it never overwrites a waiter. An empty, non-string
+   * or throwing factory resolves the park as `denied` with no waiter.
+   */
   make_id?: (() => string) | undefined;
   /** Observer for a fresh park (host returns 202/asks from here). */
   on_request?: ((event: { decision_id: string; script: string }) => void) | undefined;
+  /**
+   * Cause reporter for a failed park (broken factory or throwing observer).
+   * The park still resolves `denied`; the hook only makes the cause visible
+   * to the host. Without the hook, the denial is the only signal.
+   */
+  on_error?: ((error: unknown) => void) | undefined;
 };
 
 /**
@@ -54,26 +71,74 @@ export type PendingApprovalsOptions = {
 export function create_pending_approvals(options: PendingApprovalsOptions = {}): PendingApprovals {
   const make_id = options.make_id;
   const on_request = options.on_request;
+  const on_error = options.on_error;
   let counter = 0;
   const waiters = new Map<string, { script: string; resolve: (verdict: ApprovalDecision) => void }>();
   const decided = new Map<string, ApprovalDecision>();
 
-  function next_id(): string {
-    if (make_id !== undefined) {
-      return make_id();
+  function default_id(): string {
+    const web_crypto = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+    if (web_crypto !== undefined && web_crypto.randomUUID !== undefined) {
+      return web_crypto.randomUUID();
     } else {
+      // No crypto global (non-secure context): fall back to the counter.
       counter += 1;
       return `pending-${counter}`;
     }
   }
 
+  function next_id(): string {
+    const base = make_id !== undefined ? make_id() : default_id();
+    if (typeof base !== 'string' || base.length === 0) {
+      // A JS host broke the factory contract. Fail closed before any park:
+      // no waiter is registered and no script can execute under a bad id.
+      throw new TypeError('make_id must return a non-empty string');
+    } else {
+      // Non-empty string id — a duplicate is made unique below.
+    }
+    const stem = base;
+    let candidate = stem;
+    while (waiters.has(candidate) || decided.has(candidate)) {
+      counter += 1;
+      candidate = `${stem}-${counter}`;
+    }
+    return candidate;
+  }
+
+  function report_error(error: unknown): void {
+    if (on_error !== undefined) {
+      try {
+        on_error(error);
+      } catch {
+        // A broken error hook never changes the verdict.
+      }
+    } else {
+      // No hook — the denial alone signals the failure to the host.
+    }
+  }
+
   async function approval(request: { script: string }): Promise<ApprovalDecision> {
-    const decision_id = next_id();
+    let decision_id: string;
+    try {
+      decision_id = next_id();
+    } catch (error) {
+      // Broken id factory (empty, non-string or throwing). Fail closed:
+      // the script is denied and no waiter is registered.
+      report_error(error);
+      return 'denied';
+    }
     const parked = new Promise<ApprovalDecision>((resolve) => {
       waiters.set(decision_id, { script: request.script, resolve });
     });
     if (on_request !== undefined) {
-      on_request({ decision_id, script: request.script });
+      try {
+        on_request({ decision_id, script: request.script });
+      } catch (error) {
+        // Fail closed: a host that cannot take the park gets a denial.
+        waiters.delete(decision_id);
+        report_error(error);
+        return 'denied';
+      }
     } else {
       // No observer — the host polls `pending()` instead.
     }

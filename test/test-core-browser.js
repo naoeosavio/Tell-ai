@@ -129,6 +129,23 @@ describe('browser sandbox and pure surfaces', () => {
     assert.strictEqual(bad.ok, false, 'bad payload accepted');
   });
 
+  it('pending approvals park and confirm with no crypto global (counter fallback)', async () => {
+    // The vm sandbox has no `crypto`. The default factory falls back to the
+    // per-instance counter; an injected factory still wins.
+    const pending = ns.create_pending_approvals();
+    const asked = pending.approval({ script: 'echo hi' });
+    const open = pending.pending();
+    assert.strictEqual(open.length, 1);
+    assert.strictEqual(open[0].decision_id, 'pending-1');
+    assert.deepStrictEqual(plain(pending.confirm('pending-1', 'approved')), { ok: true, replay: false });
+    assert.strictEqual(await asked, 'approved');
+    const injected = ns.create_pending_approvals({ make_id: () => 'browser-id' });
+    const asked_injected = injected.approval({ script: 'echo yo' });
+    assert.strictEqual(injected.pending()[0].decision_id, 'browser-id');
+    injected.confirm('browser-id', 'skipped');
+    assert.strictEqual(await asked_injected, 'skipped');
+  });
+
   it('loop-feedback formats and parses back', () => {
     const parsed = ns.parse_command_feedback(ns.format_executed_command('echo hi', 'hi\n', 0));
     assert.strictEqual(parsed.kind, 'executed');

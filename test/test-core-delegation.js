@@ -1424,6 +1424,113 @@ describe('pending approvals (v2 lifecycle)', () => {
     assert.strictEqual(pending.pending().length, 0);
   });
 
+  it('task 075 APPR-1: two instances never expose the same decision id', async () => {
+    // A host that DEFERS ids in one shared map (the Web delegate host)
+    // must never route task A's confirm into task B's waiter.
+    const hosts = new Map();
+    const task_a = core.create_pending_approvals();
+    const task_b = core.create_pending_approvals();
+    const asked_a = task_a.approval({ script: 'echo A' });
+    hosts.set(task_a.pending()[0].decision_id, task_a);
+    const asked_b = task_b.approval({ script: 'echo B' });
+    hosts.set(task_b.pending()[0].decision_id, task_b);
+    const id_a = task_a.pending()[0].decision_id;
+    const id_b = task_b.pending()[0].decision_id;
+    assert.notStrictEqual(id_a, id_b, 'two parked tasks must never share a decision id');
+    assert.strictEqual(hosts.get(id_a), task_a, 'the visible card of A must route to A');
+    assert.deepStrictEqual(hosts.get(id_a).confirm(id_a, 'approved'), { ok: true, replay: false });
+    assert.strictEqual(await asked_a, 'approved', 'approving A resolves only the waiter of A');
+    assert.strictEqual(task_b.pending().length, 1, 'B stays parked after A is approved');
+    assert.deepStrictEqual(hosts.get(id_a).confirm(id_a, 'approved'), { ok: true, replay: true });
+    assert.deepStrictEqual(hosts.get(id_a).confirm(id_a, 'skipped'), { ok: false, reason: 'conflict' });
+    assert.deepStrictEqual(hosts.get(id_b).confirm(id_b, 'denied'), { ok: true, replay: false });
+    assert.strictEqual(await asked_b, 'denied');
+  });
+
+  it('task 075 APPR-1: a duplicate id from make_id never overwrites a waiter', async () => {
+    const pending = core.create_pending_approvals({ make_id: () => 'fixed-id' });
+    const first = pending.approval({ script: 'echo one' });
+    const second = pending.approval({ script: 'echo two' });
+    const open = pending.pending();
+    assert.strictEqual(open.length, 2, 'both waits stay parked; none is overwritten');
+    assert.notStrictEqual(open[0].decision_id, open[1].decision_id);
+    assert.deepStrictEqual(pending.confirm(open[0].decision_id, 'approved'), { ok: true, replay: false });
+    assert.strictEqual(await first, 'approved', 'the first waiter resolves with its own verdict');
+    assert.strictEqual(pending.pending().length, 1, 'the second waiter stays parked');
+    assert.deepStrictEqual(pending.confirm(open[1].decision_id, 'denied'), { ok: true, replay: false });
+    assert.strictEqual(await second, 'denied');
+  });
+
+  it('task 075 APPR-1: an empty id from make_id resolves denied with no waiter', async () => {
+    const pending = core.create_pending_approvals({ make_id: () => '' });
+    assert.strictEqual(await pending.approval({ script: 'echo hi' }), 'denied', 'broken factory denies the script');
+    assert.strictEqual(pending.pending().length, 0, 'no waiter stays registered');
+  });
+
+  it('task 075: a non-string id from make_id resolves denied with no waiter', async () => {
+    // A JS host can break the factory contract. Every non-string value must
+    // resolve the park as denied before any waiter is registered.
+    for (const bad of [42, null, undefined, true, {}, ['x']]) {
+      const pending = core.create_pending_approvals({ make_id: () => bad });
+      assert.strictEqual(await pending.approval({ script: 'echo hi' }), 'denied', `make_id=${String(bad)} denies`);
+      assert.strictEqual(pending.pending().length, 0, 'no waiter stays registered');
+    }
+    // State is not corrupted: a good factory value still parks normally.
+    let bad = true;
+    const pending = core.create_pending_approvals({ make_id: () => (bad ? 42 : 'good-id') });
+    assert.strictEqual(await pending.approval({ script: 'echo hi' }), 'denied');
+    bad = false;
+    const asked = pending.approval({ script: 'echo hi' });
+    assert.strictEqual(pending.pending()[0].decision_id, 'good-id');
+    pending.confirm('good-id', 'approved');
+    assert.strictEqual(await asked, 'approved');
+  });
+
+  it('task 075: on_error reports a broken factory (before: silent denied, after: denied + cause)', async () => {
+    // Before: without a hook the host sees only the denial. The cause
+    // (broken factory) stays invisible — every script is simply denied.
+    const silent = core.create_pending_approvals({ make_id: () => 42 });
+    assert.strictEqual(await silent.approval({ script: 'echo hi' }), 'denied');
+    assert.strictEqual(silent.pending().length, 0);
+    // After: on_error receives the cause. The verdict does not change.
+    const causes = [];
+    const reported = core.create_pending_approvals({
+      make_id: () => 42,
+      on_error: (error) => causes.push(error),
+    });
+    assert.strictEqual(await reported.approval({ script: 'echo hi' }), 'denied');
+    assert.strictEqual(causes.length, 1);
+    assert.ok(causes[0] instanceof TypeError, 'the cause is the factory contract error');
+    // Observer failures report too; a throwing hook never changes the verdict.
+    const observer_causes = [];
+    const broken_hook = core.create_pending_approvals({
+      on_request: () => {
+        throw new Error('host fail');
+      },
+      on_error: (error) => {
+        observer_causes.push(error);
+        throw new Error('hook fail');
+      },
+    });
+    assert.strictEqual(await broken_hook.approval({ script: 'echo hi' }), 'denied');
+    assert.strictEqual(broken_hook.pending().length, 0);
+    assert.strictEqual(observer_causes.length, 1);
+    assert.match(String(observer_causes[0].message), /host fail/);
+  });
+
+  it('task 075: a throwing on_request observer resolves denied with no orphan waiter', async () => {
+    let seen_id = '';
+    const pending = core.create_pending_approvals({
+      on_request: (event) => {
+        seen_id = event.decision_id;
+        throw new Error('host fail');
+      },
+    });
+    assert.strictEqual(await pending.approval({ script: 'echo hi' }), 'denied', 'observer failure denies the script');
+    assert.strictEqual(pending.pending().length, 0, 'no waiter stays parked after the observer fails');
+    assert.deepStrictEqual(pending.confirm(seen_id, 'approved'), { ok: false, reason: 'unknown' });
+  });
+
   it('emits approval_request/resolved around the child approval', async () => {
     const seen = [];
     const runner = core.create_delegation_runner({
