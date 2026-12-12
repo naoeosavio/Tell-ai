@@ -114,6 +114,31 @@ describe('child build profile', () => {
     assert.strictEqual(launched.allowed, false);
     assert.strictEqual(launched.family, 'destructive-broad');
   });
+
+  it('keeps sudo privileged in build even when the tail is destructive (task 073)', () => {
+    for (const script of ['sudo rm -rf src', 'env FOO=bar sudo rm -rf src', 'sudo env FOO=bar rm -rf src']) {
+      const found = decide(script, 'build');
+      assert.strictEqual(found.allowed, false, script);
+      assert.strictEqual(found.family, 'privilege', script);
+    }
+  });
+
+  it('keeps an eval-wrapped sudo privileged and broad denied in build (task 073)', () => {
+    const found = decide("eval 'sudo rm -rf src'", 'build');
+    assert.strictEqual(found.allowed, false);
+    assert.strictEqual(found.family, 'privilege');
+    assert.strictEqual(core.is_broad_destructive_script("eval 'rm -rf .'"), true);
+    const broad = decide("eval 'rm -rf .'", 'build');
+    assert.strictEqual(broad.allowed, false);
+    assert.strictEqual(broad.family, 'destructive-broad');
+  });
+
+  it('keeps a spliced rm broad in build (task 073)', () => {
+    assert.strictEqual(core.is_broad_destructive_script("'r''m' -rf ."), true);
+    const found = decide("'r''m' -rf .", 'build');
+    assert.strictEqual(found.allowed, false);
+    assert.strictEqual(found.family, 'destructive-broad');
+  });
 });
 
 describe('broad destructive targets', () => {

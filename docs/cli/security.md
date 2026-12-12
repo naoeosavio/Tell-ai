@@ -31,6 +31,14 @@ A clean eval is medium. It runs with `-y` (`test-tell-security.js` runs a clean 
 
 Example: `tell -t '%docs' 'list the source files'` asks every script on the prompt. Add `-y` to run low and medium scripts at once. High scripts still ask in task mode (it forces `--require-approval`); outside task mode they deny without it. Forbidden scripts never run automatically.
 
+Launcher prefixes do not hide the real command. `env`, `sudo`, `command` and `eval` resolve to the tail command before the class is read. The class is the maximum of the launcher class and the tail class. Value options consume their word (`env -C src rm -rf file`, `env -P /bin rm -rf src`, `sudo -u user rm -rf src`). `env -S 'rm -rf src'` splits the string and reads the words. An empty split string keeps the `env` class. Adjacent quote fragments are one shell word (`'r''m' -rf src` reads `rm`, `"g"'it' clean -fdx` reads `git`). A quoted or spliced launcher name resolves the same way (`'env' -S 'rm -rf src'`). In a child, a privilege launcher at any layer stays privilege (`env FOO=1 sudo rm -rf src` denies in build, even with a named target).
+
+Process substitution into an interpreter is a code channel. `bash <(echo 'rm -rf src')`, `python3 <(...)` and `node <(...)` read high. The same form on a reader stays low (`cat <(echo hi)`, `diff <(a) <(b)`).
+
+For `git`, the destructive, VCS and unsafe-program readers skip the global options (`-C`, `-c`, `--git-dir`, `--work-tree`, `--namespace`, `--super-prefix`, `--config-env`) and read the real subcommand. `git -C . clean -fdx` and `git -C . push --force` read high. A plain read with global options stays medium (`git -C repo status`, `git -c core.quotePath=false status`). An unknown subcommand reads high: it can be a repo alias that runs shell (`git pwn`, with alias `pwn = !shell` in the repo config). This check is pure and does not read the repo config.
+
+`tar --to-command` and `tar --checkpoint-action` run a command and read high. `tar -I` and `sort --compress-program` run a compressor program. A fixed compressor (`gzip`, `cat`) stays medium. Any other program reads high. Plain `tar czf` stays medium.
+
 ## Outside-cwd scope (permission class, lexical)
 
 The working directory changes the class of a write, not of a read. A write
@@ -180,6 +188,7 @@ A denied family never consults the host. An allowed family still needs the host 
 | Helper blocks, gate parks high and denies forbidden, CLI/Web parity | `test-web-chain-runtime.js` (Phase 4) |
 | Server blocks through the helper | `test-web-backend.js` (Phase 4) |
 | Block never loosens the guard | `test-fuzz-coverage.js` (Phase 4) |
+| Wrapper, quote-splice, process-substitution, git-global and tar-exec bypasses (task_073) | `test-core-permission.js` (Task 073), `test-core-delegation-profile.js` (sudo layer, spliced broad) |
 
 Run: `npm run test:security`, `npm run test:mentions`, `npm run test` (all suites, builds SDK first). See [development.md](development.md).
 

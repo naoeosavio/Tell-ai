@@ -51,7 +51,9 @@ describe('assess_base_risk benign scripts', () => {
 describe('assess_base_risk common risky scripts', () => {
   it('flags privilege, destructive and scheduler patterns in both profiles', () => {
     const vectors = [
-      ['sudo rm -rf /tmp/x', 'privilege-escalation'],
+      // Task 073: the sudo tail resolves to the real command, so the
+      // destructive rule names the category (still high and risky).
+      ['sudo rm -rf /tmp/x', 'destructive'],
       ['rm -rf /tmp/x', 'destructive'],
       ['git clean -fdx', 'destructive'],
       ['dd if=/dev/zero of=/dev/sda', 'destructive'],

@@ -163,6 +163,13 @@ const FAMILY_META: Record<string, FamilyMeta> = {
     reason: 'explicit shell command string (sh -c hides statements)',
     flags: ['shell-command-string'],
   },
+  'high-unsafe-program': {
+    severity: 'high',
+    category: 'general',
+    reason:
+      'program text or option runs code (sed/awk program, compressor option, tar exec option, git alias or config)',
+    flags: ['unsafe-program'],
+  },
   'high-outside-write': {
     severity: 'high',
     category: 'general',

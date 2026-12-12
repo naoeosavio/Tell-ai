@@ -4,7 +4,7 @@ import { derive_delegation_status } from './delegation-status';
 import type { DelegationKind } from './delegation-tags';
 import { strip_delegation_tags } from './delegation-tags';
 import { format_research_result, format_subtask_result } from './loop-feedback';
-import { classify_script, launcher_tail, split_statements, strip_heredoc_bodies } from './permission';
+import { classify_script, launcher_tail, split_statements, statement_words, strip_heredoc_bodies } from './permission';
 import {
   cd_target_path,
   is_cd_inside_root,
@@ -225,22 +225,59 @@ function is_broad_target(token: string): boolean {
 }
 
 /**
- * Splits one statement into shell words (quotes kept simple).
+ * Unwraps every launcher layer of one statement.
  *
- * Reuses the permission splitter shape (no new parser): quoted parts stay
- * whole, the rest splits on whitespace.
+ * Reuses `launcher_tail` until no layer remains, so `env FOO=1 sudo rm`
+ * reads as `rm` here (the privilege layer is checked apart, below).
+ * Each layer is rejoined from its words first, so a quoted layer
+ * (`eval 'sudo rm'`) unwraps like the plain one.
  *
- * @param statement - Single statement text.
- * @returns The words in order.
+ * @param script - One statement text.
+ * @returns The deepest launched command text.
  */
-function child_statement_words(statement: string): string[] {
-  const words: string[] = [];
-  const re = /"([^"]*)"|'([^']*)'|([^\s]+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(statement)) !== null) {
-    words.push(match[1] ?? match[2] ?? match[3] ?? '');
+function child_unwrap(script: string): string {
+  let current = script;
+  for (;;) {
+    const joined = statement_words(current).join(' ');
+    const probe = joined === '' ? current : joined;
+    const tail = launcher_tail(probe);
+    if (tail === null) {
+      return probe;
+    } else {
+      current = tail;
+    }
   }
-  return words.filter((word) => word.length > 0);
+}
+
+/** Launcher bases that make a child command privileged at any layer. */
+const CHILD_PRIVILEGE_BASES = new Set(['sudo', 'doas', 'pkexec', 'su', 'runuser']);
+
+/**
+ * Tests whether any launcher layer of a statement is a privilege wrapper.
+ *
+ * The class table already sees the tail, so `sudo rm -rf src` reads as
+ * destructive there. This check keeps it privileged here: a build child
+ * may run a named destructive command, but never through `sudo`.
+ *
+ * @param script - One statement text.
+ * @returns True when a layer is privileged.
+ */
+function child_has_privilege_launcher(script: string): boolean {
+  let current = script;
+  for (;;) {
+    // Rejoin the words of the layer first: `eval 'sudo rm'` carries its
+    // tail inside one quoted word, which a raw first-word read would miss.
+    const joined = statement_words(current).join(' ');
+    const probe = joined === '' ? current : joined;
+    const tail = launcher_tail(probe);
+    if (CHILD_PRIVILEGE_BASES.has(child_base_command(probe))) {
+      return true;
+    } else if (tail === null) {
+      return false;
+    } else {
+      current = tail;
+    }
+  }
 }
 
 /**
@@ -252,7 +289,7 @@ function child_statement_words(statement: string): string[] {
  * @returns The lowercase basename, or empty when absent.
  */
 function child_base_command(statement: string): string {
-  const words = child_statement_words(statement.trim());
+  const words = statement_words(statement.trim());
   const first = words[0] ?? '';
   if (first === '') {
     return '';
@@ -294,8 +331,8 @@ export function is_broad_destructive_script(script: string): boolean {
     for (const part of split.parts) {
       // A launcher prefix hides the real command (`env FOO=bar rm -rf .`
       // runs `rm`), so the broad check must see the tail, not `env`.
-      const effective = launcher_tail(part) ?? part;
-      const words = child_statement_words(effective);
+      const effective = child_unwrap(part);
+      const words = statement_words(effective);
       const base = child_base_command(effective);
       if (base === 'rm') {
         for (const word of words.slice(1)) {
@@ -452,13 +489,15 @@ export function decide_child_command(
   }
   // A launcher prefix hides the real command, so the family mapping
   // must see the tail (`env FOO=bar chown` runs `chown`).
-  const effective_script = launcher_tail(effective) ?? effective;
-  const words = child_statement_words(effective_script);
+  const effective_script = child_unwrap(effective);
+  const words = statement_words(effective_script);
   const base = child_base_command(effective_script);
   let family: ChildFamily = 'unknown';
-  if (base === 'chown') {
+  if (base === 'chown' || child_has_privilege_launcher(effective)) {
     // Ownership change denies in both profiles, even when the parent
-    // classifies the non-recursive form as medium (reversible write).
+    // classifies the non-recursive form as medium (reversible write). A
+    // privilege launcher at any layer (`sudo rm`, `env FOO=1 sudo rm`)
+    // also denies: the tail alone would read as a plain destructive write.
     family = 'privilege';
   } else if (found.rule === 'low-read') {
     if (base === 'git') {

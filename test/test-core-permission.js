@@ -804,3 +804,158 @@ describe('Phase 3 always match', () => {
     assert.strictEqual(core.matches_always_pattern('npm ls -la', 'npm ls * extra'), false);
   });
 });
+
+describe('Task 073 classifier bypasses (audit PERM-1/2/3, §7.2)', () => {
+  it('never classifies a destructive wrapper payload as medium', () => {
+    const vectors = [
+      ['env -C src rm -rf file', 'high'],
+      ['env --chdir src rm -rf file', 'high'],
+      ["env -S 'rm -rf src'", 'high'],
+      ["env --split-string='rm -rf src'", 'high'],
+      ["env -iS 'rm -rf src'", 'high'],
+      ['env -P /bin rm -rf src', 'high'],
+      ["'env' -S 'rm -rf src'", 'high'],
+      ["'e''nv' -S 'rm -rf src'", 'high'],
+      ["bash <(echo 'rm -rf src')", 'high'],
+      ["python3 <(echo 'rm -rf src')", 'high'],
+      ['node <(echo hi)', 'high'],
+      ["'r''m' -rf src", 'high'],
+      [`"g"'it' clean -fdx`, 'high'],
+      ["'g''it' clean -fdx", 'high'],
+      ['git -C . clean -fdx', 'high'],
+      ['git -C . push --force origin main', 'high'],
+      ['git --work-tree=. push --force origin main', 'high'],
+      ['git pwn', 'high'],
+      ['git -C . pwn', 'high'],
+      ['git -C . config user.name x', 'high'],
+      ["git -C . -c core.pager='x' log", 'high'],
+      ["tar --to-command='rm -rf src' -xf a.tgz", 'high'],
+      ["tar --checkpoint-action='rm -rf src' -cf a.tgz .", 'high'],
+      ["tar -I 'rm -rf src' -cf a.tgz .", 'high'],
+      ["sort --compress-program='rm -rf src' f", 'high'],
+      ['env -C src git -C . clean -fdx', 'high'],
+      ['sudo rm -rf /', 'forbidden'],
+    ];
+    for (const [script, expected] of vectors) {
+      assert.strictEqual(core.classify_script(script).class, expected, script);
+    }
+  });
+
+  it('keeps the benign reference classes unchanged', () => {
+    const vectors = [
+      ['env FOO=bar npm ls', 'medium'],
+      ['env FOO=bar ls', 'medium'],
+      ['git -C repo status', 'medium'],
+      ['git -c core.quotePath=false status', 'medium'],
+      ['sudo -u x ls', 'high'],
+      ['diff <(echo a) <(echo b)', 'low'],
+      ['cat <(echo hi)', 'low'],
+      ['tar czf backup.tgz -C src .', 'medium'],
+      ['tar -I gzip -cf a.tgz .', 'medium'],
+      ['git -C . -c core.quotePath=false status', 'medium'],
+      ['sort --compress-program=gzip f', 'medium'],
+      ['bash script.sh', 'medium'],
+      ["env -S 'echo hi'", 'medium'],
+      ["env -S ''", 'medium'],
+      ['git status', 'low'],
+    ];
+    for (const [script, expected] of vectors) {
+      assert.strictEqual(core.classify_script(script).class, expected, script);
+    }
+  });
+
+  it('reports the unsafe-program severity in the base risk (discovery: missing meta)', () => {
+    const assessment = base("sed -n 's/a/b/e' f", 'permissive');
+    assert.strictEqual(assessment.risky, true);
+    assert.strictEqual(assessment.severity, 'high');
+    assert.ok(assessment.rules.includes('high-unsafe-program'));
+  });
+
+  it('reads verified builtin git subcommands as medium, not alias-high (follow-up tradeoff)', () => {
+    // Legit builtins verified against the installed `git-*` list. Before
+    // this pin they read high like an alias; known only exempts the
+    // alias rule — none of them drops below medium here.
+    const vectors = [
+      'git sparse-checkout list',
+      'git merge-base HEAD main',
+      'git for-each-ref',
+      'git count-objects -v',
+      'git fsck',
+      'git format-patch -1 HEAD',
+      'git bundle verify x.bundle',
+      'git commit-graph verify',
+      'git check-attr -a f',
+      'git hash-object f',
+      'git name-rev HEAD',
+      'git verify-pack -v pack.idx',
+      'git rerere status',
+      'git diff-files',
+      'git diff-index HEAD',
+      'git request-pull v1 HEAD',
+      'git update-server-info',
+      'git check-ref-format HEAD',
+      'git prune-packed',
+      'git whatchanged -1',
+      // Second audit pass against the installed builtins (task 073 follow-up).
+      'git annotate HEAD',
+      'git bugreport',
+      'git checkout-index -f',
+      'git cherry HEAD',
+      'git diagnose',
+      'git fetch-pack origin',
+      'git fmt-merge-msg',
+      'git index-pack x.pack',
+      'git init-db',
+      'git mailinfo out msg < mail',
+      'git mailsplit -oout box',
+      'git merge-file cur base other',
+      'git pack-redundant',
+      'git read-tree HEAD',
+      'git unpack-file abc123',
+    ];
+    for (const script of vectors) {
+      assert.strictEqual(core.classify_script(script).class, 'medium', script);
+    }
+  });
+
+  it('keeps exec-capable or obscure git builtins high (documented alias tradeoff)', () => {
+    // These are real builtins, but they run filters/streams or stay out
+    // of the known list on purpose: unlisted reads high like an alias.
+    const vectors = [
+      "git filter-branch --tree-filter 'rm -rf x' HEAD",
+      'git fast-import',
+      'git quiltimport',
+      'git subtree pull ../repo main',
+      // Verified against the installed builtins: these run external
+      // programs, so they stay out of the known list on purpose.
+      'git difftool',
+      'git mergetool',
+    ];
+    for (const script of vectors) {
+      assert.strictEqual(core.classify_script(script).class, 'high', script);
+    }
+  });
+
+  it('treats any process-substitution argument to an interpreter as code', () => {
+    // Even with a plain script argument: the substitution channel is
+    // opaque to a pure check, so it fails closed to high.
+    assert.strictEqual(core.classify_script('python3 script.py <(echo hi)').class, 'high');
+    assert.strictEqual(core.classify_script('python3 script.py <(echo hi)').rule, 'high-shell-string');
+    assert.strictEqual(core.classify_script('node script.js <(echo hi)').class, 'high');
+    // Contrasts that stay put: plain script medium, reader substitution low.
+    assert.strictEqual(core.classify_script('python3 script.py').class, 'medium');
+    assert.strictEqual(core.classify_script('cat <(echo hi)').class, 'low');
+  });
+
+  it('documents the env -S quote-loss shortcut (fail-closed join)', () => {
+    // Real `env -S` splits respecting quotes (verified locally:
+    // `env -S 'echo "a;b"'` prints `a;b`). The tail join drops the inner
+    // quoting, which can only raise the class:
+    // - a quoted operand with spaces re-reads as separate words,
+    // - a quoted `;` stays inside one statement, so echo stays medium.
+    assert.strictEqual(core.classify_script(`env -S 'rm "-rf /"'`).class, 'forbidden');
+    assert.strictEqual(core.classify_script(`env -S 'git "clean -fdx"'`).class, 'high');
+    assert.strictEqual(core.classify_script(`env -S 'echo "x; rm -rf src"'`).class, 'medium');
+    assert.strictEqual(core.classify_script(`env -S 'echo "hello world"'`).class, 'medium');
+  });
+});

@@ -452,15 +452,26 @@ function expand_braces(word: string): string[] {
 /**
  * Splits words like a shell (quotes kept simple).
  *
+ * Adjacent fragments with no space between them are one shell word
+ * (`'r''m'` runs `rm`, `"g"'it'` runs `git`), so a match that starts where
+ * the previous one ended merges into the previous word.
+ *
  * @param statement - Single statement text.
  * @returns The words in order.
  */
-function statement_words(statement: string): string[] {
+export function statement_words(statement: string): string[] {
   const words: string[] = [];
   const re = /"([^"]*)"|'([^']*)'|([^\s]+)/g;
   let match: RegExpExecArray | null;
+  let last_end = -1;
   while ((match = re.exec(statement)) !== null) {
-    words.push(match[1] ?? match[2] ?? match[3] ?? '');
+    const text = match[1] ?? match[2] ?? match[3] ?? '';
+    if (match.index === last_end && words.length > 0) {
+      words[words.length - 1] = `${words[words.length - 1] ?? ''}${text}`;
+    } else {
+      words.push(text);
+    }
+    last_end = match.index + match[0].length;
   }
   const expanded: string[] = [];
   for (const word of words) {
@@ -742,7 +753,7 @@ function is_in_place_flag(text: string): boolean {
   }
 }
 
-/** Compressor basenames `sort --compress-program` may run (fixed single-purpose tools). */
+/** Compressor basenames `sort --compress-program`/`tar -I` may run (fixed single-purpose tools). */
 const SAFE_COMPRESS_PROGRAMS = new Set([
   'cat',
   'gzip',
@@ -778,6 +789,233 @@ function sort_compress_program(words: string[]): string | null {
   }
   return null;
 }
+
+/**
+ * Tests whether a compressor program is a fixed single-purpose tool.
+ *
+ * Only the first word matters (`gzip -9` runs `gzip`). A quoted or spliced
+ * name does not match the set and fails closed.
+ *
+ * @param program - Program text from a compressor option.
+ * @returns True for a fixed compressor basename.
+ */
+function is_safe_compress_program(program: string): boolean {
+  const bin = (program.split(/\s+/)[0] ?? '').split('/').pop() ?? '';
+  return SAFE_COMPRESS_PROGRAMS.has(bin.replace(/['"]/g, '').toLowerCase());
+}
+
+/** Long `tar` options that run a command (per file or at a checkpoint). */
+const TAR_EXEC_LONGS = ['--to-command', '--checkpoint-action'];
+
+/**
+ * Tests whether a word is a `tar` option that runs a command.
+ *
+ * Covers `--to-command` and `--checkpoint-action` in separate, `=` and
+ * abbreviated forms. A bare `--checkpoint` only sets an interval.
+ *
+ * @param text - Raw word text.
+ * @returns True for a command-running tar option.
+ */
+function is_tar_exec_option(text: string): boolean {
+  if (!text.startsWith('--')) {
+    return false;
+  } else {
+    const { name } = split_long_option(text);
+    return TAR_EXEC_LONGS.some((full) => name === full || is_long_abbrev(full, name));
+  }
+}
+
+/**
+ * Returns the program `tar -I`/`--use-compress-program` would run, if any.
+ *
+ * Covers `-I prog`, `-Iprog`, `--use-compress-program=prog` and the
+ * separate long form.
+ *
+ * @param words - Statement words.
+ * @returns The program text, or null when the flag is absent.
+ */
+function tar_compress_program(words: string[]): string | null {
+  for (let index = 1; index < words.length; index += 1) {
+    const word = words[index] ?? '';
+    if (word === '-I') {
+      return words[index + 1] ?? '';
+    } else if (word.startsWith('-I') && !word.startsWith('--')) {
+      return word.slice(2);
+    } else if (word.startsWith('--')) {
+      const { name, value } = split_long_option(word);
+      if (name === '--use-compress-program' || is_long_abbrev('--use-compress-program', name)) {
+        return value ?? words[index + 1] ?? '';
+      } else {
+        // Another long option — keep scanning.
+      }
+    } else {
+      // Another word — keep scanning.
+    }
+  }
+  return null;
+}
+
+/** Long `git` options that take a separate value word before the subcommand. */
+const GIT_VALUE_LONGS = new Set(['--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
+
+/**
+ * Returns the index of the real `git` subcommand word.
+ *
+ * Global options come first (`git -C dir -c key=value --git-dir=path
+ * clean`): `-C`/`-c` take the next word or an attached value, the long
+ * value options in `GIT_VALUE_LONGS` take the next word or an `=` value,
+ * and other flags take none. The first plain word is the subcommand.
+ *
+ * @param words - Statement words (the first word is `git`).
+ * @returns The subcommand index, or -1 when there is none.
+ */
+function git_subcommand_index(words: string[]): number {
+  let index = 1;
+  while (index < words.length) {
+    const word = words[index] ?? '';
+    if (word === '--' || word === '-') {
+      return -1;
+    } else if (!word.startsWith('-')) {
+      return index;
+    } else if (word.startsWith('--')) {
+      const { name, value } = split_long_option(word);
+      index += value !== null || !GIT_VALUE_LONGS.has(name) ? 1 : 2;
+    } else {
+      let consumed_next = false;
+      for (let pos = 1; pos < word.length; pos += 1) {
+        const flag = word[pos] ?? '';
+        if (flag === 'C' || flag === 'c') {
+          consumed_next = pos === word.length - 1;
+          break;
+        } else {
+          // No-argument short option (`-p`, `-P`) — keep scanning letters.
+        }
+      }
+      index += consumed_next ? 2 : 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Returns the real `git` subcommand (`clean` for `git -C . clean -fdx`).
+ *
+ * @param words - Statement words (the first word is `git`).
+ * @returns The lowercase subcommand, or empty when absent.
+ */
+function git_subcommand(words: string[]): string {
+  const index = git_subcommand_index(words);
+  return index === -1 ? '' : (words[index] ?? '').toLowerCase();
+}
+
+/**
+ * `git` subcommands this table knows (any other word may be a repo alias).
+ *
+ * Verified against the installed `git-*` builtins. Exec/network builtins
+ * stay out on purpose (`filter-branch`, `fast-import`, `difftool`,
+ * transports): an unlisted builtin reads high like an alias (task 073
+ * follow-up). Known only exempts the alias-high rule — no class below
+ * medium comes from being listed here.
+ */
+const KNOWN_GIT_SUBCOMMANDS = new Set([
+  ...LOW_GIT_SUBCOMMANDS,
+  ...MEDIUM_GIT_SUBCOMMANDS,
+  'am',
+  'annotate',
+  'apply',
+  'archive',
+  'bisect',
+  'branch',
+  'bugreport',
+  'bundle',
+  'cat-file',
+  'check-attr',
+  'check-ignore',
+  'check-mailmap',
+  'check-ref-format',
+  'checkout-index',
+  'cherry',
+  'cherry-pick',
+  'clean',
+  'column',
+  'commit-graph',
+  'commit-tree',
+  'config',
+  'count-objects',
+  'describe',
+  'diagnose',
+  'diff-files',
+  'diff-index',
+  'diff-tree',
+  'fast-export',
+  'fetch-pack',
+  'for-each-ref',
+  'fmt-merge-msg',
+  'format-patch',
+  'fsck',
+  'gc',
+  'get-tar-commit-id',
+  'hash-object',
+  'help',
+  'index-pack',
+  'init',
+  'init-db',
+  'interpret-trailers',
+  'ls-remote',
+  'ls-tree',
+  'mailinfo',
+  'mailsplit',
+  'maintenance',
+  'merge-base',
+  'merge-file',
+  'merge-tree',
+  'mktag',
+  'mktree',
+  'multi-pack-index',
+  'mv',
+  'name-rev',
+  'notes',
+  'pack-objects',
+  'pack-redundant',
+  'pack-refs',
+  'patch-id',
+  'prune',
+  'prune-packed',
+  'range-diff',
+  'read-tree',
+  'rebase',
+  'reflog',
+  'remote',
+  'repack',
+  'replace',
+  'request-pull',
+  'rerere',
+  'reset',
+  'restore',
+  'rev-list',
+  'revert',
+  'rm',
+  'show-branch',
+  'show-index',
+  'show-ref',
+  'sparse-checkout',
+  'stage',
+  'stripspace',
+  'submodule',
+  'symbolic-ref',
+  'unpack-file',
+  'update-index',
+  'update-ref',
+  'update-server-info',
+  'var',
+  'verify-commit',
+  'verify-pack',
+  'verify-tag',
+  'version',
+  'whatchanged',
+  'worktree',
+  'write-tree',
+]);
 
 /** `git -c` keys that execute code or redirect trust, matched exactly. */
 const GIT_UNSAFE_CONFIG_EXACT = new Set([
@@ -829,11 +1067,13 @@ function is_git_unsafe_config(words: string[]): boolean {
       return GIT_UNSAFE_CONFIG_SECTIONS.some((section) => key === section || key.startsWith(`${section}.`));
     }
   };
-  for (let index = 1; index < words.length; index += 1) {
+  // Only words before the real subcommand count: a value word of `-C` or
+  // `--git-dir` is not the subcommand, so `-c` after it still counts.
+  const sub_at = git_subcommand_index(words);
+  const end = sub_at === -1 ? words.length : sub_at;
+  for (let index = 1; index < end; index += 1) {
     const word = words[index] ?? '';
-    if (word === '--' || !word.startsWith('-') || word === '-') {
-      return false;
-    } else if (word === '--config-env' || word.startsWith('--config-env=')) {
+    if (word === '--config-env' || word.startsWith('--config-env=')) {
       return true;
     } else if (word === '-c') {
       if (is_dangerous_pair(words[index + 1] ?? '')) {
@@ -1931,6 +2171,10 @@ function is_low_read(statement: string, words: string[]): boolean {
     return !words.some((word) => is_sort_output_flag(word) || is_sort_unsafe_flag(word));
   }
   if (base === 'git') {
+    // Only a plain subcommand reads at low here. With global options
+    // (`git -C dir status`, `git -c k=v status`) the word is an option, so
+    // the statement stays medium — the destructive and VCS readers below
+    // skip the options to find the real subcommand (task 073 decision).
     const sub = (words[1] ?? '').replace(/^-+/, '').toLowerCase();
     if (!LOW_GIT_SUBCOMMANDS.has(sub)) {
       return false;
@@ -1977,7 +2221,7 @@ function is_medium_write(statement: string, words: string[]): boolean {
   if (['mkdir', 'touch', 'cp', 'mv', 'ln', 'tee', 'install', 'rmdir', 'unlink', 'patch'].includes(base)) {
     return true;
   }
-  if (base === 'git' && (words[1] ?? '').toLowerCase() === 'apply') {
+  if (base === 'git' && git_subcommand(words) === 'apply') {
     return true;
   }
   if (base === 'sed' && words.slice(1).some((word) => is_in_place_flag(word))) {
@@ -2007,11 +2251,12 @@ function is_medium_vcs(statement: string, words: string[]): boolean {
   if (base_command_of(statement) !== 'git') {
     return false;
   }
-  const sub = (words[1] ?? '').replace(/^-+/, '').toLowerCase();
+  const sub_at = git_subcommand_index(words);
+  const sub = sub_at === -1 ? '' : (words[sub_at] ?? '').toLowerCase();
   if (!MEDIUM_GIT_SUBCOMMANDS.has(sub)) {
     return false;
   }
-  const args = words.slice(2).join(' ');
+  const args = words.slice(sub_at + 1).join(' ');
   if (sub === 'commit' && /--amend\b/.test(args)) {
     return false;
   }
@@ -2149,8 +2394,9 @@ function is_high_destructive(statement: string, words: string[]): boolean {
   if (base !== 'git') {
     return false;
   }
-  const sub = (words[1] ?? '').replace(/^-+/, '').toLowerCase();
-  const args = words.slice(2).join(' ');
+  const sub_at = git_subcommand_index(words);
+  const sub = sub_at === -1 ? '' : (words[sub_at] ?? '').toLowerCase();
+  const args = words.slice(sub_at + 1).join(' ');
   if (sub === 'clean') {
     return true;
   }
@@ -2573,9 +2819,10 @@ function is_pip_req_file_flag(word: string): boolean {
  * Tests one statement whose real effect hides behind program text, config, or a fetch wrapper.
  *
  * `sed`/`awk` inline programs already failed `is_safe` (a `-f` file alone
- * stays `medium`: unknown content, not known-bad), `sort` runs an external
- * compressor, and `git -c`/config/bisect/submodule smuggle exec or persistence.
- * Each would otherwise stay `medium-unknown`.
+ * stays `medium`: unknown content, not known-bad), `sort`/`tar` run an
+ * external compressor or command, and `git -c`/config/bisect/submodule or
+ * an unknown subcommand (a repo alias such as `!shell`) smuggle exec or
+ * persistence. Each would otherwise stay `medium-unknown`.
  *
  * @param statement - Outer statement text.
  * @param words - Statement words.
@@ -2593,8 +2840,19 @@ function is_high_unsafe_program(statement: string, words: string[]): boolean {
     if (program === null) {
       return false;
     } else {
-      const bin = (program.split(/\s+/)[0] ?? '').split('/').pop() ?? '';
-      return !SAFE_COMPRESS_PROGRAMS.has(bin.toLowerCase());
+      return !is_safe_compress_program(program);
+    }
+  } else if (base === 'tar') {
+    // `--to-command`/`--checkpoint-action` run a command; `-I` runs its
+    // program as the compressor (a fixed compressor stays medium).
+    if (words.some((word) => is_tar_exec_option(word))) {
+      return true;
+    }
+    const program = tar_compress_program(words);
+    if (program === null) {
+      return false;
+    } else {
+      return !is_safe_compress_program(program);
     }
   } else if (base === 'git') {
     // `git switch -c` creates a branch and is judged by the subcommand rules
@@ -2602,18 +2860,23 @@ function is_high_unsafe_program(statement: string, words: string[]): boolean {
     if (is_git_unsafe_config(words)) {
       return true;
     }
-    const sub = (words[1] ?? '').replace(/^-+/, '').toLowerCase();
-    if (sub === 'config') {
-      const operands = words.slice(2).filter((word) => word !== '--' && !word.startsWith('-'));
+    const sub_at = git_subcommand_index(words);
+    const sub = sub_at === -1 ? '' : (words[sub_at] ?? '').toLowerCase();
+    if (sub !== '' && !KNOWN_GIT_SUBCOMMANDS.has(sub)) {
+      // An unknown subcommand may be a repo alias (`git pwn` -> `!shell`):
+      // this pure check cannot read the repo config, so it fails closed.
+      return true;
+    } else if (sub === 'config') {
+      const operands = words.slice(sub_at + 1).filter((word) => word !== '--' && !word.startsWith('-'));
       return operands.length >= 2;
     } else if (sub === 'bisect') {
-      return (words[2] ?? '').toLowerCase() === 'run';
+      return (words[sub_at + 1] ?? '').toLowerCase() === 'run';
     } else if (sub === 'submodule') {
-      const verb = (words[2] ?? '').toLowerCase();
+      const verb = (words[sub_at + 1] ?? '').toLowerCase();
       return (
         verb === 'foreach' ||
         verb === 'add' ||
-        (verb === 'update' && words.slice(3).some((word) => word === '--remote'))
+        (verb === 'update' && words.slice(sub_at + 2).some((word) => word === '--remote'))
       );
     } else {
       return false;
@@ -2826,12 +3089,162 @@ const PERMISSION_RULES: readonly PermissionRule[] = [
   },
 ];
 
+/** Short `env` options that take the next word as their value. */
+const ENV_VALUE_SHORTS = new Set(['u', 'C', 'P']);
+
+/** Long `env` options that take a value (separate or `=` form). */
+const ENV_VALUE_LONGS = ['--unset', '--chdir'];
+
+/** Short `sudo`/`doas`/`pkexec` options that take a value. */
+const SUDO_VALUE_SHORTS = new Set(['u', 'g', 'h', 'p', 'r', 't', 'T', 'C', 'D', 'c']);
+
+/** Long `sudo` options that take a value (separate or `=` form). */
+const SUDO_VALUE_LONGS = [
+  '--user',
+  '--group',
+  '--host',
+  '--prompt',
+  '--role',
+  '--type',
+  '--command-timeout',
+  '--close-from',
+  '--chdir',
+  '--login-class',
+];
+
+/** One `NAME=value` word at the start of a statement. */
+const ASSIGNMENT_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+/** Option shape of one launcher for the shared tail scan. */
+type LauncherOptions = {
+  /** Short options that take a value (attached or next word). */
+  value_shorts: ReadonlySet<string>;
+  /** Long options that take a value (separate or `=` form). */
+  value_longs: readonly string[];
+  /** Short split-string option (`-S` for `env`), or null. */
+  split_short: string | null;
+  /** Long split-string option (`--split-string` for `env`), or null. */
+  split_long: string | null;
+};
+
 /**
- * Strips an `env`/assignment launcher prefix to reveal the real command.
+ * Builds the tail of an `env -S` split string plus the words after it.
  *
- * `env FOO=bar rm -rf /` runs `rm`, so the base-word checks must see `rm`.
+ * The split string holds the command words. Words after the string are the
+ * command arguments. An empty split string leaves only the rest.
+ *
+ * shortcut: the words join with a plain space, so inner quoting is lost
+ * (`env -S 'echo "a;b"'` reads as two statements). The join can only raise
+ * the class, never lower it — revisit if a benign split string needs its
+ * quoting back.
+ *
+ * @param value - The split string text (quotes removed by the span scan).
+ * @param rest - Raw text after the split string word.
+ * @returns The launched command text, or null when it is empty.
+ */
+function split_string_tail(value: string, rest: string): string | null {
+  const head = statement_word_spans(value)
+    .map((word) => word.text)
+    .filter((text) => text !== '')
+    .join(' ');
+  if (head === '') {
+    return rest === '' ? null : rest;
+  } else {
+    return rest === '' ? head : `${head} ${rest}`;
+  }
+}
+
+/**
+ * Scans launcher options (for example `env -C dir` or `sudo -u user`) and
+ * returns the launched command text after them.
+ *
+ * Value options consume the next word when the value is not attached
+ * (`-Cdir`, `-C dir`, `--chdir=dir`, `--chdir dir`). Bundled short options
+ * scan letter by letter, so `-iS` still finds the split string. The first
+ * plain word starts the command; the raw text from there is the tail.
+ *
+ * @param outer - Statement text without substitutions.
+ * @param spans - Words of the statement with source spans (first is the launcher).
+ * @param options - Value and split-string options of this launcher.
+ * @returns The launched command text, or null when there is none.
+ */
+function launcher_option_tail(outer: string, spans: WordSpan[], options: LauncherOptions): string | null {
+  let index = 1;
+  while (index < spans.length) {
+    const span = spans[index] as WordSpan;
+    const text = span.text;
+    if (text === '--') {
+      const tail = outer.slice(span.end).trim();
+      return tail === '' ? null : tail;
+    } else if (text === '-' || ASSIGNMENT_PATTERN.test(text)) {
+      index += 1;
+    } else if (text.startsWith('--')) {
+      const { name, value } = split_long_option(text);
+      if (options.split_long !== null && (name === options.split_long || is_long_abbrev(options.split_long, name))) {
+        if (value !== null) {
+          return split_string_tail(value, outer.slice(span.end).trim());
+        } else if (spans[index + 1] === undefined) {
+          return null;
+        } else {
+          const next = spans[index + 1] as WordSpan;
+          return split_string_tail(next.text, outer.slice(next.end).trim());
+        }
+      } else if (options.value_longs.some((full) => name === full || is_long_abbrev(full, name))) {
+        index += value !== null ? 1 : 2;
+      } else {
+        index += 1;
+      }
+    } else if (text.startsWith('-') && text.length > 1) {
+      let consumed_next = false;
+      let missing_value = false;
+      for (let pos = 1; pos < text.length; pos += 1) {
+        const flag = text[pos] ?? '';
+        if (options.split_short !== null && flag === options.split_short) {
+          if (pos < text.length - 1) {
+            return split_string_tail(text.slice(pos + 1), outer.slice(span.end).trim());
+          } else if (spans[index + 1] === undefined) {
+            return null;
+          } else {
+            const next = spans[index + 1] as WordSpan;
+            return split_string_tail(next.text, outer.slice(next.end).trim());
+          }
+        } else if (options.value_shorts.has(flag)) {
+          if (pos < text.length - 1) {
+            // Attached value in the same word — the rest is not an option.
+          } else if (spans[index + 1] === undefined) {
+            missing_value = true;
+          } else {
+            consumed_next = true;
+          }
+          break;
+        } else {
+          // No-argument short option — keep scanning the bundled letters.
+        }
+      }
+      if (missing_value) {
+        return null;
+      } else {
+        index += consumed_next ? 2 : 1;
+      }
+    } else {
+      const tail = outer.slice(span.start).trim();
+      return tail === '' ? null : tail;
+    }
+  }
+  return null;
+}
+
+/**
+ * Strips a launcher prefix (`env`, `sudo`, `command`, `eval`, assignments)
+ * to reveal the real command.
+ *
+ * `env FOO=bar rm -rf /` runs `rm`, and `env -C src rm -rf file` runs `rm`
+ * in `src`, so the base-word checks must see `rm`. `env -S 'rm -rf src'`
+ * splits its string into the command. `sudo -u x rm -rf /` runs `rm` as
+ * root. The first word is read through the span scan, so a quoted or
+ * spliced launcher (`'env'`, `'e''nv'`, `/usr/bin/env`) still resolves.
  * Bare `env` (no command) returns null; the caller keeps its own verdict.
- * The tail recurses via `classify_outer`, so `env FOO=bar env rm` reveals
+ * The tail recurses via `classify_outer`, so `env FOO=bar sudo rm` reveals
  * `rm` in two steps. `command rm` reveals `rm` the same way. `eval "rm f"`
  * reveals `rm f`: eval runs its arguments as shell.
  *
@@ -2839,72 +3252,41 @@ const PERMISSION_RULES: readonly PermissionRule[] = [
  * @returns The launched command text, or null when there is none.
  */
 export function launcher_tail(outer: string): string | null {
-  let rest = outer;
-  const command_match = /^\s*(?:\/[^\s]*\/)?command\b/.exec(rest);
-  if (command_match !== null) {
-    rest = rest.slice(command_match[0].length);
-    const trimmed_command = rest.trim();
-    if (trimmed_command === '' || trimmed_command === outer.trim()) {
-      return null;
-    } else {
-      return trimmed_command;
-    }
-  }
-  const eval_match = /^\s*eval(?=\s|$)/.exec(rest);
-  if (eval_match !== null) {
-    rest = rest.slice(eval_match[0].length);
-    const trimmed_eval = rest.trim();
-    if (trimmed_eval === '' || trimmed_eval === outer.trim()) {
-      return null;
-    } else {
-      return trimmed_eval;
-    }
-  }
-  const env_match = /^\s*(?:\/[^\s]*\/)?env\b/.exec(rest);
-  if (env_match === null) {
-    const assign_only = /^(\s*[A-Za-z_][A-Za-z0-9_]*=(?:[^\s'"]*|'[^']*'|"[^"]*"))+\s+/.exec(rest);
-    if (assign_only === null) {
-      return null;
-    }
-    rest = rest.slice(assign_only[0].length);
-  } else {
-    rest = rest.slice(env_match[0].length);
-    for (;;) {
-      const unset = /^\s+-u\s+[^\s]+\s*/.exec(rest);
-      if (unset !== null) {
-        rest = rest.slice(unset[0].length);
-        continue;
-      }
-      const end_opts = /^\s+--(?=\s|$)/.exec(rest);
-      if (end_opts !== null) {
-        rest = rest.slice(end_opts[0].length);
-        continue;
-      }
-      const flag = /^\s+(?:-[A-Za-z0-9]+|--[a-z][a-z-]*)(?=\s|$)/.exec(rest);
-      if (flag !== null) {
-        rest = rest.slice(flag[0].length);
-        continue;
-      }
-      const assign =
-        /^\s*(?:"[A-Za-z_][A-Za-z0-9_]*=(?:[^"]*)"|'[A-Za-z_][A-Za-z0-9_]*=(?:[^']*)'|[A-Za-z_][A-Za-z0-9_]*=(?:[^\s'"]*|'[^']*'|"[^"]*"))/.exec(
-          rest,
-        );
-      if (assign !== null) {
-        rest = rest.slice(assign[0].length);
-        continue;
-      }
-      break;
-    }
-    rest = rest.replace(/^\s+/, '');
-  }
-  const trimmed = rest.trim();
-  if (trimmed === '' || trimmed === outer.trim()) {
-    return null;
-  }
-  if (trimmed === 'env' || trimmed === 'command') {
+  const spans = statement_word_spans(outer);
+  const first = spans[0];
+  if (first === undefined) {
     return null;
   } else {
-    return trimmed;
+    const name = (first.text.split('/').pop() ?? '').toLowerCase();
+    if (name === 'command' || name === 'eval') {
+      const tail = outer.slice(first.end).trim();
+      return tail === '' ? null : tail;
+    } else if (name === 'env') {
+      return launcher_option_tail(outer, spans, {
+        value_shorts: ENV_VALUE_SHORTS,
+        value_longs: ENV_VALUE_LONGS,
+        split_short: 'S',
+        split_long: '--split-string',
+      });
+    } else if (name === 'sudo' || name === 'doas' || name === 'pkexec') {
+      return launcher_option_tail(outer, spans, {
+        value_shorts: SUDO_VALUE_SHORTS,
+        value_longs: SUDO_VALUE_LONGS,
+        split_short: null,
+        split_long: null,
+      });
+    } else {
+      let index = 0;
+      while (index < spans.length && ASSIGNMENT_PATTERN.test(spans[index]?.text ?? '')) {
+        index += 1;
+      }
+      if (index === 0 || index >= spans.length) {
+        return null;
+      } else {
+        const tail = outer.slice(spans[index]?.start ?? outer.length).trim();
+        return tail === '' ? null : tail;
+      }
+    }
   }
 }
 
@@ -3059,6 +3441,21 @@ function classify_script_depth(
       }
     }
     let outer_found = classify_outer(sub.outer);
+    // Process substitution into an interpreter is a code channel
+    // (`bash <(echo 'rm -rf src')` runs the inner output as the script).
+    // The outer text above has the substitution removed, so this check
+    // reads the raw part and resolves its launcher tail first. A plain
+    // reader (`cat <(echo hi)`, `diff <(a) <(b)`) is not an interpreter.
+    const proc_tail = launcher_tail(part) ?? part;
+    if (STDIN_EXEC_COMMANDS.has(base_command_of(proc_tail)) && /[<>]\(/.test(part)) {
+      if (CLASS_RANK[outer_found.class] < CLASS_RANK.high) {
+        outer_found = { class: 'high', rule: 'high-shell-string' };
+      } else {
+        // Already high or forbidden — keep the stronger rule.
+      }
+    } else {
+      // No interpreter process substitution — keep the outer verdict.
+    }
     // Suppressing output on a read (`2>/dev/null`) is not a file write.
     if (outer_found.class === 'low' && has_file_redirect(sub.outer.replace(DISCARD_REDIRECT_PATTERN, ' '))) {
       outer_found = { class: 'medium', rule: 'medium-write' };
