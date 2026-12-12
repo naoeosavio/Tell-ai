@@ -8,7 +8,13 @@
  */
 
 import type { PermissionClass } from '@tell-ai/core';
-import { classify_script, combine_output, format_command_result, truncate_output } from '@tell-ai/core';
+import {
+  classify_script,
+  combine_output,
+  format_command_result,
+  resolve_path_token,
+  truncate_output,
+} from '@tell-ai/core';
 import { extract_runs } from '@tell-ai/sdk';
 
 /**
@@ -168,7 +174,12 @@ export function decide_chain_gate(input: ChainGateInput): ChainGateDecision {
  * @returns The graded class.
  */
 export function classify_web_script(script: string, cwd: string, root?: string): PermissionClass {
-  return classify_script(script, { cwd, strict: true, ...(root !== undefined ? { root } : {}) }).class;
+  return classify_script(script, {
+    cwd,
+    strict: true,
+    resolve_path_token,
+    ...(root !== undefined ? { root } : {}),
+  }).class;
 }
 
 /**

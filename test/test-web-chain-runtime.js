@@ -269,6 +269,25 @@ describe('web chain runtime', () => {
     assert.strictEqual(chain.is_web_blocked_script('mkdir /tmp/x', '/work'), false);
   });
 
+  it('blocks a symlink write outside the host cwd (PATH-1)', () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-web-path1-'));
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-web-path1-out-'));
+    try {
+      fs.symlinkSync(out, path.join(cwd, 'x'), 'dir');
+      fs.mkdirSync(path.join(cwd, 'sub'));
+      fs.symlinkSync(path.join(cwd, 'sub'), path.join(cwd, 'yin'), 'dir');
+      assert.strictEqual(chain.classify_web_script('echo pwned > x/victim', cwd), 'high');
+      assert.strictEqual(chain.is_web_blocked_script('echo pwned > x/victim', cwd), true);
+      assert.strictEqual(chain.classify_web_script('cat x/secret.txt', cwd), 'medium');
+      assert.strictEqual(chain.is_web_blocked_script('cat x/secret.txt', cwd), false);
+      assert.strictEqual(chain.is_web_blocked_script('echo hi > yin/new.txt', cwd), false);
+      assert.strictEqual(chain.is_web_blocked_script('echo hi > sub/new.txt', cwd), false);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
   it('the child root turns a cd inside it into medium', () => {
     const cwd = '/work/repo/packages/cli';
     const root = '/work/repo';
