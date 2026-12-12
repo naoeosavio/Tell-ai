@@ -54,6 +54,7 @@ import {
   type Redactor,
   reserve_task_dir,
   resolve_max_delegations,
+  resolve_path_token,
   resolve_task_id,
   type RuntimeLimits,
   runtime_env_from_process,
@@ -868,7 +869,7 @@ async function confirm_command(script: string, justification?: string, redact?: 
   // stops); this prompt only renders for ask effects. The class comes from
   // the one permission table with the host cwd, so an outside write labels
   // high-risk like its verdict does.
-  const graded = classify_script(script, { cwd: process.cwd() });
+  const graded = classify_script(script, { cwd: process.cwd(), resolve_path_token });
   const high_risk = graded.class === 'high' || graded.class === 'forbidden';
   const touches_outside = !high_risk && script_touches_outside_cwd(script, process.cwd());
   if (!high_risk && !touches_outside) {
@@ -1315,6 +1316,7 @@ async function run_response_loop(
           },
           ...(redact !== undefined ? { redact } : {}),
           cwd: process.cwd(),
+          resolve_path_token,
           repo_root: find_repo_root(process.cwd()),
           platform: `${os.platform()} ${os.release()}`,
           ...(state.task !== undefined ? { taskId: state.task.id } : {}),

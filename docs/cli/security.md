@@ -39,18 +39,24 @@ For `git`, the destructive, VCS and unsafe-program readers skip the global optio
 
 `tar --to-command` and `tar --checkpoint-action` run a command and read high. `tar -I` and `sort --compress-program` run a compressor program. A fixed compressor (`gzip`, `cat`) stays medium. Any other program reads high. Plain `tar czf` stays medium.
 
-## Outside-cwd scope (permission class, lexical)
+## Outside-cwd scope (permission class, realpath)
 
 The working directory changes the class of a write, not of a read. A write
 outside the working directory is high (denied with `-y`, asks only with
 `--require-approval`). A read outside is medium (runs with `-y`, asks
 without it) — `cat /etc/os-release` and `ls --output=/tmp/out` run under
 `-y`. A credential name outside stays forbidden and never runs
-automatically (`cat ~/.ssh/id_rsa`). The scope check is lexical: the
-permission layer is pure and cannot resolve symlinks, so a link inside the
-cwd that points outside reads as inside. `/tmp` counts as inside. The old
-`script_touches_outside_cwd` realpath check now only labels the prompt; it
-no longer decides. Output redaction still masks secret values.
+automatically (`cat ~/.ssh/id_rsa`).
+
+The Node hosts resolve each path token with `realpath` before they compare
+it with the real working directory. A link inside the cwd that points
+outside gives high for a write and medium for a read. A link that points
+inside gives no increase. A new file resolves from the real parent
+directory. A broken link, a loop, or an unresolvable path counts as
+outside. `/tmp` counts as inside for scratch paths outside the cwd; a
+token inside the cwd still goes through the resolver. The browser surface
+has no resolver and keeps the lexical check. Output redaction still masks
+secret values.
 
 Guard limits: text heuristics, not a sandbox. Do not rely on it in production/trusted hosts without a container/VM. `--no-exec` always wins over `-y`.
 

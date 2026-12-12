@@ -416,6 +416,26 @@ describe('cli approval port realizes the permission verdict', () => {
     }
   });
 
+  it('denies a symlink write outside cwd with -y (PATH-1 wiring)', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-adapters-path1-'));
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-adapters-path1-out-'));
+    try {
+      fs.symlinkSync(out, path.join(cwd, 'x'), 'dir');
+      fs.mkdirSync(path.join(cwd, 'sub'));
+      fs.symlinkSync(path.join(cwd, 'sub'), path.join(cwd, 'yin'), 'dir');
+      const yes = { enabled: true, auto: true };
+      const approval = adapters.create_cli_approval(yes, throwing_confirm(), cwd, true);
+      assert.strictEqual(await approval({ script: 'echo pwned > x/victim' }), 'denied');
+      assert.strictEqual(await approval({ script: 'cat x/secret.txt' }), 'approved');
+      assert.strictEqual(await approval({ script: 'echo hi > yin/new.txt' }), 'approved');
+      assert.strictEqual(adapters.script_touches_outside_cwd('cat x/missing.txt', cwd), true);
+      assert.strictEqual(adapters.script_touches_outside_cwd('cat yin/missing.txt', cwd), false);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
   it('grades scope lexically: outside reads run with -y, outside writes deny', async () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-adapters-scope-'));
     try {

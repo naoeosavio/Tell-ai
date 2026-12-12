@@ -13,10 +13,12 @@ import {
   EXEC_DEFAULT_TIMEOUT_MS,
   extract_think_content,
   fit_round_line,
+  is_token_real_inside_cwd,
   LOOP_MAX_ROUNDS,
   matches_always_pattern,
   MemoryStorageAdapter,
   type ModelPort,
+  resolve_path_token,
   type RiskAssessment,
   type RuntimeCallbacks,
   resolve_core_config,
@@ -28,7 +30,6 @@ import {
   type TellResult,
 } from '@tell-ai/core';
 import { type AskInstance, sanitize_reasoning } from '@tell-ai/sdk';
-import { is_outside_cwd } from './mentions';
 
 /** Re-exported core runtime factory so the CLI consumes a single seam. */
 export { create_core_runtime, LOOP_MAX_ROUNDS };
@@ -101,8 +102,9 @@ const SHELL_ARGUMENT_TOKEN = /"([^"]*)"|'([^']*)'|([^\s]+)/g;
 /**
  * Returns true when a script references any path outside `cwd`.
  *
- * Reads included, mirroring the `@path` mention read gate. Resolution is
- * delegated to `is_outside_cwd` (lexical + symlink/realpath); `~`/`$HOME`
+ * Reads included, mirroring the `@path` mention read gate. Resolution uses
+ * the core realpath port fail-closed: a token that cannot be proven inside
+ * counts as outside, even when the final file does not exist yet. `~`/`$HOME`
  * expand via `os.homedir()`, so when cwd IS `$HOME` a `~/x` reference
  * resolves inside and stays allowed.
  *
@@ -129,7 +131,7 @@ export function script_touches_outside_cwd(script: string, cwd: string): boolean
       .replace(/^\$HOME/, home)
       .replace(/^~(?=\/|$)/, home);
     const resolved = path.resolve(cwd, expanded);
-    if (is_outside_cwd(resolved, cwd)) {
+    if (!is_token_real_inside_cwd(resolved, cwd, resolve_path_token)) {
       return true;
     }
   }
@@ -144,7 +146,7 @@ export function script_touches_outside_cwd(script: string, cwd: string): boolean
         continue;
       }
       const resolved = path.resolve(cwd, token);
-      if (is_outside_cwd(resolved, cwd)) {
+      if (!is_token_real_inside_cwd(resolved, cwd, resolve_path_token)) {
         return true;
       }
     }
@@ -230,6 +232,7 @@ export function create_cli_approval(
       approve_high: input.approve_high,
       enabled: input.enabled,
       cwd: cwd ?? process.cwd(),
+      resolve_path_token,
       ...(input.root !== undefined ? { root: input.root } : {}),
     });
     if (verdict.effect === 'allow') {
