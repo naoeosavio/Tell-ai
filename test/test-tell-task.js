@@ -1179,7 +1179,10 @@ async function test_task_huge_turn_skips_summarize() {
     assert_includes(second.stderr, 'Using task: task-001-huge');
     assert.strictEqual(second.tellCalls.length, 1, 'no wasted summarize call for an oversized turn');
     const main_text = fs.readFileSync(path.join(task_dir(second.home, 'task-001-huge'), 'main.txt'), 'utf8');
-    assert.ok(main_text.length <= core.DEFAULT_CONTEXT_MAX_CHARS, 'context stays under the cap');
+    // main.txt ends with the writer newline; the capped content is the trimmed text.
+    assert.ok(main_text.trim().length <= core.DEFAULT_CONTEXT_MAX_CHARS, 'context stays under the cap');
+    // LIM-3 (task 076): the oversized newest turn is tail-cut, not dropped for the older turns.
+    assert.ok(main_text.includes('x'.repeat(1000)), 'the newest huge turn survives as a tail');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

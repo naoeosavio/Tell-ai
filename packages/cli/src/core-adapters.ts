@@ -865,8 +865,11 @@ export function create_cli_model(ai: AskInstance, io: CliModelIO): ModelPort {
  * CLI mirrors its own log and context files through the runtime callbacks.
  *
  * @param seed - Previous context text (empty when no context applies).
+ * @param max_chars - Optional in-flight cap (task 076, CTX-1): when set, the
+ *   store keeps only the tail, so a chain never accumulates an unbounded
+ *   conversation in memory. Unset keeps the historical uncapped behavior.
  * @returns A `StoragePort` for the core runtime.
  */
-export function create_cli_memory_storage(seed: string): StoragePort {
-  return new MemoryStorageAdapter(undefined, { [DEFAULT_STORAGE_KEY]: seed });
+export function create_cli_memory_storage(seed: string, max_chars?: number): StoragePort {
+  return new MemoryStorageAdapter(max_chars, { [DEFAULT_STORAGE_KEY]: seed });
 }

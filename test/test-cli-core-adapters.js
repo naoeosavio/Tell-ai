@@ -662,6 +662,15 @@ describe('cli memory storage seeds previous context', () => {
     assert.strictEqual(await storage.load(key), '');
   });
 
+  it('task 076 CTX-1: an explicit max_chars caps the in-flight store (parent chain)', async () => {
+    const key = core.DEFAULT_STORAGE_KEY;
+    const storage = adapters.create_cli_memory_storage('s'.repeat(100), 256);
+    await storage.appendLog(key, `\nUser:\n${'x'.repeat(5000)}`);
+    const loaded = await storage.load(key);
+    assert.ok(loaded.length <= 256, `in-flight store kept ${loaded.length} chars`);
+    assert.ok(loaded.endsWith('x'.repeat(100)), 'the tail (newest turn) is what survives');
+  });
+
   it('behaves byte-for-byte like the core MemoryStorageAdapter (D2)', async () => {
     // `create_cli_memory_storage` wraps the core adapter now; the same op
     // sequence on both stores must give identical values.

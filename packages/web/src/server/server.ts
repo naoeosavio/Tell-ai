@@ -1262,6 +1262,7 @@ app.post('/api/delegate', async (req, res) => {
       repo_root: find_repo_root(CWD),
       exec_enabled: !NO_EXEC,
       timeout_ms: EXEC_TIMEOUT_MS,
+      max_buffer_bytes: EXEC_MAX_BUFFER,
       cancellation: token,
       max_delegations: 1,
     });
@@ -1881,6 +1882,7 @@ function new_web_runner(modelSpec: string, cancellation?: CancellationToken, run
     project_context: format_child_project_context(child_project.tree, child_project.readme, child_project.agents),
     exec_enabled: !NO_EXEC,
     timeout_ms: EXEC_TIMEOUT_MS,
+    max_buffer_bytes: EXEC_MAX_BUFFER,
     ...(cancellation !== undefined ? { cancellation } : {}),
     max_delegations: DELEGATION_BUDGET,
     repost_chars: DELEGATION_REPOST_TARGET,

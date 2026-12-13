@@ -1286,8 +1286,10 @@ async function run_response_loop(
     async () => false,
   );
   // Shared ports across runs: storage accumulates the conversation so resumed
-  // runs compose follow-ups continuously; everything else is stateless.
-  const storage = create_cli_memory_storage(previousContext);
+  // runs compose follow-ups continuously; everything else is stateless. The
+  // in-flight store is capped at the resolved context limit (CTX-1), so a
+  // chain with big outputs stays bounded in memory too, not only on disk.
+  const storage = create_cli_memory_storage(previousContext, state.limits.context_max_chars);
   const executor = create_cli_executor({
     timeout_ms: exec_options.timeout_ms,
     max_output_bytes: exec_options.max_buffer_bytes,
@@ -1323,6 +1325,7 @@ async function run_response_loop(
           project_context: child_project_context,
           exec_enabled: state.coreConfig.exec_enabled,
           timeout_ms: exec_options.timeout_ms,
+          max_buffer_bytes: exec_options.max_buffer_bytes,
           max_delegations: delegation_budget,
           repost_chars: state.limits.delegation_repost_chars,
           max_rounds: state.limits.delegation_max_rounds,
@@ -1480,10 +1483,15 @@ async function run_response_loop(
       system,
       callbacks: runtime_callbacks,
       max_rounds: rounds,
-      // The internal exec buffer cap belongs to the executor: the runtime
-      // forwards it per call, so it must carry the resolved limit (not the
-      // core default) or `--max-buffer` would never apply.
-      max_output_bytes: exec_options.max_buffer_bytes,
+      // Two caps from the same resolved limits (CTX-1): the delivered cap
+      // truncates command output at the runtime boundary (marker included)
+      // before it reaches the model, the timeline or the storage; the
+      // internal buffer cap is forwarded to the executor per call, so
+      // `--max-buffer` and `--output-max-bytes` both apply. The stored
+      // context re-entering the prompt is capped at the context limit.
+      max_output_bytes: exec_options.max_output_bytes,
+      max_buffer_bytes: exec_options.max_buffer_bytes,
+      context_max_chars: state.limits.context_max_chars,
       ...(redact !== undefined ? { redact } : {}),
       ...(delegation_with_display !== undefined ? { delegation: delegation_with_display } : {}),
       ...(delegation_budget > 0 ? { max_delegations: delegation_budget } : {}),
