@@ -130,6 +130,101 @@ describe('core primitive loop', () => {
     assert.ok(result.timeline.some((line) => line.includes(core.EXECUTED_HEADER)));
   });
 
+  it('task 076 CTX-1: delivered output is capped at the runtime boundary, buffer still reaches the executor', async () => {
+    const model = script_model(['<RUN>\nbig\n</RUN>', 'done']);
+    const executor = sequence_executor([{ stdout: 'x'.repeat(50_000), stderr: '', exit_code: 0 }]);
+    const runtime = core.create_core_runtime({
+      config: core_config(),
+      model,
+      executor: (options) => executor.run(options),
+      approval: async () => 'approved',
+      max_output_bytes: 1024,
+      max_buffer_bytes: 7777,
+    });
+    const result = await runtime.run('hi');
+    assert.strictEqual(result.commands.length, 1);
+    assert.ok(
+      Buffer.byteLength(result.commands[0].output, 'utf8') <= 1024,
+      `delivered output ${result.commands[0].output.length} bytes exceeds the cap`,
+    );
+    assert.ok(result.commands[0].output.includes(core.OUTPUT_TRUNCATE_MARKER_PREFIX), 'truncation is traced');
+    assert.ok(result.timeline.some((line) => line.includes(core.OUTPUT_TRUNCATE_MARKER_PREFIX)), 'timeline traces it');
+    // The executor port still receives the internal buffer cap, not the delivered cap.
+    assert.strictEqual(executor.seen()[0].max_output_bytes, 7777);
+    // The next prompt (feedback round) carries only the capped output.
+    assert.ok(model.prompts()[1].length < 4096, `feedback prompt grew to ${model.prompts()[1].length}`);
+    assert.ok(
+      !model.prompts()[1].includes('x'.repeat(4096)),
+      'prompt must not carry the uncapped command output',
+    );
+  });
+
+  it('task 076 CTX-1: the delivered cap defaults to the core owner value', async () => {
+    const model = script_model(['<RUN>\nbig\n</RUN>', 'done']);
+    const executor = sequence_executor([
+      { stdout: 'y'.repeat(core.DEFAULT_OUTPUT_MAX_BYTES + 5000), stderr: '', exit_code: 0 },
+    ]);
+    const runtime = core.create_core_runtime({
+      config: core_config(),
+      model,
+      executor: (options) => executor.run(options),
+      approval: async () => 'approved',
+    });
+    const result = await runtime.run('hi');
+    assert.ok(Buffer.byteLength(result.commands[0].output, 'utf8') <= core.DEFAULT_OUTPUT_MAX_BYTES);
+    assert.ok(result.commands[0].output.includes(core.OUTPUT_TRUNCATE_MARKER_PREFIX));
+    assert.strictEqual(executor.seen()[0].max_output_bytes, core.DEFAULT_MAX_BUFFER_BYTES);
+  });
+
+  it('task 076 CTX-1: repeated big outputs keep every later prompt inside the context and output caps', async () => {
+    const answers = ['<RUN>\nbig\n</RUN>', '<RUN>\nbig\n</RUN>', '<RUN>\nbig\n</RUN>', 'done'];
+    const model = script_model(answers);
+    const executor = sequence_executor([{ stdout: 'x'.repeat(50_000), stderr: '', exit_code: 0 }]);
+    const runtime = core.create_core_runtime({
+      config: core_config(),
+      model,
+      storage: new core.MemoryStorageAdapter(),
+      executor: (options) => executor.run(options),
+      approval: async () => 'approved',
+      max_output_bytes: 1024,
+      context_max_chars: 2048,
+    });
+    const result = await runtime.run('go');
+    assert.strictEqual(result.status, 'completed');
+    for (const prompt of model.prompts()) {
+      assert.ok(!prompt.includes('x'.repeat(4096)), 'no prompt carries the uncapped output');
+    }
+    const last = model.prompts()[model.prompts().length - 1];
+    // Previous context (<= 2048 after truncate_context) + one capped feedback (<= ~1536).
+    assert.ok(last.length < 2048 + 2048, `last prompt grew to ${last.length}`);
+    assert.ok(last.includes(core.CONTEXT_TRUNCATE_MARKER), 'stored-context truncation is traced in the prompt');
+    for (const command of result.commands) {
+      assert.ok(Buffer.byteLength(command.output, 'utf8') <= 1024);
+    }
+  });
+
+  it('task 076 CTX-1: an executor error is delivered capped like returned output', async () => {
+    const events = [];
+    const runtime = core.create_core_runtime({
+      config: core_config(),
+      model: script_model(['<RUN>\nboom\n</RUN>', 'done']),
+      executor: async () => {
+        throw new Error('E'.repeat(50_000));
+      },
+      approval: async () => 'approved',
+      max_output_bytes: 1024,
+      callbacks: {
+        onExecutorError: async (event) => events.push(event),
+      },
+    });
+    const result = await runtime.run('hi');
+    assert.strictEqual(result.commands[0].status, 'failed');
+    assert.ok(Buffer.byteLength(result.commands[0].output, 'utf8') <= 1024);
+    assert.ok(result.commands[0].output.includes(core.OUTPUT_TRUNCATE_MARKER_PREFIX));
+    assert.ok(Buffer.byteLength(events[0].error, 'utf8') <= 1024, 'callback sees the capped error');
+    assert.ok(!result.timeline.join('\n').includes('E'.repeat(4096)), 'timeline keeps no uncapped error');
+  });
+
   it('stops on pending approval without executing', async () => {
     const model = script_model(['run it\n<RUN>\necho one\n</RUN>']);
     const executor = sequence_executor([{ stdout: 'one', stderr: '', exit_code: 0 }]);

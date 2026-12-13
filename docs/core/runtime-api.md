@@ -94,6 +94,39 @@ cache, `TellResult` or JSON. Raw output exists only in the transient executor
 scope; non-secret content is preserved by the injector. `script` goes through
 the same redactor. The default is identity (preserve everything).
 
+## Output and context caps
+
+Two caps bound one command. Do not mix the two caps.
+
+* The **buffer cap** (`max_buffer_bytes`, default 32 Mi) bounds the text
+  the executor collects. The executor kills the process group past the
+  cap. The runtime forwards this cap to the executor port as
+  `max_output_bytes`. The port name is historical.
+* The **delivered cap** (`max_output_bytes`, default 200 Ki) bounds the
+  text that leaves the runtime. The runtime cuts the redacted output
+  with `truncate_output`. The marker `[output truncated at N bytes]`
+  stays in the text. Callbacks observe the capped text. The timeline
+  records the capped text. The command record carries the capped text.
+  The loop feeds the capped text to the model. An executor error gets
+  the same cut.
+
+The runtime reads both values from `runtime-limits.ts`. A host passes
+the resolved limits. No host restates a number.
+
+The stored context has its own cap. Set `context_max_chars` on the
+runtime. The runtime cuts the stored text on load with
+`truncate_context`. The cut keeps whole newest turns. The marker
+`[older context truncated]` stays at the start of the prompt. A chain
+therefore re-sends a bounded history each round. It does not re-send
+the full history. The default in-memory storage honors the same cap.
+A host storage adapter can cap itself too. The CLI passes its resolved
+context limit to its adapter. The delegation child passes its fixed
+64 Ki cap.
+
+`truncate_context` stops the selection at the first turn that does not
+fit. A small old turn never replaces a newer turn. An oversized newest
+turn is tail-cut. The marker stays explicit.
+
 ## Chain confirm payloads (Web)
 
 `validate_chain_decision_payload` (`src/chain-decision.ts`) is the pure,

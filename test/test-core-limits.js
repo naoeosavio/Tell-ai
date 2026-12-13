@@ -227,6 +227,30 @@ describe('runtime limits: turn-atomic context truncation', () => {
     assert.ok(out.includes(core.OUTPUT_TRUNCATE_MARKER_PREFIX));
   });
 
+  it('task 076 LIM-3: a newest turn over the budget is tail-cut, never dropped for an older one', () => {
+    const old_turn = `User:\nOLD-${'o'.repeat(1000)}`;
+    const new_turn = `Assistant:\nNEW-${'n'.repeat(70 * 1024)}`;
+    const out = core.truncate_context(`${old_turn}\n${new_turn}`, core.DEFAULT_CONTEXT_MAX_CHARS);
+    assert.ok(out.length <= core.DEFAULT_CONTEXT_MAX_CHARS, `length ${out.length}`);
+    assert.ok(out.startsWith(core.CONTEXT_TRUNCATE_MARKER), 'the drop stays explicit');
+    // The oversized newest turn is tail-cut: its header is gone, its tail stays.
+    assert.ok(out.includes('n'.repeat(1000)), 'the newest turn survives (tail-cut)');
+    assert.ok(!out.includes('OLD-'), 'the older turn is the one dropped');
+    assert.ok(!out.includes('o'.repeat(100)), 'no older-turn content leaks back');
+    assert.ok(core.has_balanced_tags(out));
+  });
+
+  it('task 076 LIM-3: selection stops at the first turn that does not fit', () => {
+    const oldest = `User:\nOLDEST-${'o'.repeat(500)}`;
+    const middle = `User:\nMIDDLE-${'m'.repeat(6000)}`;
+    const newest = `Assistant:\nNEWEST-${'n'.repeat(500)}`;
+    const out = core.truncate_context(`${oldest}\n${middle}\n${newest}`, 4096);
+    assert.ok(out.length <= 4096);
+    assert.ok(out.includes('NEWEST-'), 'newest kept');
+    assert.ok(!out.includes('MIDDLE-'), 'oversized middle dropped');
+    assert.ok(!out.includes('OLDEST-'), 'older small turn not kept past the first non-fit');
+  });
+
   it('returns the input untouched when it fits', () => {
     assert.strictEqual(core.truncate_context('User:\ncurto', 4096), 'User:\ncurto');
     assert.strictEqual(core.truncate_output('curto', 200), 'curto');

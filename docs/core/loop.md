@@ -24,7 +24,7 @@ const result = await runtime.run('fix the failing test');
 
 Input (`CoreRuntimeInput`): resolved `CoreConfig` plus injected ports — `model` (required), `storage`, `executor`, `approval`, `risk`, `cwd`, `platform`, `context`, `system`, `env`, `cancellation`, `redact`, `callbacks`, `max_rounds`. Returns `{ run(message, override?) }`.
 
-Wiring: `exec: config.exec_enabled`, `timeout_ms: config.exec_timeout_ms`, `max_output_bytes: CORE_MAX_OUTPUT_BYTES` (alias of the 32 Mi internal buffer). Contract types (`TellResult`, ports, callbacks) are reused from the runtime contract, never redefined. The factory creates no filesystem, network, approval or singleton — ports are stored and used per `run()` call. `override.cancellation` replaces the token for one run.
+Wiring: `exec: config.exec_enabled`, `timeout_ms: config.exec_timeout_ms`, `max_output_bytes` (delivered cap, default `DEFAULT_OUTPUT_MAX_BYTES` — the runtime cuts redacted output with `truncate_output`, marker included), `max_buffer_bytes` (executor collection cap, default `CORE_MAX_OUTPUT_BYTES`, the 32 Mi internal buffer alias). `context_max_chars` caps the stored context on load via `truncate_context`. All values come from `runtime-limits.ts`; assessors pass the resolved `build_execution_options` fields. Contract types (`TellResult`, ports, callbacks) are reused from the runtime contract, never redefined. The factory creates no filesystem, network, approval or singleton — ports are stored and used per `run()` call. `override.cancellation` replaces the token for one run.
 
 CLI use (see `../cli/chain-mode.md`): `run_response_loop` builds the config via `resolve_cli_core_config`, seeds storage with the loaded context, and calls `run()` with `max_rounds: 1` (one-shot) or 8 (`--chain`).
 

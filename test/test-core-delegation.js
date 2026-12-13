@@ -427,6 +427,27 @@ describe('delegation runner', () => {
     );
   });
 
+  it('task 076 CTX-1: child output is delivered capped and the host buffer reaches the executor', async () => {
+    const events = [];
+    const seen = [];
+    const runner = core.create_delegation_runner({
+      model: scripted_model(['<RUN>\ncat f\n</RUN>', 'done']),
+      executor: async (options) => {
+        seen.push(options);
+        return { stdout: 'x'.repeat(20_000), stderr: '', exit_code: 0 };
+      },
+      approval: async () => 'approved',
+      exec_enabled: true,
+      max_buffer_bytes: 12345,
+      on_child_event: (event) => events.push(event),
+    });
+    await run_outcome(runner, { kind: 'build', objective: 'read f' });
+    const command = events.find((event) => event.type === 'command');
+    assert.ok(Buffer.byteLength(command.output, 'utf8') <= core.DELEGATION_OUTPUT_MAX_BYTES);
+    assert.ok(command.output.includes(core.OUTPUT_TRUNCATE_MARKER_PREFIX), 'child truncation is traced');
+    assert.strictEqual(seen[0].max_output_bytes, 12345, 'host buffer cap reaches the child executor');
+  });
+
   it('redacts before the target and accepts a short summary', async () => {
     const secret = 'sk-super-secret-value-123';
     const redact = core.create_secret_redactor([secret]);
