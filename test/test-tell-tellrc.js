@@ -440,6 +440,54 @@ function test_permissions_append_roundtrip() {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
+function test_project_permissions_require_trust() {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tellrc-trust-'));
+  const home = path.join(base, 'home');
+  const project = path.join(base, 'repo');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(project, { recursive: true });
+  try {
+    fs.writeFileSync(path.join(home, '.tellrc'), '[permissions]\nnpm ls * = allow\n');
+    fs.writeFileSync(path.join(project, '.tellrc'), '[permissions]\nnpm run build * = allow\n');
+    const layers = tellrc.load_tellrc(project, home);
+    const project_layer = layers.find((layer) => layer.rank === 2);
+    const user_layer = layers.find((layer) => layer.rank === 1);
+    assert.deepStrictEqual(Object.keys(project_layer.permissions), [], 'untrusted project grants are inert');
+    assert.ok(
+      project_layer.warnings.some((w) => w.includes('not trusted')),
+      'a visible warning names the missing trust',
+    );
+    assert.strictEqual(user_layer.permissions['npm ls *'], 'allow', 'user grants stay effective');
+    assert.strictEqual(tellrc.is_project_trusted(project, home), false);
+    assert.strictEqual(tellrc.trust_project(project, home), true);
+    assert.strictEqual(tellrc.is_project_trusted(project, home), true);
+    const trusted = tellrc.load_tellrc(project, home).find((layer) => layer.rank === 2);
+    assert.strictEqual(trusted.permissions['npm run build *'], 'allow', 'trusted project grants apply again');
+    const trust_file = path.join(home, '.tell', 'trust.json');
+    assert.ok(fs.existsSync(trust_file), 'trust record lives in the user home, never in the repo');
+    assert.ok(!fs.existsSync(path.join(project, '.tell')), 'trust writes nothing inside the project');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+}
+
+function test_append_always_writes_user_file_only() {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tellrc-grant-'));
+  const home = path.join(base, 'home');
+  const project = path.join(base, 'repo');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(project, { recursive: true });
+  try {
+    assert.strictEqual(tellrc.append_always_pattern(home, 'npm run build *'), true);
+    assert.ok(fs.existsSync(path.join(home, '.tellrc')), 'the grant lands in the user file');
+    assert.ok(!fs.existsSync(path.join(project, '.tellrc')), 'no grant is written inside the project');
+    const tell = fs.readFileSync(path.join(CLI_SRC_DIR, 'Tell.ts'), 'utf8');
+    assert.ok(tell.includes('append_always_pattern(os.homedir()'), 'the CLI stores grants in the user file');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+}
+
 function test_compose_system_safety_last() {
   const safety = 'safety <RUN> approval injection deny';
   const composed = tellrc.compose_system_prompt(safety, 'Be concise.');
@@ -640,6 +688,8 @@ describe('tell tellrc temperature model limits', () => {
 describe('tell tellrc web forwarding', () => {
   it('permissions parse and union', test_permissions_parse_and_union);
   it('permissions append roundtrip', test_permissions_append_roundtrip);
+  it('project permissions require trust (task_077 PERM-4)', test_project_permissions_require_trust);
+  it('append always writes the user file only (task_077)', test_append_always_writes_user_file_only);
   it('web cli args forwarding', test_web_cli_args_forwarding);
   it('web forwarding uses resolved tellrc', test_web_forwarding_uses_resolved_tellrc);
   it('resolve tellrc system text helper', test_resolve_tellrc_system_text_helper);

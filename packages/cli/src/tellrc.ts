@@ -452,6 +452,105 @@ export function load_tellrc_file(file: string): ParsedTellrc | null {
 }
 
 /**
+ * Returns the canonical path used as a trust key for one project.
+ *
+ * `realpath` resolves links so a project reached by two spellings keeps one
+ * decision. A missing path falls back to the lexical absolute form. The
+ * core `canonical_path` does not fit: it rejects links and demands a base.
+ *
+ * @param dir - Project directory.
+ * @returns The canonical absolute path.
+ */
+export function canonical_project_path(dir: string): string {
+  const resolved = path.resolve(dir || process.cwd());
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/**
+ * Returns the trust record path in the user home.
+ *
+ * @param home - Home directory owning the record.
+ * @returns The `~/.tell/trust.json` path.
+ */
+export function trust_file_path(home: string): string {
+  return path.join(home || os.homedir(), '.tell', 'trust.json');
+}
+
+/**
+ * Reads the trust records from the user home (absent or corrupt means none).
+ *
+ * @param home - Home directory owning the record.
+ * @returns Canonical project paths mapped to true.
+ */
+function load_trust_records(home: string): Record<string, true> {
+  let text = '';
+  try {
+    text = fs.readFileSync(trust_file_path(home), 'utf8');
+  } catch {
+    return {};
+  }
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return {};
+    } else {
+      const records: Record<string, true> = {};
+      for (const [key, value] of Object.entries(parsed)) {
+        if (value === true) {
+          records[key] = true;
+        } else {
+          // Only an explicit true trusts a project.
+        }
+      }
+      return records;
+    }
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Tests whether the user trusted one project directory.
+ *
+ * @param dir - Project directory.
+ * @param home - Home directory owning the trust record.
+ * @returns True only when the canonical path has an explicit record.
+ */
+export function is_project_trusted(dir: string, home: string): boolean {
+  return load_trust_records(home)[canonical_project_path(dir)] === true;
+}
+
+/**
+ * Records explicit trust for one project in the user home.
+ *
+ * @param dir - Project directory to trust.
+ * @param home - Home directory owning the trust record.
+ * @returns True when the record is stored.
+ */
+export function trust_project(dir: string, home: string): boolean {
+  const base_home = home || os.homedir();
+  const records = load_trust_records(base_home);
+  records[canonical_project_path(dir)] = true;
+  const file = trust_file_path(base_home);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, `${JSON.stringify(records, null, 2)}\n`, { mode: 0o600 });
+    try {
+      fs.chmodSync(file, 0o600);
+    } catch {
+      // Best effort: the write already holds the data.
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Loads user and project `.tellrc` layers (absence is silent).
  *
  * @param cwd - Working directory owning the project `.tellrc`.
@@ -475,6 +574,17 @@ export function load_tellrc(cwd: string, home: string): TellrcLayer[] {
   } else {
     const project = load_tellrc_file(project_file);
     if (project) {
+      // Project grants need explicit trust (task_077 PERM-4): the file stays
+      // readable as data, but its permissions stay inert until the user
+      // trusts the canonical project path from a flag.
+      if (Object.keys(project.permissions).length > 0 && !is_project_trusted(base_cwd, base_home)) {
+        project.permissions = {};
+        project.warnings.push(
+          `${project_file}: [permissions] ignored — project not trusted (run with --trust-project to trust it)`,
+        );
+      } else {
+        // Trusted (or no project grants): the layer applies as parsed.
+      }
       layers.push({ ...project, rank: 2 });
     } else {
       // No project file — silent by design.
@@ -484,21 +594,23 @@ export function load_tellrc(cwd: string, home: string): TellrcLayer[] {
 }
 
 /**
- * Stores one `<prefix> *` pattern in the project `.tellrc`.
+ * Stores one `<prefix> *` pattern in the user `.tellrc`.
  *
- * The file keeps INI shape: a `[permissions]` section with one
- * `<pattern> = allow` line. A stored pattern is never removed here.
- * An invalid pattern returns false and writes nothing.
+ * Grants never land in a project file (task_077 PERM-4): a cloned repo
+ * cannot pre-write or receive its own permissions. The file keeps INI
+ * shape: a `[permissions]` section with one `<pattern> = allow` line. A
+ * stored pattern is never removed here. An invalid pattern returns false
+ * and writes nothing.
  *
- * @param cwd - Working directory owning the project `.tellrc`.
+ * @param home - Home directory owning the user `.tellrc`.
  * @param pattern - Stored `<prefix> *` pattern.
  * @returns True when the pattern is stored (or already present).
  */
-export function append_always_pattern(cwd: string, pattern: string): boolean {
+export function append_always_pattern(home: string, pattern: string): boolean {
   if (!is_valid_always_pattern(pattern)) {
     return false;
   }
-  const file = path.join(path.resolve(cwd || process.cwd()), '.tellrc');
+  const file = path.join(path.resolve(home || os.homedir()), '.tellrc');
   let text = '';
   try {
     text = fs.readFileSync(file, 'utf8');

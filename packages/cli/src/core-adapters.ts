@@ -46,7 +46,7 @@ export type CliExecInput = {
   auto?: boolean | undefined;
   /** True when `--require-approval` is present (high asks). */
   approve_high?: boolean | undefined;
-  /** Stored `<prefix> *` patterns from the project `.tellrc` (ask only). */
+  /** Stored `<prefix> *` patterns from the user `.tellrc` (ask only). */
   always?: readonly string[] | undefined;
   /**
    * Cause reporter for a failed prompt (the CLI analog of the core park
@@ -204,8 +204,9 @@ export function resolve_cli_exec_input(flags: {
  * The core `decide_permission` owns the class and the effect; this port only
  * realizes it. `allow` runs without asking. `deny` and `block` stop without
  * asking. `ask` checks the stored `always` list first, then follows the
- * callback. An `always` answer stores `<prefix> *` and runs once. A decline
- * is `skipped`. An ask with no TTY is `denied`: a missing channel fails
+ * callback. An `always` answer stores `<prefix> *` and runs once. On the
+ * escalation path `always` runs once and stores nothing (task_077 APPR-4).
+ * A decline is `skipped`. An ask with no TTY is `denied`: a missing channel fails
  * closed, as DSH does with an unavailable answerer. The host never decides
  * the class again. A stored pattern never grants `deny` or `block`.
  * A `high` denial with a model justification escalates once per script:
@@ -282,7 +283,16 @@ export function create_cli_approval(
     } else {
       const stored = input.always ?? [];
       for (const pattern of stored) {
-        if (matches_always_pattern(request.script, pattern)) {
+        // The grant binds argv and class (task_077): the scoped verdict class
+        // must not exceed the class of the stored prefix.
+        if (
+          matches_always_pattern(request.script, pattern, {
+            cwd: cwd ?? process.cwd(),
+            script_class: verdict.class,
+            ...(input.root !== undefined ? { root: input.root } : {}),
+            resolve_path_token,
+          })
+        ) {
           return 'approved';
         }
       }

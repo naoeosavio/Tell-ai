@@ -749,7 +749,7 @@ describe('Phase 3 always memory in the approval port', () => {
       undefined,
       true,
     );
-    assert.strictEqual(await supervised({ script: 'git push --force origin main' }), 'approved');
+    assert.strictEqual(await supervised({ script: 'git push origin main' }), 'approved');
   });
 
   it('asks again when the prefix differs (no cross-grant)', async () => {
@@ -801,6 +801,49 @@ describe('Phase 3 always memory in the approval port', () => {
     assert.deepStrictEqual(bare_stored, []);
   });
 
+  it('re-asks when the script class exceeds the grant class (task_077 PERM-5)', async () => {
+    let asked = 0;
+    const confirm = async () => {
+      asked += 1;
+      return false;
+    };
+    // Same argv prefix, higher class: `git push *` grants medium, `--force` is high.
+    const approval = adapters.create_cli_approval(
+      { enabled: true, auto: true, approve_high: true, always: ['git push *'] },
+      confirm,
+      undefined,
+      true,
+    );
+    assert.strictEqual(await approval({ script: 'git push --force origin main' }), 'skipped');
+    assert.strictEqual(asked, 1);
+    // Scope makes the class: `cp a *` inside the cwd is medium, outside is high.
+    // Not os.tmpdir(): the classifier counts /tmp as inside scratch space.
+    const base = fs.mkdtempSync(path.join(os.homedir(), 'tell77-cp-'));
+    try {
+      const cwd = path.join(base, 'proj');
+      const outside = path.join(base, 'outside', 'file');
+      fs.mkdirSync(cwd, { recursive: true });
+      const scoped = adapters.create_cli_approval(
+        { enabled: true, auto: true, approve_high: true, always: ['cp a *'] },
+        confirm,
+        cwd,
+        true,
+      );
+      assert.strictEqual(await scoped({ script: 'cp a b' }), 'approved');
+      assert.strictEqual(asked, 1, 'the inside copy needs no prompt');
+      assert.strictEqual(await scoped({ script: `cp a ${outside}` }), 'skipped');
+      assert.strictEqual(asked, 2, 'the outside copy re-asks (high exceeds the medium grant)');
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('never prints an unstored always verdict (Tell.ts, task_077 APPR-4)', () => {
+    const tell = fs.readFileSync('packages/cli/src/Tell.ts', 'utf8');
+    assert.ok(tell.includes('derive_always_prefix(script)'), 'the verdict checks storeability');
+    assert.ok(tell.includes('--trust-project'), 'trust is an explicit flag only');
+  });
+
   it('maps once to approved and reject to skipped (boolean compat)', async () => {
     const once = adapters.create_cli_approval({ enabled: true }, async () => 'once', undefined, true);
     assert.strictEqual(await once({ script: 'echo hi' }), 'approved');
@@ -813,7 +856,7 @@ describe('Phase 3 always memory in the approval port', () => {
   it('asks the prompt text for once/always/reject (Tell.ts)', () => {
     const tell = fs.readFileSync('packages/cli/src/Tell.ts', 'utf8');
     assert.ok(tell.includes('[o]nce / [a]lways / [N]o'), 'prompt names the three answers');
-    assert.ok(tell.includes("append_always_pattern"), 'always stores in the project .tellrc');
+    assert.ok(tell.includes("append_always_pattern"), 'always stores in the user .tellrc');
     assert.ok(tell.includes('child_approval'), 'a child never inherits an always grant');
   });
 });

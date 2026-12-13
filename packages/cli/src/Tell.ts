@@ -11,6 +11,7 @@ import {
   build_project_context,
   chain_limit_notice,
   classify_script,
+  derive_always_prefix,
   discard_unused_task,
   collect_exec_secrets,
   collect_sensitive_file_secrets,
@@ -114,6 +115,7 @@ import { expand_mentions } from './mentions';
 import {
   compose_system_prompt,
   append_always_pattern,
+  trust_project,
   load_tellrc,
   resolve_model_input,
   resolve_tellrc,
@@ -208,6 +210,7 @@ type CliOptions = {
   cwd?: string;
   models?: boolean;
   requireApproval?: boolean;
+  trustProject?: boolean;
   profile?: string;
   system?: string;
   systemFile?: string;
@@ -908,7 +911,11 @@ async function confirm_command(script: string, justification?: string, redact?: 
       rl.close();
       // The answer leaves the cursor on the question line: end it and keep a
       // persistent record, or the next write erases the script from the screen.
-      const verdict = value === 'always' ? '✓ always' : value ? '✓ approved (once)' : '✗ denied';
+      // An escalation stores nothing by construction, and an unstoreable
+      // script stores nothing either: both verdicts say once (task_077 APPR-4).
+      const is_escalation = justification !== undefined && justification.trim() !== '';
+      const will_store = value === 'always' && !is_escalation && derive_always_prefix(script) !== null;
+      const verdict = will_store ? '✓ always' : value ? '✓ approved (once)' : '✗ denied';
       process.stderr.write(`\n${verdict}\n`);
       resolve(value);
     };
@@ -1043,6 +1050,7 @@ function build_program(argv: string[]): Command {
     .option('--models', 'list the models the custom endpoint exposes (CUSTOM_BASE_URL)')
     .option('-y, --yes', 'execute requested commands without confirmation')
     .option('--require-approval', 'with -y: safe commands run directly, high-risk ones still ask for confirmation')
+    .option('--trust-project', 'trust this project .tellrc permissions (records ~/.tell/trust.json)')
     .option('--chain', 'continue after command output until the assistant gives a final answer')
     .option('--stream', 'stream the response as it is generated')
     .option('--think', 'show the model reasoning on stderr (works with and without --stream)')
@@ -1271,8 +1279,8 @@ async function run_response_loop(
     undefined,
     undefined,
     (pattern) => {
-      if (!append_always_pattern(process.cwd(), pattern)) {
-        process.stderr.write(`\x1b[33mWarning: cannot store ${pattern} in .tellrc\x1b[0m\n`);
+      if (!append_always_pattern(os.homedir(), pattern)) {
+        process.stderr.write(`\x1b[33mWarning: cannot store ${pattern} in ~/.tellrc; approved once only\x1b[0m\n`);
       } else {
         // Stored: future asks with the same prefix run without a prompt.
       }
@@ -2187,6 +2195,17 @@ async function main() {
   // (`TELL_MODEL`) and tellrc files > host default (`g`). The positional
   // alias beats env/tellrc (`parse_args` drops a positional model spec only
   // when `-m` is present); aliases resolve without mutating MODELS.
+  // Trust is an explicit flag, never inferred (task_077 PERM-4): record it
+  // before any tellrc read so this invocation already applies the grants.
+  if (opts.trustProject === true) {
+    if (!trust_project(process.cwd(), os.homedir())) {
+      process.stderr.write('\x1b[33mWarning: cannot record project trust in ~/.tell/trust.json\x1b[0m\n');
+    } else {
+      // Recorded: project permissions apply from this run on.
+    }
+  } else {
+    // No flag: an untrusted project keeps inert permissions.
+  }
   // Quiet unless this is a web launch (run_tell re-resolves and prints).
   const early_tellrc = resolve_invocation_tellrc(opts, process.cwd(), !opts.web);
   let early_limits: RuntimeLimits;
