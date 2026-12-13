@@ -272,9 +272,13 @@ export type TellRuntimeOptions = {
   callbacks?: RuntimeCallbacks;
   env?: Record<string, string>;
   timeout_ms?: number;
-  /** Delivered output cap in bytes (`truncate_output` after redaction; default 200 Ki). */
+  /**
+   * Delivered output cap in bytes (`truncate_output` after redaction; default 200 Ki).
+   * Legacy fallback: a caller that passes only this field (the pre-task_076
+   * single-cap contract) also caps executor collection at the same value.
+   */
   max_output_bytes?: number;
-  /** Internal executor buffer cap forwarded per call (default 32 Mi). */
+  /** Internal executor buffer cap forwarded per call (default 32 Mi; wins over the legacy fallback above). */
   max_buffer_bytes?: number;
   /** Stored-context cap in chars applied on load via `truncate_context` (unset keeps the stored text). */
   context_max_chars?: number;
@@ -788,8 +792,9 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
         ...(token !== undefined ? { cancellation: token } : {}),
         ...(options.env !== undefined ? { env: options.env } : {}),
         // Executor port cap = internal buffer collection (exec kills past
-        // it); the delivered cap below is a different number.
-        max_output_bytes: options.max_buffer_bytes ?? DEFAULT_MAX_BUFFER_BYTES,
+        // it); the delivered cap below is a different number. A legacy
+        // caller with only `max_output_bytes` keeps its collection cap.
+        max_output_bytes: options.max_buffer_bytes ?? options.max_output_bytes ?? DEFAULT_MAX_BUFFER_BYTES,
       });
     } catch (error) {
       const message_text = error instanceof Error ? error.message : String(error);

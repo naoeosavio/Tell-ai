@@ -28,6 +28,7 @@ import type {
 import { DEFAULT_STORAGE_KEY, MemoryStorageAdapter } from './runtime-api';
 import {
   DEFAULT_EXEC_TIMEOUT_MS,
+  DEFAULT_MAX_BUFFER_BYTES,
   DELEGATION_BRIEFING_MAX_CHARS,
   DELEGATION_CONTEXT_MAX_CHARS,
   DELEGATION_MAX_ROUNDS,
@@ -937,10 +938,11 @@ export function create_delegation_runner(options: DelegationRunnerOptions): Dele
       ...(child_callbacks !== undefined ? { callbacks: child_callbacks } : {}),
       redact,
       max_rounds: child_rounds,
-      // Delivered cap for the child (CTX-1): truncates at the runtime
-      // boundary with the marker. The collection cap is the host buffer.
+      // Both caps explicit (CTX-1, migrated off the legacy single-field
+      // shape): delivered truncates at the runtime boundary with the
+      // marker; collection is the host buffer, else the core default.
       max_output_bytes: DELEGATION_OUTPUT_MAX_BYTES,
-      ...(options.max_buffer_bytes !== undefined ? { max_buffer_bytes: options.max_buffer_bytes } : {}),
+      max_buffer_bytes: options.max_buffer_bytes ?? DEFAULT_MAX_BUFFER_BYTES,
       context_max_chars: DELEGATION_CONTEXT_MAX_CHARS,
       // A denied child command ends the child run:
       // denied and skipped both stop, the child reports BLOCKED.

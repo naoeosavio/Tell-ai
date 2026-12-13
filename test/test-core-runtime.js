@@ -203,6 +203,38 @@ describe('core primitive loop', () => {
     }
   });
 
+  it('task 076 compat: a legacy caller with only max_output_bytes keeps its collection cap', async () => {
+    const model = script_model(['<RUN>\nbig\n</RUN>', 'done']);
+    const executor = sequence_executor([{ stdout: 'x'.repeat(5000), stderr: '', exit_code: 0 }]);
+    const runtime = core.create_core_runtime({
+      config: core_config(),
+      model,
+      executor: (options) => executor.run(options),
+      approval: async () => 'approved',
+      // Pre-task_076 single-field contract: this value meant the buffer cap.
+      max_output_bytes: 777,
+    });
+    const result = await runtime.run('hi');
+    assert.strictEqual(executor.seen()[0].max_output_bytes, 777, 'legacy collection cap preserved');
+    assert.ok(Buffer.byteLength(result.commands[0].output, 'utf8') <= 777, 'delivered output capped too');
+    assert.ok(result.commands[0].output.includes(core.OUTPUT_TRUNCATE_MARKER_PREFIX));
+
+    const seen = [];
+    const direct = core.createTellRuntime({
+      model: script_model(['<RUN>\nbig\n</RUN>', 'done']),
+      exec: true,
+      executor: async (options) => {
+        seen.push(options);
+        return { stdout: 'y'.repeat(5000), stderr: '', exit_code: 0 };
+      },
+      approval: async () => 'approved',
+      max_output_bytes: 555,
+    });
+    const direct_result = await direct.run('hi');
+    assert.strictEqual(seen[0].max_output_bytes, 555, 'direct runtime keeps the legacy collection cap');
+    assert.ok(Buffer.byteLength(direct_result.commands[0].output, 'utf8') <= 555);
+  });
+
   it('task 076 CTX-1: an executor error is delivered capped like returned output', async () => {
     const events = [];
     const runtime = core.create_core_runtime({

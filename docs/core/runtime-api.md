@@ -113,6 +113,12 @@ Two caps bound one command. Do not mix the two caps.
 The runtime reads both values from `runtime-limits.ts`. A host passes
 the resolved limits. No host restates a number.
 
+A legacy caller can pass `max_output_bytes` only. Before task 076,
+that field meant the buffer cap. The runtime keeps the old meaning
+for that case: the same value caps collection and delivery. A caller
+that passes `max_buffer_bytes` too gets two independent caps. New
+callers pass both fields.
+
 The stored context has its own cap. Set `context_max_chars` on the
 runtime. The runtime cuts the stored text on load with
 `truncate_context`. The cut keeps whole newest turns. The marker

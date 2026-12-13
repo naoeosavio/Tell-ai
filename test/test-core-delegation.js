@@ -448,6 +448,21 @@ describe('delegation runner', () => {
     assert.strictEqual(seen[0].max_output_bytes, 12345, 'host buffer cap reaches the child executor');
   });
 
+  it('task 076: without a host buffer the child collection cap is the core default, not the delivered cap', async () => {
+    const seen = [];
+    const runner = core.create_delegation_runner({
+      model: scripted_model(['<RUN>\ncat f\n</RUN>', 'done']),
+      executor: async (options) => {
+        seen.push(options);
+        return { stdout: 'child-out', stderr: '', exit_code: 0 };
+      },
+      approval: async () => 'approved',
+      exec_enabled: true,
+    });
+    await run_outcome(runner, { kind: 'build', objective: 'read f' });
+    assert.strictEqual(seen[0].max_output_bytes, core.DEFAULT_MAX_BUFFER_BYTES);
+  });
+
   it('redacts before the target and accepts a short summary', async () => {
     const secret = 'sk-super-secret-value-123';
     const redact = core.create_secret_redactor([secret]);

@@ -58,9 +58,13 @@ export type CoreRuntimeInput = {
   max_rounds?: number;
   /** Whether a denied command feeds back to the model instead of ending the loop. */
   retry_denied?: boolean;
-  /** Delivered per-command output cap in bytes (defaults to `DEFAULT_OUTPUT_MAX_BYTES`). */
+  /**
+   * Delivered per-command output cap in bytes (defaults to `DEFAULT_OUTPUT_MAX_BYTES`).
+   * Legacy fallback: a caller that passes only this field (the pre-task_076
+   * single-cap contract) also caps executor collection at the same value.
+   */
   max_output_bytes?: number;
-  /** Internal executor buffer cap in bytes (defaults to `CORE_MAX_OUTPUT_BYTES`). */
+  /** Internal executor buffer cap in bytes (defaults to `CORE_MAX_OUTPUT_BYTES`; wins over the legacy fallback). */
   max_buffer_bytes?: number;
   /** Stored-context cap in chars applied on load via `truncate_context`. */
   context_max_chars?: number;
@@ -111,7 +115,7 @@ export function create_core_runtime(input: CoreRuntimeInput): CoreRuntime {
     ...(input.max_delegations !== undefined ? { max_delegations: input.max_delegations } : {}),
     timeout_ms: input.config.exec_timeout_ms,
     max_output_bytes: input.max_output_bytes ?? DEFAULT_OUTPUT_MAX_BYTES,
-    max_buffer_bytes: input.max_buffer_bytes ?? CORE_MAX_OUTPUT_BYTES,
+    max_buffer_bytes: input.max_buffer_bytes ?? input.max_output_bytes ?? CORE_MAX_OUTPUT_BYTES,
     ...(input.context_max_chars !== undefined ? { context_max_chars: input.context_max_chars } : {}),
   };
   const loop_options: CoreLoopOptions = {
