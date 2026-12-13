@@ -3557,32 +3557,38 @@ export function classify_script(
 /** Token charset for an `always` prefix (no shell syntax). */
 const ALWAYS_TOKEN_PATTERN = /^[A-Za-z0-9_./:@+=-]+$/;
 
+/** Package runners whose third word names the script (`npm run build`). */
+const RUN_PROGRAMS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
+
 /**
  * Tests one stored `<prefix> *` pattern for shape only.
  *
- * The shape is two safe tokens plus ` *`. A bare tool name never passes.
- * The match check lives in `matches_always_pattern`.
+ * The shape is two or more safe tokens plus ` *`. A bare tool name never
+ * passes. The match check lives in `matches_always_pattern`.
  *
  * @param pattern - Raw pattern text.
  * @returns True when the shape is valid.
  */
 export function is_valid_always_pattern(pattern: string): boolean {
   const parts = pattern.trim().split(/\s+/);
-  if (parts.length !== 3 || parts[2] !== '*') {
+  if (parts.length < 3 || parts[parts.length - 1] !== '*') {
     return false;
   } else {
-    return ALWAYS_TOKEN_PATTERN.test(parts[0] ?? '') && ALWAYS_TOKEN_PATTERN.test(parts[1] ?? '');
+    return parts.slice(0, -1).every((token) => ALWAYS_TOKEN_PATTERN.test(token));
   }
 }
 
 /**
  * Derives the stored `always` prefix for one script.
  *
- * The prefix is the command plus its subcommand (`npm ls`), or the first
- * two tokens for an unknown command. The stored form adds ` *`
- * (`npm ls *`). A bare tool name never yields a prefix. A compound script,
- * a substitution, a redirect, or a prefix with shell syntax yields null.
- * The class does not matter here: the approval port never grants `deny`.
+ * The prefix binds the real argv head: the command plus its subcommand
+ * (`npm ls`), the script name for a package runner (`npm run build`), or
+ * every word through the real `git` subcommand (`git -C repo status`).
+ * An unknown command stores its first two tokens. The stored form adds
+ * ` *` (`npm run build *`). A bare tool name never yields a prefix. A
+ * compound script, a substitution, a redirect, or a prefix with shell
+ * syntax yields null. The class does not matter here: the approval port
+ * never grants `deny`; the class bound lives in `matches_always_pattern`.
  *
  * @param script - Command script to derive from.
  * @returns The `<prefix> *` pattern, or null when it cannot be stored.
@@ -3609,33 +3615,78 @@ export function derive_always_prefix(script: string): string | null {
     return null;
   }
   const first = words[0] ?? '';
-  const second = words[1] ?? '';
-  if (!ALWAYS_TOKEN_PATTERN.test(first) || !ALWAYS_TOKEN_PATTERN.test(second)) {
+  const program = first.split('/').pop() ?? '';
+  let prefix_count = 2;
+  if (program === 'git') {
+    const sub_index = git_subcommand_index(words);
+    if (sub_index < 1) {
+      return null;
+    } else {
+      prefix_count = sub_index + 1;
+    }
+  } else if (RUN_PROGRAMS.has(program) && words[1] === 'run') {
+    // `npm run` with no script name binds nothing safe.
+    const script_word = words[2];
+    if (typeof script_word !== 'string' || script_word.startsWith('-')) {
+      return null;
+    } else {
+      prefix_count = 3;
+    }
+  } else if (RUN_PROGRAMS.has(program)) {
+    // Global flags can precede `run` (`npm --prefix app run build`): bind
+    // every word through the script name after the first real `run`.
+    let run_bound = false;
+    for (let index = 2; index < words.length - 1; index += 1) {
+      const after_run = words[index + 1] ?? '';
+      if (words[index] === 'run' && after_run !== '' && !after_run.startsWith('-')) {
+        prefix_count = index + 2;
+        run_bound = true;
+        break;
+      } else {
+        // Not the bound `run <script>` pair — keep scanning.
+      }
+    }
+    if (!run_bound) {
+      // No bound run pair: the plain two-token head applies.
+    }
+  } else {
+    // Unknown or plain command: the first two tokens are the bound head.
+  }
+  const prefix = words.slice(0, prefix_count);
+  if (!prefix.every((token) => ALWAYS_TOKEN_PATTERN.test(token))) {
     return null;
   } else {
-    return `${first} ${second} *`;
+    return `${prefix.join(' ')} *`;
   }
 }
 
 /**
  * Tests one stored `<prefix> *` pattern against one script.
  *
- * A stored pattern matches only when the script starts with the same two
- * tokens and carries at least one more token. The bare prefix never
+ * A stored pattern matches only when the script argv starts with every
+ * prefix token and carries at least one more token. The bare prefix never
  * matches. A compound script, a substitution, or a redirect never matches.
+ * The class also binds: the script class must not exceed the class of the
+ * prefix itself, so a medium grant never covers a high script. A host that
+ * already graded the script passes `script_class` (the scoped verdict);
+ * otherwise options classify both sides without a scope resolver.
  *
  * @param script - Command script to test.
  * @param pattern - Stored `<prefix> *` pattern.
- * @returns True when the script matches the pattern.
+ * @param options - Classify options plus an optional pre-graded script class.
+ * @returns True when the script matches the pattern and its class bound.
  */
-export function matches_always_pattern(script: string, pattern: string): boolean {
+export function matches_always_pattern(
+  script: string,
+  pattern: string,
+  options?: ClassifyPermissionOptions & { script_class?: PermissionClass | undefined },
+): boolean {
   const split_pattern = pattern.trim().split(/\s+/);
-  if (split_pattern.length !== 3 || split_pattern[2] !== '*') {
+  if (split_pattern.length < 3 || split_pattern[split_pattern.length - 1] !== '*') {
     return false;
   }
-  const prefix_first = split_pattern[0] ?? '';
-  const prefix_second = split_pattern[1] ?? '';
-  if (!ALWAYS_TOKEN_PATTERN.test(prefix_first) || !ALWAYS_TOKEN_PATTERN.test(prefix_second)) {
+  const prefix = split_pattern.slice(0, -1);
+  if (!prefix.every((token) => ALWAYS_TOKEN_PATTERN.test(token))) {
     return false;
   }
   const split = split_statements(script);
@@ -3655,10 +3706,18 @@ export function matches_always_pattern(script: string, pattern: string): boolean
   }
   const tail = launcher_tail(sub.outer) ?? sub.outer;
   const words = statement_words(tail);
-  if (words.length < 3) {
+  if (words.length < prefix.length + 1) {
+    return false;
+  }
+  if (!prefix.every((token, index) => words[index] === token)) {
+    return false;
+  }
+  const script_class = options?.script_class ?? classify_script(script, options).class;
+  if (script_class === 'forbidden') {
     return false;
   } else {
-    return words[0] === prefix_first && words[1] === prefix_second;
+    const grant_class = classify_script(prefix.join(' '), options).class;
+    return CLASS_RANK[script_class] <= CLASS_RANK[grant_class];
   }
 }
 

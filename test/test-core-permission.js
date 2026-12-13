@@ -744,7 +744,7 @@ describe('Phase 3 always prefix (derive)', () => {
     assert.strictEqual(core.derive_always_prefix('npm ls'), 'npm ls *');
     assert.strictEqual(core.derive_always_prefix('npm ls -la'), 'npm ls *');
     assert.strictEqual(core.derive_always_prefix('git status'), 'git status *');
-    assert.strictEqual(core.derive_always_prefix('npm run build'), 'npm run *');
+    assert.strictEqual(core.derive_always_prefix('npm run build'), 'npm run build *');
     assert.strictEqual(core.derive_always_prefix('./scripts/deploy.sh --prod'), './scripts/deploy.sh --prod *');
   });
 
@@ -799,8 +799,49 @@ describe('Phase 3 always match', () => {
     assert.strictEqual(core.matches_always_pattern('echo $(date)', 'echo hi *'), false);
   });
 
+  it('binds run scripts to the script name (task_077 PERM-5)', () => {
+    assert.strictEqual(core.derive_always_prefix('npm run build --watch'), 'npm run build *');
+    assert.strictEqual(core.derive_always_prefix('pnpm run test'), 'pnpm run test *');
+    assert.strictEqual(core.matches_always_pattern('npm run build --watch', 'npm run build *'), true);
+    assert.strictEqual(core.matches_always_pattern('npm run publish', 'npm run build *'), false);
+    assert.strictEqual(core.matches_always_pattern('npm run build', 'npm run build *'), false);
+    assert.strictEqual(core.matches_always_pattern('env FOO=bar npm run build --watch', 'npm run build *'), true);
+    // Global flags before `run` still bind the script name (task_077 discovery).
+    assert.strictEqual(core.derive_always_prefix('npm --prefix app run build'), 'npm --prefix app run build *');
+    assert.strictEqual(core.derive_always_prefix('npm run'), null);
+    assert.strictEqual(
+      core.matches_always_pattern('npm --prefix app run publish', 'npm --prefix app run build *'),
+      false,
+    );
+  });
+
+  it('binds git global options to the real subcommand (task_077 PERM-5)', () => {
+    assert.strictEqual(core.derive_always_prefix('git -C repo status'), 'git -C repo status *');
+    assert.strictEqual(core.derive_always_prefix('git -C repo clean -fdx'), 'git -C repo clean *');
+    assert.strictEqual(core.derive_always_prefix('git -C repo'), null);
+    assert.strictEqual(core.matches_always_pattern('git -C repo status --short', 'git -C repo status *'), true);
+    assert.strictEqual(core.matches_always_pattern('git -C other status --short', 'git -C repo status *'), false);
+    assert.strictEqual(core.matches_always_pattern('git -C repo clean -fdx', 'git -C repo status *'), false);
+  });
+
+  it('never covers a higher class than the grant class (task_077 PERM-5)', () => {
+    // Grant prefix `git push` classifies medium; `--force` classifies high.
+    assert.strictEqual(core.matches_always_pattern('git push origin main', 'git push *'), true);
+    assert.strictEqual(core.matches_always_pattern('git push --force origin main', 'git push *'), false);
+    assert.strictEqual(core.matches_always_pattern('npm ls -la', 'npm ls *'), true);
+  });
+
+  it('accepts the bound three-token pattern shape only (task_077)', () => {
+    assert.strictEqual(core.is_valid_always_pattern('npm run build *'), true);
+    assert.strictEqual(core.is_valid_always_pattern('git -C repo status *'), true);
+    assert.strictEqual(core.is_valid_always_pattern('npm run * extra'), false);
+  });
+
   it('sees through launchers and rejects bad patterns', () => {
-    assert.strictEqual(core.matches_always_pattern('env FOO=bar npm ls -la', 'npm ls *'), true);
+    // The launcher argv resolves, but its class counts: `env` is medium and
+    // the `npm ls` grant is low, so the higher class re-asks (task_077).
+    assert.strictEqual(core.matches_always_pattern('env FOO=bar npm ls -la', 'npm ls *'), false);
+    assert.strictEqual(core.matches_always_pattern('env FOO=bar npm run build --watch', 'npm run build *'), true);
     assert.strictEqual(core.matches_always_pattern('npm ls -la', 'npm'), false);
     assert.strictEqual(core.matches_always_pattern('npm ls -la', 'npm ls'), false);
     assert.strictEqual(core.matches_always_pattern('npm ls -la', 'npm ls * extra'), false);
