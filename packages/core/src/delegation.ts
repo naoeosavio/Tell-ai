@@ -143,6 +143,8 @@ export type DelegationRunnerOptions = {
   exec_enabled?: boolean;
   /** Per-command timeout for the child. */
   timeout_ms?: number;
+  /** Internal executor buffer cap forwarded to the child (host-resolved; the delivered cap stays `DELEGATION_OUTPUT_MAX_BYTES`). */
+  max_buffer_bytes?: number;
   /** Structural cancellation token (aborts the child at round boundaries). */
   cancellation?: CancellationToken;
   /** Max delegations this runner serves (budget spent → `refused: 'budget'`). */
@@ -935,7 +937,11 @@ export function create_delegation_runner(options: DelegationRunnerOptions): Dele
       ...(child_callbacks !== undefined ? { callbacks: child_callbacks } : {}),
       redact,
       max_rounds: child_rounds,
+      // Delivered cap for the child (CTX-1): truncates at the runtime
+      // boundary with the marker. The collection cap is the host buffer.
       max_output_bytes: DELEGATION_OUTPUT_MAX_BYTES,
+      ...(options.max_buffer_bytes !== undefined ? { max_buffer_bytes: options.max_buffer_bytes } : {}),
+      context_max_chars: DELEGATION_CONTEXT_MAX_CHARS,
       // A denied child command ends the child run:
       // denied and skipped both stop, the child reports BLOCKED.
       retry_denied: true,

@@ -803,7 +803,10 @@ export function truncate_context(text: string, max_chars: number = DEFAULT_CONTE
         kept.unshift(turn);
         used += separator + turn.length;
       } else {
-        // Turn does not fit — older turns are dropped too.
+        // First turn that does not fit ends the selection (LIM-3): older
+        // turns stay dropped too, so a small old turn never replaces a
+        // newer one that failed to fit.
+        break;
       }
     }
   }

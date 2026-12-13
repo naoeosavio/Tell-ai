@@ -14,15 +14,23 @@ import {
   format_failed_command,
   strip_escalation_tags,
 } from './loop-feedback';
-import { DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_MAX_BUFFER_BYTES } from './runtime-limits';
+import {
+  DEFAULT_EXEC_TIMEOUT_MS,
+  DEFAULT_MAX_BUFFER_BYTES,
+  DEFAULT_OUTPUT_MAX_BYTES,
+  truncate_context,
+  truncate_output,
+} from './runtime-limits';
 
 // Default key for the single conversation slot kept through StoragePort.
 export const DEFAULT_STORAGE_KEY = 'tell-runtime';
 
-// The SDK only forwards timeout/buffer inside ExecutorOptions — enforcement
-// belongs to the injected executor (core owns exec). Both values come from the
-// single owner in `./runtime-limits`, never from a literal here.
-const DEFAULT_MAX_OUTPUT_BYTES = DEFAULT_MAX_BUFFER_BYTES;
+// Two different caps ride this contract (task 076, CTX-1) and never mix:
+// the internal buffer (`max_buffer_bytes`, default 32 Mi) bounds what the
+// executor collects, while the delivered cap (`max_output_bytes`, default
+// 200 Ki) bounds what reaches the model, the timeline and the storage.
+// Enforcement belongs to the injected executor (core owns exec); both
+// values come from the single owner in `./runtime-limits`.
 
 /**
  * Lifecycle of one requested command. Exactly the union the task contract
@@ -264,7 +272,12 @@ export type TellRuntimeOptions = {
   callbacks?: RuntimeCallbacks;
   env?: Record<string, string>;
   timeout_ms?: number;
+  /** Delivered output cap in bytes (`truncate_output` after redaction; default 200 Ki). */
   max_output_bytes?: number;
+  /** Internal executor buffer cap forwarded per call (default 32 Mi). */
+  max_buffer_bytes?: number;
+  /** Stored-context cap in chars applied on load via `truncate_context` (unset keeps the stored text). */
+  context_max_chars?: number;
   delegation?: DelegationRunner;
   /** Fixed delegation budget for this runtime (undefined means the runner decides). */
   max_delegations?: number | undefined;
@@ -469,7 +482,9 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
     throw new Error('createTellRuntime requires options.model');
   }
   const model = options.model;
-  const storage = options.storage ?? new MemoryStorageAdapter();
+  // Default storage honors the context cap so an in-flight chain stays
+  // bounded even when the host injects no storage of its own.
+  const storage = options.storage ?? new MemoryStorageAdapter(options.context_max_chars);
   const redact = options.redact ?? ((value: string): string => value);
   const exec_enabled = options.exec ?? false;
   const callbacks = options.callbacks ?? {};
@@ -482,14 +497,23 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
       // No load observer — storage is still read below.
     }
     const stored = await storage.load(DEFAULT_STORAGE_KEY);
+    let composed: string;
     if (options.context) {
       if (stored) {
-        return `${options.context}\n${stored}`;
+        composed = `${options.context}\n${stored}`;
       } else {
-        return options.context;
+        composed = options.context;
       }
     } else {
-      return stored;
+      composed = stored;
+    }
+    // In-flight cap (CTX-1): the stored context that re-enters the prompt
+    // is cut to whole newest turns with the explicit marker, so rounds
+    // never re-send an ever-growing history.
+    if (options.context_max_chars !== undefined) {
+      return truncate_context(composed, options.context_max_chars);
+    } else {
+      return composed;
     }
   }
 
@@ -763,11 +787,19 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
         timeout_ms: options.timeout_ms ?? DEFAULT_EXEC_TIMEOUT_MS,
         ...(token !== undefined ? { cancellation: token } : {}),
         ...(options.env !== undefined ? { env: options.env } : {}),
-        max_output_bytes: options.max_output_bytes ?? DEFAULT_MAX_OUTPUT_BYTES,
+        // Executor port cap = internal buffer collection (exec kills past
+        // it); the delivered cap below is a different number.
+        max_output_bytes: options.max_buffer_bytes ?? DEFAULT_MAX_BUFFER_BYTES,
       });
     } catch (error) {
       const message_text = error instanceof Error ? error.message : String(error);
-      const redacted_error = redact(message_text);
+      // Same delivered cap as a returned result (CTX-1): an executor error
+      // is command output too and must not bypass the boundary into the
+      // callback, the timeline or the next-round feedback.
+      const redacted_error = truncate_output(
+        redact(message_text),
+        options.max_output_bytes ?? DEFAULT_OUTPUT_MAX_BYTES,
+      );
       if (callbacks.onExecutorError !== undefined) {
         await callbacks.onExecutorError({ script: redact(script), error: redacted_error });
       } else {
@@ -800,8 +832,15 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
     // Single redaction boundary: raw stdout/stderr exist only above. From
     // here on, every sink (callbacks, logs, context, TellResult) sees the
     // redacted values; non-secret content is preserved by the injector.
+    // The delivered cap (CTX-1) cuts here, once, with the explicit
+    // `[output truncated at N bytes]` marker: callbacks, the timeline, the
+    // command record and the next-round feedback all inherit the same
+    // bounded text, so a 32 MiB collection never re-enters the prompt.
     const redacted_script = redact(script);
-    const output = combine_output(redact(result.stdout), redact(result.stderr));
+    const output = truncate_output(
+      combine_output(redact(result.stdout), redact(result.stderr)),
+      options.max_output_bytes ?? DEFAULT_OUTPUT_MAX_BYTES,
+    );
     const command_status: CommandStatus = result.exit_code === 0 ? 'executed' : 'failed';
     if (callbacks.onCommandOutput !== undefined) {
       await callbacks.onCommandOutput({ script: redacted_script, output, exit_code: result.exit_code });

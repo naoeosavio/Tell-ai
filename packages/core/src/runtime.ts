@@ -13,9 +13,15 @@ import type {
   TellRuntimeOptions,
 } from './runtime-api';
 import { createTellRuntime } from './runtime-api';
-import { DEFAULT_MAX_BUFFER_BYTES } from './runtime-limits';
+import { DEFAULT_MAX_BUFFER_BYTES, DEFAULT_OUTPUT_MAX_BYTES } from './runtime-limits';
 
-/** Default per-command internal buffer (owned by `./runtime-limits`). */
+/**
+ * Default per-command internal buffer (owned by `./runtime-limits`).
+ *
+ * Legacy name kept for compatibility: despite "output" in the name, this
+ * value is the executor collection cap (32 Mi), not the delivered cap.
+ * The delivered default is `DEFAULT_OUTPUT_MAX_BYTES` (200 Ki).
+ */
 export const CORE_MAX_OUTPUT_BYTES = DEFAULT_MAX_BUFFER_BYTES;
 
 /** Input for `create_core_runtime`: resolved config plus injected ports. */
@@ -52,8 +58,12 @@ export type CoreRuntimeInput = {
   max_rounds?: number;
   /** Whether a denied command feeds back to the model instead of ending the loop. */
   retry_denied?: boolean;
-  /** Internal per-command output cap in bytes (defaults to `CORE_MAX_OUTPUT_BYTES`). */
+  /** Delivered per-command output cap in bytes (defaults to `DEFAULT_OUTPUT_MAX_BYTES`). */
   max_output_bytes?: number;
+  /** Internal executor buffer cap in bytes (defaults to `CORE_MAX_OUTPUT_BYTES`). */
+  max_buffer_bytes?: number;
+  /** Stored-context cap in chars applied on load via `truncate_context`. */
+  context_max_chars?: number;
   /** Delegation runner (absent means tags stay inert text; child passes none). */
   delegation?: TellRuntimeOptions['delegation'];
   /**
@@ -100,7 +110,9 @@ export function create_core_runtime(input: CoreRuntimeInput): CoreRuntime {
     ...(input.delegation !== undefined ? { delegation: input.delegation } : {}),
     ...(input.max_delegations !== undefined ? { max_delegations: input.max_delegations } : {}),
     timeout_ms: input.config.exec_timeout_ms,
-    max_output_bytes: input.max_output_bytes ?? CORE_MAX_OUTPUT_BYTES,
+    max_output_bytes: input.max_output_bytes ?? DEFAULT_OUTPUT_MAX_BYTES,
+    max_buffer_bytes: input.max_buffer_bytes ?? CORE_MAX_OUTPUT_BYTES,
+    ...(input.context_max_chars !== undefined ? { context_max_chars: input.context_max_chars } : {}),
   };
   const loop_options: CoreLoopOptions = {
     runtime_options: base_options,
