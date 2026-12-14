@@ -100,12 +100,16 @@ Consequences, all covered by tests:
 The prompt shows three answers. The answers are `once`, `always`, and `reject`.
 
 * `once` runs the current command. It stores nothing.
-* `always` runs the current command. It stores `<prefix> *` in the project `.tellrc` under `[permissions]`.
+* `always` runs the current command. It stores `<prefix> *` in the user file `~/.tellrc` under `[permissions]`. It never stores in a project `.tellrc`.
 * `reject` stops the command. It stores nothing.
 
-The prefix is the command plus its subcommand. `npm ls` stores `npm ls *`. An unknown command stores its first two tokens. A bare name stores nothing. A compound script stores nothing. A substitution stores nothing. A redirect stores nothing.
+The prefix binds the argv head of the real command. `npm ls` stores `npm ls *`. `npm run build` stores `npm run build *`. `git -C repo status` stores `git -C repo status *`. An unknown command stores its first two tokens. A bare name stores nothing. A compound script stores nothing. A substitution stores nothing. A redirect stores nothing.
 
-A stored pattern matches only with more args. `npm ls *` matches `npm ls -la`. It does not match `npm ls`. It does not match `npm install evil`.
+A stored pattern matches only with more args, and only when every prefix token is equal. `npm ls *` matches `npm ls -la`. It does not match `npm ls`. It does not match `npm install evil`. `npm run build *` does not match `npm run publish`.
+
+A grant also binds the class. The script class must not exceed the class of the prefix. `git push *` is a medium grant. It covers `git push origin main`. It does not cover the high script `git push --force origin main`. In that case the prompt asks again. A launcher class counts too: `env` is medium, so an env-wrapped low command re-asks against a low grant.
+
+Project file permissions have no effect without explicit trust. The trust record is `~/.tell/trust.json`. Only the flag `--trust-project` writes the record. With no trust, Tell reads the project file, ignores its `[permissions]` data, and prints a warning. See [tellrc.md](tellrc.md) § Permissions and project trust.
 
 A stored pattern never grants `deny` or `block`. A forbidden script never stores. A child never inherits a stored grant. The output redactor still masks secret values.
 
@@ -119,7 +123,7 @@ The denial of a `high` command carries the hint. The denial of a `forbidden` com
 
 One escalation runs per command. The first request with a justification prompts the human. A second request for the same command denies at once. A request with no TTY denies at once.
 
-An escalation answer of `always` runs once. It stores nothing. A decline stops the command. It stores nothing.
+An escalation answer of `always` runs once. It stores nothing. The verdict line says `approved (once)`, never `always`. The same rule applies when no prefix can be stored. A decline stops the command. It stores nothing.
 
 The timeline records two lines. The first line is `Escalation requested:` with the justification. The second line is the decision (`Executed command:`, `Command denied:`, `Skipped by user:`).
 
@@ -187,6 +191,7 @@ A denied family never consults the host. An allowed family still needs the host 
 | `@path` expansion, outside-cwd denial, poisoned-file inertness | `test-tell-mentions.js: TESTS` (22 cases) |
 | Incremental-save no-duplication | `test_incremental_context_saves_do_not_duplicate_turns_on_chain` |
 | `always` stores prefix, matches with args, never bare | `test-core-permission.js` (Phase 3), `test-tell-tellrc.js` (permissions) |
+| Grant binds argv head and class; project grants need trust; grants land in the user file (task_077) | `test-core-permission.js` (task_077 bound argv/class), `test-tell-tellrc.js` (trust, user-file storage), `test-cli-core-adapters.js` (class re-ask, honest verdict) |
 | Stored grant runs, deny never grants, child isolated | `test-cli-core-adapters.js` (Phase 3) |
 | Escalation once for high, never for forbidden, audit pair | `test-core-escalation.js` (Phase 6: 24 tests) |
 | Child family table, scope, broad, prompt, port, runner | `test-core-delegation-profile.js` (Phase 5: 28 tests) |

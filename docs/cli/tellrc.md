@@ -50,9 +50,23 @@ The exception is deny data: `deny_commands` is **union-only** (monotonic). Entri
 
 Env layer (scalars only, never secrets): `TELL_MODEL`, `TELL_SYSTEM`, `TELL_SYSTEM_FILE`, `TELL_TEMPERATURE`, `TELL_PROFILE`. CLI flags `--profile` / `--system` / `--system-file` / `--temperature` sit on top.
 
+## Permissions and project trust (`[permissions]`, task_077)
+
+A `[permissions]` line grants one bound prefix: `<prefix> * = allow`. The user file and the project file use the same form, but the files have different trust.
+
+Permissions in the user file `~/.tellrc` always apply. Permissions in a project file `<cwd>/.tellrc` apply only when the user trusts the project. Trust is necessary because a cloned repository controls its project file. A malicious project file must not pre-approve commands.
+
+The trust record is `~/.tell/trust.json`. The file mode is `0600`. The record key is the canonical project path. Tell never infers trust from the current directory. No environment variable gives trust. Only the explicit flag `--trust-project` records trust, and the record is written before the project file is read.
+
+With no trust, Tell still reads the project file. Tell ignores only the `[permissions]` data. Tell prints a visible warning that names the missing trust. All other project data still applies: model, profiles, limits, aliases and the union-only deny lists. Deny data needs no trust because deny data only restricts.
+
+With trust, project permissions apply as before. Existing project grants stay in the project file. The grants have no effect until the user gives trust. No migration step deletes them.
+
+An `always` answer never writes to the project file. The grant goes to the user file `~/.tellrc` under `[permissions]`. A stored grant binds the argv head and the class. `npm run build` stores `npm run build *`, not `npm run *`. `git -C repo status` stores `git -C repo status *`. A grant covers no script class above the class of its prefix, so a medium grant never covers a high script. The prompt asks again in that case. See [security.md](security.md) § Approval memory.
+
 ## INI grammar (`parse_tellrc`)
 
-`key = value` lines; whole-line `#` / `;` comments; sections `[aliases]`, `[profiles.<name>]` (any valid name, plus an aliases subsection `profiles.<name>.aliases`), `[policy]`, `[limits]`. Inline `#` / `;` stays in values. Unknown sections/keys and lines without `=` produce a yellow stderr warning (no secrets in warnings) and are skipped. A repeated scalar keeps the last assignment; repeated deny entries accumulate. A NUL byte anywhere rejects the parse.
+`key = value` lines; whole-line `#` / `;` comments; sections `[aliases]`, `[profiles.<name>]` (any valid name, plus an aliases subsection `profiles.<name>.aliases`), `[policy]`, `[permissions]`, `[limits]`. Inline `#` / `;` stays in values. Unknown sections/keys and lines without `=` produce a yellow stderr warning (no secrets in warnings) and are skipped. A repeated scalar keeps the last assignment; repeated deny entries accumulate. A NUL byte anywhere rejects the parse.
 
 Top level accepts `model`, `system`, `system-file` (`system_file`), `temperature`, `profile`. `[policy]` accepts `deny_commands` / `denycommands` / `deny` (comma-separated). `[limits]` and profile bodies accept the seven keys validated by the runtime-limits owner: `max_chain_steps`, `max_buffer_bytes`, `context_chars`, `stdin_timeout_ms`, `stdin_max_bytes`, `exec_timeout_ms`, `output_max_bytes`. Profile bodies additionally accept `prompt`, `style`, `model`, `temperature`, `system`, `system-file`, deny keys, and carry their own aliases via the `profiles.<name>.aliases` subsection. Files over 256 KB (`TELLRC_MAX_BYTES`) are ignored with a warning.
 
@@ -102,7 +116,7 @@ The Web never reads `.tellrc` directly — the CLI resolves and forwards only no
 
 ## Tests
 
-`test/test-tell-tellrc.js` (28 tests, `test:tellrc` — offline, no secrets, part of the `test`/`ci` aggregate since 2026-10-10): missing file, comments, duplicates, unknown section, `#`/`;` preservation, tilde, NUL, 256 KB cap, system-file gates (dir/cap/symlink/ok), precedence matrix, deny union, profile data incl. selected-but-undefined and invalid names, custom profile names, profile system fill/precedence (no duplication), profile system-file resolution, profile aliases subsection + merge order, alias resolution with `MODELS` deep-equal, temperature validation + SDK `RangeError`, limits validation plus the delegation to `runtime-limits` (seven keys, `stdin_timeout_ms = 0`, `max_chain_steps` up to 128, profile limits), safety-last composition, web `cli-args` parsing and the `launch_web` forwarding contract.
+`test/test-tell-tellrc.js` (`test:tellrc` — offline, no secrets, part of the `test`/`ci` aggregate since 2026-10-10): missing file, comments, duplicates, unknown section, `#`/`;` preservation, tilde, NUL, 256 KB cap, system-file gates (dir/cap/symlink/ok), precedence matrix, deny union, profile data incl. selected-but-undefined and invalid names, custom profile names, profile system fill/precedence (no duplication), profile system-file resolution, profile aliases subsection + merge order, alias resolution with `MODELS` deep-equal, temperature validation + SDK `RangeError`, limits validation plus the delegation to `runtime-limits` (seven keys, `stdin_timeout_ms = 0`, `max_chain_steps` up to 128, profile limits), safety-last composition, web `cli-args` parsing and the `launch_web` forwarding contract, project permission trust and user-file grant storage (task_077).
 
 ## Key constants (`tellrc.ts:6-13`)
 
