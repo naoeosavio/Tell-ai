@@ -120,7 +120,7 @@ function hashed_name(cwd, prompt) {
     .createHash('sha256')
     .update(`${cwd}\n${prompt}`)
     .digest('hex')
-    .slice(0, 8);
+    .slice(0, 12);
 }
 
 async function run_tell(args, response, opts = {}) {
@@ -129,6 +129,7 @@ async function run_tell(args, response, opts = {}) {
   const work = path.join(dir, 'work');
   fs.mkdirSync(home, { recursive: true });
   fs.mkdirSync(work, { recursive: true });
+  if (opts.fakeCwd) fs.mkdirSync(opts.fakeCwd, { recursive: true });
 
   let stdout = '';
   let stderr = '';
@@ -183,7 +184,7 @@ async function run_tell(args, response, opts = {}) {
     stdin: fake_stdin(opts.stdin || ''),
     stdout: { isTTY: opts.tty === true, write: write_stdout },
     stderr: { isTTY: opts.tty === true, write: write_stderr },
-    cwd: () => work,
+    cwd: () => opts.fakeCwd || work,
     platform: process.platform,
     pid: process.pid,
     exitCode: undefined,
@@ -249,6 +250,7 @@ async function run_tell(args, response, opts = {}) {
             ask: async (message, options = {}) => {
               tell_messages.push(message);
               tell_calls.push({ message, options });
+              if (opts.askError) throw new Error(opts.askError);
               if (opts.holdAsk) await opts.holdAsk;
               return responses.length > 1 ? responses.shift() : responses[0];
             },
@@ -258,6 +260,7 @@ async function run_tell(args, response, opts = {}) {
               stream_calls.push({ message, options });
               const next = responses.length > 1 ? responses.shift() : responses[0];
               return (async function* () {
+                if (opts.askError) throw new Error(opts.askError);
                 if (opts.holdAsk) await opts.holdAsk;
                 for (const event of chunk_text(next)) yield event;
               })();
@@ -486,8 +489,9 @@ async function test_task_default_hides_tags_and_command_output() {
     assert_not_includes(result.stdout, '<RUN>');
     assert_not_includes(result.stderr, 'TASK_HIDDEN_OUT');
     assert_includes(result.stderr, 'Created task: task-001-hide');
-    // The task line comes first, before the first Thinking indicator.
-    assert.ok(result.stderr.indexOf('Created task:') < result.stderr.indexOf('Thinking...'));
+    // TASK-9: `Created task:` waits for the first save, so it comes after
+    // the first Thinking indicator (a failed run never prints it at all).
+    assert.ok(result.stderr.indexOf('Created task:') > result.stderr.indexOf('Thinking...'));
     assert.deepStrictEqual(list_task_ids(result.home), ['task-001-hide']);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1541,6 +1545,128 @@ async function test_task_delegation_denied_reason_shown() {
   }
 }
 
+async function test_task_ask_failure_never_prints_created() {
+  // TASK-9: a model failure mid-run (after setup) must not report a task
+  // that was never saved. The create ask throws; no first save happens.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
+  try {
+    const result = await run_tell(['-t', '%doomed', 'objective here'], 'unused', { dir, askError: 'provider boom' });
+    assert_not_includes(result.stderr, 'Created task');
+    assert.deepStrictEqual(list_task_ids(result.home), [], 'the unused claim is discarded');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function test_task_name_resume_picks_most_recent() {
+  // TASK-3: %name with two homonyms resumes the most recently used one,
+  // not the first in readdir order.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
+  try {
+    const home = path.join(dir, 'home');
+    const root = context_dir_path(home);
+    for (const id of ['task-001-same', 'task-002-same']) {
+      const task_directory = path.join(root, id);
+      fs.mkdirSync(task_directory, { recursive: true });
+      fs.writeFileSync(path.join(task_directory, 'main.txt'), `User:\ncontext of ${id}\n`, 'utf8');
+    }
+    const older = new Date('2026-01-01T00:00:00Z');
+    const newer = new Date('2026-06-01T00:00:00Z');
+    fs.utimesSync(path.join(root, 'task-001-same', 'main.txt'), older, older);
+    fs.utimesSync(path.join(root, 'task-002-same', 'main.txt'), newer, newer);
+    const result = await run_tell(['-t', '%same', 'continue please'], 'next answer', { dir });
+    assert_includes(result.stderr, 'Using task: task-002-same');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function test_task_resume_from_other_cwd_warns() {
+  // PATH-3: a task saved in one working directory warns when resumed from
+  // another; the run still proceeds (approvals keep gating execution).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
+  const cwd_a = path.join(dir, 'origin-a');
+  const cwd_b = path.join(dir, 'origin-b');
+  try {
+    const created = await run_tell(['-t', '%roam', 'objective text'], 'first answer', { dir, fakeCwd: cwd_a });
+    assert_includes(created.stderr, 'Created task: task-001-roam');
+    const resumed = await run_tell(['-t', '%roam', 'next step'], 'second answer', { dir, fakeCwd: cwd_b });
+    assert_includes(resumed.stderr, 'Using task: task-001-roam');
+    assert_includes(resumed.stderr, 'different working directory');
+    assert_includes(resumed.stderr, cwd_a);
+    assert.strictEqual(resumed.stdout, 'second answer\n');
+    // A resume in the origin cwd stays quiet about the origin.
+    const again = await run_tell(['-t', '%roam', 'third step'], 'third answer', { dir, fakeCwd: cwd_a });
+    assert_not_includes(again.stderr, 'different working directory');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function test_task_long_context_keeps_objective_after_save() {
+  // TASK-2: a long task context truncated on save keeps the objective turn.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
+  try {
+    const home = path.join(dir, 'home');
+    const task_directory = path.join(context_dir_path(home), 'task-001-long');
+    fs.mkdirSync(task_directory, { recursive: true });
+    const turns = ['User:\nOBJECTIVE long running goal'];
+    for (let index = 0; index < 30; index += 1) {
+      turns.push(`Assistant:\nstep ${index} ${'x'.repeat(4000)}`);
+    }
+    fs.writeFileSync(path.join(task_directory, 'main.txt'), `${turns.join('\n')}\n`, 'utf8');
+    const result = await run_tell(['-t', '%long', 'next step'], 'done step', { dir });
+    assert_includes(result.stderr, 'Using task: task-001-long');
+    const main_text = fs.readFileSync(path.join(task_directory, 'main.txt'), 'utf8');
+    assert_includes(main_text, 'OBJECTIVE long running goal');
+    assert_includes(main_text, 'done step');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function test_task_post_reserve_failure_releases_claim() {
+  // TASK-7: the probe sees a resumable task, the directory vanishes before
+  // the claim, and the claim lands on a brand-new id with no prompt — the
+  // run must fail AND give the freshly reserved directory back.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
+  const home = path.join(dir, 'home');
+  const root = context_dir_path(home);
+  const victim = path.join(root, 'task-001-race');
+  const original_readdir = fs.readdirSync;
+  try {
+    fs.mkdirSync(victim, { recursive: true });
+    fs.writeFileSync(path.join(victim, 'main.txt'), 'User:\nold objective\n', 'utf8');
+    let root_listings = 0;
+    let deleted = false;
+    fs.readdirSync = function patched(target, options) {
+      if (!deleted && String(target) === root) {
+        root_listings += 1;
+        // Probe listings: 1 = assert guard, 2 = probe claim. The reserve
+        // listing (3) runs after the victim disappears, so the claim
+        // creates a fresh id instead of resuming.
+        if (root_listings === 3) {
+          deleted = true;
+          fs.rmSync(victim, { recursive: true, force: true });
+        }
+      }
+      return original_readdir.call(fs, target, options);
+    };
+    let result;
+    try {
+      result = await run_tell(['-t', '%race'], '', { dir });
+    } finally {
+      fs.readdirSync = original_readdir;
+    }
+    assert.ok(deleted, 'the probe-to-claim race window was exercised');
+    assert_includes(result.stderr, 'missing prompt');
+    assert.deepStrictEqual(list_task_ids(home), [], 'the post-reserve claim was released, not leaked');
+  } finally {
+    fs.readdirSync = original_readdir;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 describe('task flags and validation', () => {
   it('rejects --no-exec', test_task_no_exec_conflict);
   it('rejects --ctx/-c', test_task_ctx_conflict);
@@ -1570,6 +1696,11 @@ describe('task create, numbering and resume', () => {
   it('refuses a reset while another run is live', test_task_reset_refused_while_other_run_live);
   it('releases the reserved task on SIGINT', test_task_sigint_releases_reserved_task);
   it('keeps both turns of two concurrent runs', test_task_concurrent_runs_keep_both_turns);
+  it('task 080: prints no Created on mid-run model failure', test_task_ask_failure_never_prints_created);
+  it('task 080: %name resumes the most recent homonym', test_task_name_resume_picks_most_recent);
+  it('task 080: warns when resuming a task from another cwd', test_task_resume_from_other_cwd_warns);
+  it('task 080: keeps the objective after a long-context save', test_task_long_context_keeps_objective_after_save);
+  it('task 080: releases the claim on a post-reserve failure', test_task_post_reserve_failure_releases_claim);
   it('kills the running child on SIGINT (process)', test_sigint_kills_running_child_process);
 });
 

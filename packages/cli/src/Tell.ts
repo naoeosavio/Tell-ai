@@ -5,6 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as readline from 'readline';
 import {
+  acquire_context_file_lock,
   acquire_task_run,
   assess_base_risk,
   assert_task_resettable,
@@ -58,13 +59,16 @@ import {
   delegation_prompt_section,
   parse_runtime_limits,
   type Redactor,
+  read_task_origin_cwd,
+  record_task_origin_cwd,
   release_task_run,
   reserve_task_dir,
   resolve_max_delegations,
   resolve_path_token,
-  resolve_task_id,
+  resolve_task_value,
   type RuntimeLimits,
   runtime_env_from_process,
+  split_context_turns,
   split_task_value,
   StdinLimitError,
   strip_delegation_tags,
@@ -280,6 +284,8 @@ type ConversationState = {
   saveContext: boolean;
   /** Chars of this run's logical context already saved (merge-on-save cursor). */
   saved_context_chars: number;
+  /** True once `Created task:` printed at the first successful save (TASK-9). */
+  task_created_announced?: boolean;
   stream: boolean;
   think: boolean;
   showTags: boolean;
@@ -681,13 +687,10 @@ const TASK_RESUME_INSTRUCTION = 'Continue the task from the saved context. Take 
 
 // Resolves the `-t/--task` invocation into a task plan. A `%ref` resumes a
 // saved task (by exact id or by name) or creates `task-NNN-name`; a prompt
-// without a ref creates `task-NNN-<hash8>`. A new task needs an objective; a
+// without a ref creates `task-NNN-<hash12>`. A new task needs an objective; a
 // resume without a prompt continues from the saved context.
 function build_task_plan(opts: CliOptions, prompt: string, reserve = true): TaskPlan {
   const raw_value = typeof opts.task === 'string' ? opts.task : '';
-  // A bare word that already names a saved task is a missing `%`, not prompt
-  // text: refuse it instead of creating a second task from the wrong objective.
-  assert_task_value(raw_value, prompt.trim() !== '', list_task_ids(context_dir()));
   const { first, rest } = split_task_value(raw_value);
   const raw_ref = first.startsWith('%') ? first.slice(1) : null;
   if (raw_ref !== null && sanitize_context_name(raw_ref) === null) {
@@ -709,7 +712,10 @@ function build_task_plan(opts: CliOptions, prompt: string, reserve = true): Task
   // The prompt check runs before any directory claim, so a create that can
   // never run leaves nothing behind. Web mode never claims here: the child
   // host resolves (and creates) the task from the same raw value and cwd.
-  const probe = resolve_task_id(raw_ref, name, list_task_ids(context_dir()));
+  // The probe is the store resolver itself (TASK-3): `%name` homonyms
+  // resume newest-first there, and a recency tie fails here with the
+  // candidate list instead of picking one silently later.
+  const probe = resolve_task_value(raw_value, prompt, process.cwd(), context_dir());
   if (!probe.resumed && task_prompt === '') {
     throw new Error('error: missing prompt — a new task needs an objective');
   } else {
@@ -725,30 +731,61 @@ function build_task_plan(opts: CliOptions, prompt: string, reserve = true): Task
     // No reset — or the Web forward, whose boot checks before wiping.
   }
   const resolved = reserve ? reserve_task_dir(context_dir(), raw_ref, name) : probe;
-  if (!resolved.resumed && task_prompt === '') {
-    // A concurrent run could claim the id between the probe and the claim.
-    throw new Error('error: missing prompt — a new task needs an objective');
-  } else {
-    // A resume without a prompt continues from the saved context.
-  }
-  const effective_prompt = task_prompt === '' ? TASK_RESUME_INSTRUCTION : task_prompt;
   const file = task_context_file(context_dir(), resolved.id);
+  const pointer = { id: resolved.id, dir: path.dirname(file), file, resumed: resolved.resumed };
   const run_id = new_task_run_id();
-  if (reserve) {
-    acquire_task_run({ id: resolved.id, dir: path.dirname(file), file, resumed: resolved.resumed }, run_id);
-  } else {
-    // Web mode never locks here: the child server acquires at its boot.
+  try {
+    if (!resolved.resumed && task_prompt === '') {
+      // A concurrent run could claim the id between the probe and the claim.
+      throw new Error('error: missing prompt — a new task needs an objective');
+    } else {
+      // A resume without a prompt continues from the saved context.
+    }
+    const effective_prompt = task_prompt === '' ? TASK_RESUME_INSTRUCTION : task_prompt;
+    if (reserve) {
+      acquire_task_run(pointer, run_id);
+    } else {
+      // Web mode never locks here: the child server acquires at its boot.
+    }
+    if (reserve && !reset) {
+      // Record (or check) the origin cwd (PATH-3): the saved context is
+      // replayed as trusted history, so a resume from another directory
+      // must say so. Approvals still gate every command either way.
+      const origin_cwd = read_task_origin_cwd(pointer);
+      if (origin_cwd === null) {
+        record_task_origin_cwd(pointer, process.cwd());
+      } else if (origin_cwd !== process.cwd()) {
+        process.stderr.write(
+          `\x1b[33mWarning: task ${sanitize_label(resolved.id)} was created in a different working directory (${sanitize_label(origin_cwd)}); this run continues it here. Approvals still gate every command.\x1b[0m\n`,
+        );
+      } else {
+        // Same cwd as the origin: nothing to warn about.
+      }
+    } else {
+      // A reset re-anchors at its first save (`flush_pending_task_reset`);
+      // the Web forward leaves the sidecar to the server boot.
+    }
+    return {
+      id: resolved.id,
+      dir: path.dirname(file),
+      file,
+      resumed: resolved.resumed,
+      reset,
+      prompt: effective_prompt,
+      run_id,
+      reset_pending: reset,
+    };
+  } catch (error) {
+    if (reserve) {
+      // TASK-7: a failure after the claim must not leak the reserved
+      // directory — release this run's lock and discard the unused claim.
+      release_task_run(pointer, run_id);
+      discard_unused_task(pointer);
+    } else {
+      // Web mode claimed nothing here: nothing to release.
+    }
+    throw error;
   }
-  return {
-    id: resolved.id,
-    dir: path.dirname(file),
-    file,
-    resumed: resolved.resumed,
-    reset,
-    prompt: effective_prompt,
-    run_id,
-    reset_pending: reset,
-  };
 }
 
 // Short host-owned block appended after the SDK prompt in task mode. The SDK
@@ -775,6 +812,8 @@ function flush_pending_task_reset(task: TaskPlan | undefined): void {
   } else {
     wipe_task_dir(task, task.run_id);
     task.reset_pending = false;
+    // The reset run re-anchors the task to its own cwd (PATH-3).
+    record_task_origin_cwd(task, process.cwd());
   }
 }
 
@@ -956,7 +995,7 @@ function limit_context(text: string, max_chars: number = MAX_CONTEXT_CHARS): str
 }
 
 // Concurrent runs merge on save (`save_incremental_context` appends only
-// its own new turns), so no run lock guards the context file; the atomic
+// its own new turns) under the core context file lock (CONC-1); the atomic
 // rename keeps readers from ever seeing a half-written file.
 function write_context(file: string, content: string, max_chars: number = MAX_CONTEXT_CHARS): void {
   ensure_dir(path.dirname(file));
@@ -968,24 +1007,51 @@ function write_context(file: string, content: string, max_chars: number = MAX_CO
   fs.renameSync(temp, file);
 }
 
+/**
+ * Prints `Created task:` after the first successful save of a new task.
+ *
+ * @param state - The conversation state of this run.
+ */
+function announce_created_task(state: ConversationState): void {
+  if (state.task === undefined || state.task.resumed || state.task_created_announced === true) {
+    // Resumed task (announced up front), no task, or already announced.
+  } else {
+    state.task_created_announced = true;
+    if (state.silent) {
+      // The pipe fallback prints no progress line.
+    } else {
+      process.stderr.write(`\x1b[2mCreated task: ${sanitize_label(state.task.id)}\x1b[0m\n`);
+    }
+  }
+}
+
 function save_incremental_context(contextPath: string, previousContext: string, state: ConversationState): void {
   try {
-    flush_pending_task_reset(state.task);
-    const turn = strip_think_tags(conversation_text(state));
-    const mine = previousContext ? `${previousContext}\n${turn}` : turn;
-    // Merge-on-save (CONC-1): append only the turns this run added since
-    // its last save, on top of whatever is on disk now. A concurrent run's
-    // turns were saved from the same stale base; writing our whole logical
-    // context would erase them (lost update). An empty file (fresh task,
-    // just-flushed reset) takes our full logical context instead.
-    // shortcut: saves that truly overlap (between this read and the rename
-    // in write_context) can still lose one delta; add the task_080 lockfile
-    // if that microsecond window ever matters in practice.
-    const delta = mine.slice(state.saved_context_chars);
-    const current = read_text(contextPath);
-    const next_context = current === '' ? mine : `${current}${delta.startsWith('\n') ? '' : '\n'}${delta}`;
-    write_context(contextPath, next_context, state.limits.context_max_chars);
-    state.saved_context_chars = mine.length;
+    // The core context lock serializes the read-modify-write below
+    // (CONC-1): without it two saves that truly overlap (between this
+    // read and the rename in `write_context`) could still lose one delta.
+    // A lock timeout lands in the catch under this function, the cursor
+    // does not advance, and the next save retries the same delta.
+    const release = acquire_context_file_lock(contextPath);
+    try {
+      flush_pending_task_reset(state.task);
+      const turn = strip_think_tags(conversation_text(state));
+      const mine = previousContext ? `${previousContext}\n${turn}` : turn;
+      // Merge-on-save (CONC-1): append only the turns this run added since
+      // its last save, on top of whatever is on disk now. A concurrent run's
+      // turns were saved from the same stale base; writing our whole logical
+      // context would erase them (lost update). An empty file (fresh task,
+      // just-flushed reset) takes our full logical context instead.
+      const delta = mine.slice(state.saved_context_chars);
+      const current = read_text(contextPath);
+      const next_context = current === '' ? mine : `${current}${delta.startsWith('\n') ? '' : '\n'}${delta}`;
+      write_context(contextPath, next_context, state.limits.context_max_chars);
+      state.saved_context_chars = mine.length;
+      // TASK-9: `Created task:` waits for this first persisted save.
+      announce_created_task(state);
+    } finally {
+      release();
+    }
   } catch (err) {
     process.stderr.write(
       `\x1b[33mWarning: failed to save incremental context: ${err instanceof Error ? err.message : String(err)}\x1b[0m\n`,
@@ -1759,7 +1825,30 @@ async function maybe_summarize_context(
     const turn = strip_think_tags(conversation_text(state));
     if (previousContext && previousContext.length + turn.length > state.limits.context_max_chars) {
       const mine = `${previousContext}\n${turn}`;
-      if (read_text(contextPath) !== limit_context(mine, state.limits.context_max_chars).trim()) {
+      const capped_mine = limit_context(mine, state.limits.context_max_chars).trim();
+      // Locked write-if-unchanged (CONC-1): the disk must still hold this
+      // run's capped logical context, re-checked under the context lock,
+      // or a concurrent run appended meanwhile and our stale base would
+      // replace its turns. A lock timeout skips the write the same way.
+      const write_if_unchanged = (content: string): void => {
+        let release: (() => void) | undefined;
+        try {
+          release = acquire_context_file_lock(contextPath);
+        } catch {
+          // Another run is saving right now: skip, compaction retries next run.
+          return;
+        }
+        try {
+          if (read_text(contextPath) === capped_mine) {
+            write_context(contextPath, content, state.limits.context_max_chars);
+          } else {
+            // A concurrent run appended meanwhile: skip (see shortcut below).
+          }
+        } finally {
+          release();
+        }
+      };
+      if (read_text(contextPath) !== capped_mine) {
         // Another run appended turns meanwhile (merge-on-save): a summary
         // or truncation built on our stale base would replace its turns.
         // shortcut: skipping postpones compaction to the next run (its
@@ -1769,7 +1858,7 @@ async function maybe_summarize_context(
       } else if (turn.length >= state.limits.context_max_chars) {
         // The newest turn alone overflows: truncation keeps it and drops the
         // summary, so the extra model call would be wasted.
-        write_context(contextPath, `${previousContext}\n${turn}`, state.limits.context_max_chars);
+        write_if_unchanged(mine);
       } else {
         // One extra model call: say so, or the process looks hung after the
         // task/context line already printed. The line clears itself, so the
@@ -1777,9 +1866,15 @@ async function maybe_summarize_context(
         process.stderr.write('\x1b[2mResumindo contexto...\x1b[0m');
         try {
           const summary = await summarize_context(ai, previousContext);
-          write_context(contextPath, `${summary}\n${turn}`, state.limits.context_max_chars);
+          // TASK-2: pin the objective turn ahead of the summary, so the
+          // summary cannot replace the goal the task started with. The
+          // capped write then truncates with the same pin in the owner.
+          const objective_turn = split_context_turns(previousContext)[0] ?? '';
+          const pinned_summary =
+            objective_turn !== '' && !summary.startsWith(objective_turn) ? `${objective_turn}\n${summary}` : summary;
+          write_if_unchanged(`${pinned_summary}\n${turn}`);
         } catch {
-          write_context(contextPath, `${previousContext}\n${turn}`, state.limits.context_max_chars);
+          write_if_unchanged(mine);
         } finally {
           process.stderr.write('\r\x1b[K');
         }
@@ -2135,13 +2230,15 @@ async function run_tell(
     return;
   }
 
-  // The announcement prints with the run (the erase mode removes it). The
-  // task line waits for a successful setup: a model failure before the first
-  // save would otherwise report a task that was never persisted (a retry
-  // reuses the same id, so the early message also lied twice).
+  // The announcement prints with the run (the erase mode removes it). A
+  // resumed task is already on disk, so its line can print up front; a
+  // created task waits for its first successful save (`announce_created_task`
+  // in `save_incremental_context`, TASK-9): a model failure before that
+  // would otherwise report a task that was never persisted (a retry reuses
+  // the same id, so the early message also lied twice).
   let announcement: string | null = null;
   if (task !== undefined) {
-    announcement = `${task.resumed ? 'Using task' : 'Created task'}: ${sanitize_label(task.id)}${task.reset ? ' (reset)' : ''}`;
+    announcement = task.resumed ? `Using task: ${sanitize_label(task.id)}${task.reset ? ' (reset)' : ''}` : null;
   } else if (plan.$ === 'create') {
     announcement = `Created context: ${sanitize_label(plan.label)}`;
   } else if (plan.$ === 'existing') {
