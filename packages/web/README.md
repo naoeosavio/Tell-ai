@@ -46,7 +46,7 @@ tell-web --help
 | `--prompt <text>` | — | Fill the chat inbox (never auto-sent, never a message) |
 | `-m, --model <id>` | `TELL_MODEL` or `l` | Model shortcode or spec |
 | `-t, --task [ref]` | off | Task mode: resolves `task-NNN-name` (a new id claims its directory atomically; a new task without `--prompt` exits 2 — pass the objective through `--prompt`), forces `--chain -y --require-approval --stream`, and teaches `<DELEGATE>`/`<SUBTASK>` (forwarded by `tell --web --task`). The task context file (`main.txt`) stays CLI-owned: this host reads it and never writes turns into it |
-| `--task-reset` | off | Full wipe: `main.txt` AND every `delegate-NNN.txt`/`subtask-NNN.txt` record go; the directory, the history and other files stay (the CLI `-t %id -n` semantics, now shared through the core task store) |
+| `--task-reset` | off | Full wipe: `main.txt` AND every `delegate-*.txt`/`subtask-*.txt` record go; the directory, the history and other files stay (the CLI `-t %id -n` semantics, now shared through the core task store). The boot stops with an error if a live run uses the task. The error shows the ID of the live run |
 | `--port <n>` | `PORT` or `3000` | TCP port |
 | `--host <addr>` | `127.0.0.1` | Bind address (`0.0.0.0` for LAN) |
 | `--exec-timeout <ms>` | `120000` (max `600000`) | Timeout per command |

@@ -919,6 +919,9 @@ test('task: server resolves, claims and resets through the core store', () => {
   assert.ok(source.includes('resolve_task_value('), 'the value resolves through the store');
   assert.ok(source.includes('reserve_task_dir('), 'a new task claims atomically (F4)');
   assert.ok(source.includes('wipe_task_dir('), '--task-reset wipes through the store (F3)');
+  assert.ok(source.includes('assert_task_resettable('), '--task-reset refuses while a live run holds the task (CONC-2)');
+  assert.ok(source.includes('acquire_task_run('), 'the boot holds the task live-run lock (CONC-2)');
+  assert.ok(source.includes('release_task_run('), 'shutdown signals free the task lock (TASK-10)');
   assert.ok(source.includes('init_task_context('), 'a new id still seeds its anchor');
   for (const banned of [
     'function list_task_ids',

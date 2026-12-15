@@ -5,7 +5,9 @@ import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
+  acquire_task_run,
   assess_base_risk,
+  assert_task_resettable,
   build_project_context,
   build_sdk_config_from_env,
   canonical_path,
@@ -18,6 +20,7 @@ import {
   format_escalation_request,
   extract_escalation_justification,
   needs_final_answer,
+  new_task_run_id,
   RESEARCH_HEADER,
   SUBTASK_HEADER,
   create_cancellation_token,
@@ -42,6 +45,7 @@ import {
   is_path_inside_base,
   init_task_context,
   read_task_context,
+  release_task_run,
   reserve_task_dir,
   resolve_path_token,
   resolve_task_value,
@@ -213,6 +217,9 @@ type HostTask = {
  * atomic mkdir (F4), a new task without a prompt fails closed (F5), and a
  * full wipe takes the child records with it (F3). The task context file
  * itself (`main.txt`) stays CLI-owned (A4): this host only seeds it. */
+/** This boot's run id: names its live-run lock in the task directory. */
+const TASK_RUN_ID = new_task_run_id();
+
 /** The task for this server, or undefined when the sandbox runs without `-t`. */
 const TASK = ((): HostTask | undefined => {
   if (cliArgs.task === undefined) return undefined;
@@ -222,6 +229,9 @@ const TASK = ((): HostTask | undefined => {
     // the CLI host (or another server run) already saved.
     const pointer = value.resumed ? value : reserve_task_dir(CONTEXT_DIR, value.reference, value.name);
     if (cliArgs.taskReset) {
+      // The reset refuses while a live run holds the task (CONC-2): the
+      // guard throws with the holder run id, and the catch below exits.
+      assert_task_resettable(pointer);
       // Full wipe: main.txt AND every child record go; the directory and the
       // history entries stay (the CLI `-t %id -n` wording).
       wipe_task_dir(pointer);
@@ -233,6 +243,9 @@ const TASK = ((): HostTask | undefined => {
     } else {
       // An existing task keeps its saved context.
     }
+    // Hold the task for the server lifetime: a CLI `-n` against this sandbox
+    // reads the same lock and refuses instead of wiping under the server.
+    acquire_task_run(pointer, TASK_RUN_ID);
     return { id: pointer.id, dir: pointer.dir, file: pointer.file, resumed: pointer.resumed };
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
@@ -2842,6 +2855,17 @@ app.post('/api/session/snapshot', async (req, res) => {
 // not catch async handler rejections, so the guard lives here.
 process.on('unhandledRejection', (reason) => {
   console.error('Unhandled rejection:', reason instanceof Error ? reason.message : String(reason));
+});
+
+// Free the task lock on shutdown signals (128 + signal number): the holder
+// pid goes stale anyway, so this only cleans up at once.
+process.on('SIGINT', () => {
+  if (TASK !== undefined) release_task_run(TASK, TASK_RUN_ID);
+  process.exit(130);
+});
+process.on('SIGTERM', () => {
+  if (TASK !== undefined) release_task_run(TASK, TASK_RUN_ID);
+  process.exit(143);
 });
 
 // Serve the built client from `dist/` (the published `tell-web` binary) and

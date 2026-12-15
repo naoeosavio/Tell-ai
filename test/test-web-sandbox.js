@@ -4307,12 +4307,47 @@ describe('web sandbox: task mode', () => {
       assert.strictEqual(config.taskId, 'task-001-stored');
       const dir = path.join(handle.home, '.ai', 'tell_context', 'task-001-stored');
       assert.ok(fs.statSync(dir).isDirectory(), 'the NNN anchor stays');
+      const surviving = fs.readdirSync(dir);
       assert.deepStrictEqual(
-        fs.readdirSync(dir),
+        surviving.filter((name) => !name.startsWith('.run-')),
         ['main.txt', 'notes.txt'],
         'only the empty anchor and the unrelated file survive the wipe',
       );
+      assert.ok(
+        surviving.some((name) => /^\.run-[0-9a-f]{12}\.lock$/.test(name)),
+        'the boot holds its live-run lock (CONC-2)',
+      );
       // A second boot without the reset keeps the (empty) context.
+    } finally {
+      stopTask(handle);
+    }
+  });
+
+  // CONC-2 (task_079): `--task-reset` refuses at boot while a live run holds
+  // the task — the seeded lock carries this test process's pid, which is
+  // alive, so the boot must exit 2 naming the holder and wipe nothing.
+  it('refuses --task-reset while a live run holds the task (CONC-2)', async () => {
+    let stderr = '';
+    const handle = bootTask(['-t', '%Held', '--task-reset'], ({ home }) => {
+      const dir = path.join(home, '.ai', 'tell_context', 'task-001-held');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'main.txt'), 'stale context\n', 'utf8');
+      fs.writeFileSync(path.join(dir, '.run-abcdef012345.lock'), `${process.pid}\n`, 'utf8');
+    });
+    handle.basePromise.catch(() => {});
+    handle.child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    try {
+      const code = await new Promise((resolve) => handle.child.on('exit', resolve));
+      assert.strictEqual(code, 2, 'a refused reset is a boot config error');
+      assert.ok(stderr.includes('reset refused'), `stderr names the refusal: ${stderr}`);
+      assert.ok(stderr.includes('abcdef012345'), `stderr names the holder run: ${stderr}`);
+      const main = fs.readFileSync(
+        path.join(handle.home, '.ai', 'tell_context', 'task-001-held', 'main.txt'),
+        'utf8',
+      );
+      assert.strictEqual(main, 'stale context\n', 'a refused reset wipes nothing');
     } finally {
       stopTask(handle);
     }
