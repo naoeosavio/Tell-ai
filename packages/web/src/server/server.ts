@@ -472,6 +472,15 @@ const childResolvers = new Map<
 const chainExecTokens = new Map<string, Set<ReturnType<typeof create_cancellation_token>>>();
 
 /**
+ * Every live execution token of this process (chain + stateless execute).
+ *
+ * `begin_chain_exec_token` and the stateless `/api/execute` register here;
+ * deregistration happens in their `finally` paths. The shutdown signals
+ * below cancel the whole set so no detached child group outlives the server.
+ */
+const liveExecTokens = new Set<ReturnType<typeof create_cancellation_token>>();
+
+/**
  * Creates and registers one execution token for a chain run.
  *
  * @param runId - Run that owns the execution.
@@ -484,10 +493,12 @@ function begin_chain_exec_token(runId: string): {
   const token = create_cancellation_token();
   const live = chainExecTokens.get(runId) ?? new Set<typeof token>();
   live.add(token);
+  liveExecTokens.add(token);
   chainExecTokens.set(runId, live);
   return {
     token,
     end: () => {
+      liveExecTokens.delete(token);
       live.delete(token);
       if (live.size === 0) {
         chainExecTokens.delete(runId);
@@ -1185,6 +1196,7 @@ app.post('/api/execute', async (req, res) => {
   // run to its timeout as an orphan. Listen on the response close, like
   // `/api/delegate`: the request closes as soon as its body is consumed.
   const token = create_cancellation_token();
+  liveExecTokens.add(token);
   res.on('close', () => {
     if (!res.writableEnded) {
       token.cancel();
@@ -1225,6 +1237,7 @@ app.post('/api/execute', async (req, res) => {
       exit_code: EXEC_CANCELLED_EXIT_CODE,
     });
   } finally {
+    liveExecTokens.delete(token);
     activeExecutions -= 1;
   }
 });
@@ -2858,12 +2871,21 @@ process.on('unhandledRejection', (reason) => {
 });
 
 // Free the task lock on shutdown signals (128 + signal number): the holder
-// pid goes stale anyway, so this only cleans up at once.
+// pid goes stale anyway, so this only cleans up at once. Cancelling the live
+// tokens first kills every in-flight child group (the executor sends the
+// tree SIGTERM synchronously), so no command outlives the server exit.
+function cancel_live_exec_tokens(): void {
+  for (const token of [...liveExecTokens]) {
+    token.cancel();
+  }
+}
 process.on('SIGINT', () => {
+  cancel_live_exec_tokens();
   if (TASK !== undefined) release_task_run(TASK, TASK_RUN_ID);
   process.exit(130);
 });
 process.on('SIGTERM', () => {
+  cancel_live_exec_tokens();
   if (TASK !== undefined) release_task_run(TASK, TASK_RUN_ID);
   process.exit(143);
 });
