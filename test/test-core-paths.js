@@ -156,11 +156,56 @@ describe('find_repo_root', () => {
     assert.strictEqual(core.find_repo_root(path.join(inner, 'deep')), inner);
   });
 
-  it('falls back to the resolved workspace without .git', () => {
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'core-norepo-'));
-    const deep = path.join(base, 'a', 'b');
-    fs.mkdirSync(deep, { recursive: true });
-    assert.strictEqual(core.find_repo_root(deep), path.resolve(deep));
+  // os.tmpdir() is not hermetic for the fallback case: find_repo_root
+  // legitimately climbs to a stray ancestor .git (e.g. /tmp/.git on some
+  // hosts), so the fixture needs a base with no .git at or above it.
+  function make_norepo_base() {
+    const candidates = [os.tmpdir(), '/dev/shm', os.homedir()];
+    for (const candidate of candidates) {
+      let root = '';
+      try {
+        if (fs.statSync(candidate).isDirectory()) {
+          root = fs.realpathSync(candidate);
+        } else {
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      let current = root;
+      let has_git_ancestor = false;
+      for (;;) {
+        if (fs.existsSync(path.join(current, '.git'))) {
+          has_git_ancestor = true;
+          break;
+        } else {
+          const parent = path.dirname(current);
+          if (parent === current) {
+            break;
+          } else {
+            current = parent;
+          }
+        }
+      }
+      if (has_git_ancestor) {
+        continue;
+      } else {
+        return fs.mkdtempSync(path.join(root, 'core-norepo-'));
+      }
+    }
+    return null;
+  }
+
+  it('falls back to the resolved workspace without .git', (t) => {
+    const base = make_norepo_base();
+    if (base === null) {
+      t.skip('no .git-free ancestor directory available');
+    } else {
+      t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+      const deep = path.join(base, 'a', 'b');
+      fs.mkdirSync(deep, { recursive: true });
+      assert.strictEqual(core.find_repo_root(deep), path.resolve(deep));
+    }
   });
 
   it('uses process.cwd() for an empty path', () => {

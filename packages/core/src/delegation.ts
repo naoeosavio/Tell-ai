@@ -814,6 +814,8 @@ export function build_child_message(objective: string, context: string): string 
  * budget; `empty_objective` never does. A repeated normalized objective
  * replays the cached outcome with status `SUPERSEDED`: no child runs, no
  * budget spent (`refused: 'budget'` still wins when the budget is gone).
+ * A throwing child model resolves a `BLOCKED` outcome (redacted, capped
+ * error as the summary) instead of propagating to the parent (DELEG-1).
  *
  * @param options - Parent ports and limits.
  * @returns The delegation runner.
@@ -952,10 +954,48 @@ export function create_delegation_runner(options: DelegationRunnerOptions): Dele
     // A pre-cancelled (or mid-flight aborted) token stops the child at round
     // boundaries — the model call itself carries no abort signal by design.
     const child_message = build_child_message(objective, context);
-    const result = await runtime.run(
-      child_message,
-      options.cancellation !== undefined ? { cancellation: options.cancellation } : undefined,
-    );
+    let result: Awaited<ReturnType<typeof runtime.run>>;
+    try {
+      result = await runtime.run(
+        child_message,
+        options.cancellation !== undefined ? { cancellation: options.cancellation } : undefined,
+      );
+    } catch (error: unknown) {
+      // Child model failure (DELEG-1): the runner resolves a BLOCKED outcome
+      // instead of crashing the parent run. The error crosses the same
+      // redaction + cap boundary as any child text.
+      const reason = redact(error instanceof Error ? error.message : String(error)).slice(
+        0,
+        DELEGATION_SUMMARY_MAX_CHARS,
+      );
+      const summary = `Child model failed: ${reason}`;
+      const stats_line = 'no commands';
+      const facts: DelegationFacts = {
+        rounds,
+        commands_requested: 0,
+        commands_run: 0,
+        denied: 0,
+        hit_cap: false,
+        empty_answer: true,
+      };
+      const status = derive_delegation_status(facts);
+      const record =
+        request.kind === 'research'
+          ? format_research_result(summary, stats_line, status)
+          : format_subtask_result(summary, stats_line, status);
+      const outcome: DelegationOutcome = {
+        kind: request.kind,
+        status,
+        facts,
+        record,
+        summary,
+        stats: stats_line,
+        commands: [],
+        text: '',
+      };
+      seen.set(dedup_key, outcome);
+      return { outcome };
+    }
     // One summarize attempt when the redacted result misses the target; the
     // target is a goal (summary < target wins, else the original climbs).
     const repost_target = options.repost_chars ?? DELEGATION_SUMMARY_MAX_CHARS;

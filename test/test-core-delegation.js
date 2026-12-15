@@ -427,6 +427,29 @@ describe('delegation runner', () => {
     );
   });
 
+  it('a throwing child model resolves BLOCKED instead of crashing the parent (DELEG-1)', async () => {
+    const secret = 'sk-super-secret-value-123';
+    const runner = core.create_delegation_runner({
+      model: {
+        ask: async () => {
+          throw new Error(`provider down ${secret}`);
+        },
+      },
+      executor: async () => ({ stdout: '', stderr: '', exit_code: 0 }),
+      approval: async () => 'approved',
+      redact: core.create_secret_redactor([secret]),
+      exec_enabled: true,
+    });
+    const outcome = await run_outcome(runner, { kind: 'research', objective: 'read f' });
+    assert.strictEqual(outcome.status, 'BLOCKED');
+    assert.strictEqual(outcome.facts.commands_run, 0);
+    assert.ok(outcome.facts.rounds >= 1, 'the failed round is counted');
+    assert.ok(outcome.record.includes('BLOCKED'), outcome.record);
+    assert.ok(outcome.record.includes('provider down'), outcome.record);
+    assert.ok(!outcome.record.includes(secret), 'the error text crosses the redaction boundary');
+    assert.ok(!outcome.summary.includes(secret), outcome.summary);
+  });
+
   it('task 076 CTX-1: child output is delivered capped and the host buffer reaches the executor', async () => {
     const events = [];
     const seen = [];
