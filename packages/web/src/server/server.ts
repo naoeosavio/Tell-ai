@@ -45,6 +45,8 @@ import {
   is_path_inside_base,
   init_task_context,
   read_task_context,
+  read_task_origin_cwd,
+  record_task_origin_cwd,
   release_task_run,
   reserve_task_dir,
   resolve_path_token,
@@ -236,12 +238,27 @@ const TASK = ((): HostTask | undefined => {
       // history entries stay (the CLI `-t %id -n` wording).
       wipe_task_dir(pointer);
       init_task_context(pointer);
+      // The reset re-anchors the task to this sandbox cwd (PATH-3).
+      record_task_origin_cwd(pointer, CWD);
     } else if (!pointer.resumed) {
       // Seed the anchor so a CLI run resumes this task instead of
       // re-allocating the number while the sandbox is still empty.
       init_task_context(pointer);
+      record_task_origin_cwd(pointer, CWD);
     } else {
-      // An existing task keeps its saved context.
+      // An existing task keeps its saved context. Record a missing origin
+      // (legacy task) and warn when this sandbox resumes a task created
+      // in another directory (PATH-3); approvals still gate execution.
+      const origin_cwd = read_task_origin_cwd(pointer);
+      if (origin_cwd === null) {
+        record_task_origin_cwd(pointer, CWD);
+      } else if (origin_cwd !== CWD) {
+        console.error(
+          `Warning: task ${pointer.id} was created in a different working directory (${origin_cwd}); this session continues it here. Approvals still gate every command.`,
+        );
+      } else {
+        // Same cwd as the origin: nothing to warn about.
+      }
     }
     // Hold the task for the server lifetime: a CLI `-n` against this sandbox
     // reads the same lock and refuses instead of wiping under the server.

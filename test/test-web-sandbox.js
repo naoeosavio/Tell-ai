@@ -4310,8 +4310,14 @@ describe('web sandbox: task mode', () => {
       const surviving = fs.readdirSync(dir);
       assert.deepStrictEqual(
         surviving.filter((name) => !name.startsWith('.run-')),
-        ['main.txt', 'notes.txt'],
-        'only the empty anchor and the unrelated file survive the wipe',
+        ['cwd.txt', 'main.txt', 'notes.txt'],
+        'only the empty anchor, the unrelated file and the origin cwd record survive the wipe',
+      );
+      // PATH-3 (task_080): the reset boot re-anchors the origin cwd.
+      assert.strictEqual(
+        fs.readFileSync(path.join(dir, 'cwd.txt'), 'utf8').trim(),
+        handle.dir,
+        'the reset boot records the sandbox cwd as the origin',
       );
       assert.ok(
         surviving.some((name) => /^\.run-[0-9a-f]{12}\.lock$/.test(name)),
