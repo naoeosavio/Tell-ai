@@ -2256,6 +2256,14 @@ describe('web sandbox: chain routes', () => {
             : joined.includes('echo two')
               ? FINAL_REPLY
               : '<RUN>echo two</RUN>';
+        } else if (joined.includes('autorun please')) {
+          // WEB-5 Auto-Run probe: turn 1 parks a high script under
+          // `--require-approval`; the continuation turn auto-runs the sleep.
+          reply = !joined.includes('truncate')
+            ? '<RUN>truncate -s 0 probe.db</RUN>'
+            : joined.includes('web5-auto.pid')
+              ? FINAL_REPLY
+              : '<RUN>echo $$ > web5-auto.pid; sleep 8; touch web5-auto-side-effect.txt</RUN>';
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
@@ -2612,6 +2620,115 @@ describe('web sandbox: chain routes', () => {
         second.events.filter((e) => e.type === 'executed').map((e) => e.script),
         ['echo one', 'echo two'],
       );
+    });
+  });
+
+  describe('WEB-5 cancel kills an Auto-Run execution (task_078)', () => {
+    let handle;
+    let base;
+
+    before(async () => {
+      // `-y` auto-runs the continuation sleep; `--require-approval` parks the
+      // high first script so the client learns the run id before executing.
+      handle = bootChain(['-y', '--require-approval']);
+      base = await handle.basePromise;
+    });
+
+    after(() => shutdown(handle));
+
+    it('cancel during the continuation Auto-Run sleep kills the process group', async () => {
+      const run = await (await createRun(base, 'autorun please')).json();
+      assert.strictEqual(run.status, 'awaiting_approval');
+      assert.match(run.pending.script, /truncate/);
+      const confirmPromise = postJson(base, `/api/chain/${run.runId}/confirm`, {
+        decisionId: run.pending.decisionId,
+        expectedVersion: run.pending.expectedVersion,
+        decision: 'approve',
+      })
+        .then((r) => r.json())
+        .catch(() => null);
+      const pidPath = path.join(handle.dir, 'web5-auto.pid');
+      let pid = 0;
+      for (let i = 0; i < 50 && !(pid > 0); i += 1) {
+        try {
+          pid = Number(fs.readFileSync(pidPath, 'utf8').trim());
+        } catch {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
+      assert.ok(Number.isInteger(pid) && pid > 0, 'Auto-Run executor must be running before cancel');
+      const cancelled = await (await postJson(base, `/api/chain/${run.runId}/cancel`, {})).json();
+      assert.strictEqual(cancelled.status, 'cancelled');
+      const settled = await Promise.race([
+        confirmPromise,
+        new Promise((r) => setTimeout(() => r('timeout'), 3000)),
+      ]);
+      assert.notStrictEqual(settled, 'timeout', 'confirm must settle soon after cancel, not after sleep 8');
+      assert.strictEqual(settled.status, 'cancelled');
+      let is_alive = true;
+      for (let i = 0; i < 20 && is_alive; i += 1) {
+        try {
+          process.kill(pid, 0);
+        } catch {
+          is_alive = false;
+        }
+        if (is_alive) await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.strictEqual(is_alive, false, 'the Auto-Run process group leader must die on cancel');
+      const replay = await (await fetch(`${base}/api/chain/${run.runId}`)).json();
+      assert.strictEqual(replay.status, 'cancelled');
+      const cancel_index = replay.events.findIndex((e) => e.type === 'cancelled');
+      assert.ok(cancel_index >= 0, 'replay must carry the cancelled event');
+      assert.ok(
+        !replay.events.slice(cancel_index).some((e) => e.type === 'executed' || e.type === 'failed'),
+        'no executed/failed event may follow the cancelled event',
+      );
+      assert.ok(!fs.existsSync(path.join(handle.dir, 'web5-auto-side-effect.txt')), 'the touch after sleep must not run');
+    });
+  });
+
+  describe('WEB-5 abort kills an /api/execute child (task_078)', () => {
+    let handle;
+    let base;
+
+    before(async () => {
+      handle = bootChain();
+      base = await handle.basePromise;
+    });
+
+    after(() => shutdown(handle));
+
+    it('aborting the request kills the process group', async () => {
+      const controller = new AbortController();
+      const pending = fetch(`${base}/api/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: 'echo $$ > web5-exec.pid; sleep 8; touch web5-exec-side-effect.txt' }),
+        signal: controller.signal,
+      }).catch(() => null);
+      const pidPath = path.join(handle.dir, 'web5-exec.pid');
+      let pid = 0;
+      for (let i = 0; i < 50 && !(pid > 0); i += 1) {
+        try {
+          pid = Number(fs.readFileSync(pidPath, 'utf8').trim());
+        } catch {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
+      assert.ok(Number.isInteger(pid) && pid > 0, '/api/execute child must be running before abort');
+      controller.abort();
+      await pending;
+      let is_alive = true;
+      for (let i = 0; i < 30 && is_alive; i += 1) {
+        try {
+          process.kill(pid, 0);
+        } catch {
+          is_alive = false;
+        }
+        if (is_alive) await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.strictEqual(is_alive, false, 'the /api/execute process group leader must die on abort');
+      assert.ok(!fs.existsSync(path.join(handle.dir, 'web5-exec-side-effect.txt')), 'the touch after sleep must not run');
     });
   });
 

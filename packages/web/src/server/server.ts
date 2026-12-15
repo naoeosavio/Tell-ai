@@ -1167,6 +1167,16 @@ app.post('/api/execute', async (req, res) => {
 
   serverState.commandsRun += 1;
   activeExecutions += 1;
+  // Abort → cancel (WEB-5): a client disconnect cancels the token; the core
+  // executor kills the whole process group instead of letting the command
+  // run to its timeout as an orphan. Listen on the response close, like
+  // `/api/delegate`: the request closes as soon as its body is consumed.
+  const token = create_cancellation_token();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      token.cancel();
+    }
+  });
   try {
     // One executor for the sandbox: the core owns the shell, the timeout and
     // the output cap, and kills the whole process group on timeout — `cmd &`
@@ -1176,6 +1186,7 @@ app.post('/api/execute', async (req, res) => {
       cwd: CWD,
       timeout_ms: EXEC_TIMEOUT_MS,
       max_output_bytes: EXEC_MAX_BUFFER,
+      cancellation: token,
     });
     // The exit code travels with the output: the browser-side loop formats
     // the round feedback through the core (`format_command_result`), which
@@ -1188,8 +1199,14 @@ app.post('/api/execute', async (req, res) => {
       exit_code: result.exit_code,
     });
   } catch (error: any) {
-    // The executor only throws for spawn/cancellation failures, never for a
-    // command exit status — report the message the same way the old path did.
+    if (token.cancelled) {
+      // The client went away and the group died with the abort: there is
+      // nobody left to answer.
+      return;
+    } else {
+      // The executor only throws for spawn failures, never for a command
+      // exit status — report the message the same way the old path did.
+    }
     return res.json({
       output: truncate_output(String(error?.message ?? error), EXEC_OUTPUT_MAX_BYTES),
       exit_code: EXEC_CANCELLED_EXIT_CODE,
