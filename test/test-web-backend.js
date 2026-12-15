@@ -1186,9 +1186,25 @@ test('chain: cancel mid-flight wins, finish keeps the run cancelled', () => {
     exitCode: 0,
     status: 'running',
   });
-  // The outcome is recorded, but the run never flips back to running.
+  // The run never flips back to running, and no execution event lands after
+  // the cancelled event (WEB-5, task_078): cancelled is the last word.
   assert.strictEqual(finished.status, 'cancelled');
   assert.strictEqual(store.getRun(created.runId).status, 'cancelled');
+  assert.ok(
+    !finished.events.some((e) => e.type === 'executed'),
+    'no executed event may follow a cancel',
+  );
+});
+
+test('chain: complete/fail after cancel keep the cancelled run (no resurrection)', () => {
+  const store = createChainStore();
+  const created = store.createRun([{ role: 'user', content: 'hi' }]);
+  store.cancelRun(created.runId);
+  assert.strictEqual(store.completeRun(created.runId, 'done').status, 'cancelled');
+  assert.strictEqual(store.failRun(created.runId, 'boom').status, 'cancelled');
+  const snap = store.getRun(created.runId);
+  assert.strictEqual(snap.status, 'cancelled');
+  assert.ok(!snap.events.some((e) => e.type === 'completed' || e.type === 'error'));
 });
 
 test('chain: stale expectedVersion is rejected without executing (TOCTOU)', () => {

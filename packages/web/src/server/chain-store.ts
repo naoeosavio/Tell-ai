@@ -572,12 +572,17 @@ export function createChainStore(options: ChainStoreOptions = {}): {
       if (run === undefined || run === null || entry === undefined || !entry.inFlight) {
         return null;
       } else {
-        // A cancel that landed mid-flight wins: the outcome is recorded for
-        // the audit trail, but a cancelled run never flips back to running.
+        // A cancel that landed mid-flight wins: the outcome event is dropped,
+        // so `cancelled` stays the last event (WEB-5: no `executed` after it),
+        // and a cancelled run never flips back to running.
         const wasCancelled = run.status === 'cancelled';
         const isChild = run.childPending?.decisionId === decisionId;
         const isParent = run.pending?.decisionId === decisionId;
-        stamp(run, { ...outcome, decisionId });
+        if (wasCancelled) {
+          // Terminal already — nothing is stamped after `cancelled`.
+        } else {
+          stamp(run, { ...outcome, decisionId });
+        }
         if (isParent) {
           run.pending = null;
         } else if (isChild) {
@@ -640,6 +645,9 @@ export function createChainStore(options: ChainStoreOptions = {}): {
       const run = live(runId);
       if (run === null) {
         return null;
+      } else if (run.status === 'cancelled') {
+        // Cancel is terminal: completing must never resurrect the run.
+        return takeSnapshot(run);
       } else {
         if (text !== undefined) {
           run.text = clampText(text);
@@ -659,6 +667,9 @@ export function createChainStore(options: ChainStoreOptions = {}): {
       const run = live(runId);
       if (run === null) {
         return null;
+      } else if (run.status === 'cancelled') {
+        // Cancel is terminal: failing must never overwrite it.
+        return takeSnapshot(run);
       } else {
         run.text = clampText(text);
         stamp(run, { type: 'error', text: clampText(text) });

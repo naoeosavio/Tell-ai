@@ -178,7 +178,13 @@ not change. Without the hook, the denial is the only signal.
 - `CancellationToken` (`cancelled` + `on_cancel` returning unsubscribe) — no
   direct `AbortController`; core adapters translate it outside this contract.
   Helpers: `never_cancelled()`, `cancelled_token()`,
-  `create_cancellation_token()`.
+  `create_cancellation_token()`. The runtime always forwards a token to the
+  executor. It forwards your token, or a never-cancelled stand-in when you
+  give none. Create one token per execution when you need a mid-flight stop.
+  Pass it in `ExecutorOptions.cancellation`. Call `cancel()` to stop the
+  execution. The Node executor kills the whole process group on cancel. The
+  Web chain cancel (task_078) uses this contract per approval decision. The
+  CLI SIGINT handler (task_085) will reuse the same contract.
 
 Resolved-option precedence (applied by the caller, core): explicit options >
 host environment adapter > resolved project/user config > defaults. The SDK

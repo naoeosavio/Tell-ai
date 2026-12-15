@@ -447,6 +447,61 @@ const childResolvers = new Map<
 >();
 
 /**
+ * In-flight execution tokens per chain run (WEB-5, task_078).
+ *
+ * Each approved execution gets a fresh token from `create_cancellation_token`.
+ * `begin_chain_exec_token` registers the token for its run and `end` removes
+ * it in a `finally`, so no token leaks into the next decision of the run.
+ * `cancel_chain_exec_tokens` aborts every live token of the run; the core
+ * executor then kills the whole process group. The store stays the logical
+ * truth (`cancelled`); the token abort is only the physical kill.
+ */
+const chainExecTokens = new Map<string, Set<ReturnType<typeof create_cancellation_token>>>();
+
+/**
+ * Creates and registers one execution token for a chain run.
+ *
+ * @param runId - Run that owns the execution.
+ * @returns The token and its `end` deregistration (call `end` in a `finally`).
+ */
+function begin_chain_exec_token(runId: string): {
+  token: ReturnType<typeof create_cancellation_token>;
+  end: () => void;
+} {
+  const token = create_cancellation_token();
+  const live = chainExecTokens.get(runId) ?? new Set<typeof token>();
+  live.add(token);
+  chainExecTokens.set(runId, live);
+  return {
+    token,
+    end: () => {
+      live.delete(token);
+      if (live.size === 0) {
+        chainExecTokens.delete(runId);
+      } else {
+        // Other executions of this run are still live — keep the entry.
+      }
+    },
+  };
+}
+
+/**
+ * Aborts every in-flight execution token of a chain run (physical kill).
+ *
+ * @param runId - Run whose executions must stop now.
+ */
+function cancel_chain_exec_tokens(runId: string): void {
+  const live = chainExecTokens.get(runId);
+  if (live === undefined) {
+    // Nothing in flight — no process to kill.
+  } else {
+    for (const token of [...live]) {
+      token.cancel();
+    }
+  }
+}
+
+/**
  * Map key for one child wait. The run id namespaces the decision id.
  *
  * @param runId - Run that owns the wait.
@@ -570,6 +625,7 @@ function dropContinuationIfTerminal(runId: string, snapshot: ChainRunSnapshot | 
     snapshot.status === 'cancelled';
   if (terminal) {
     chainContinuations.delete(runId);
+    cancel_chain_exec_tokens(runId);
     resolveChildResolversDenied(runId);
   } else {
     // Still advancing — the next confirm needs the stored context.
@@ -586,6 +642,7 @@ function pruneContinuations(): void {
   for (const runId of [...chainContinuations.keys()]) {
     if (chainStore.getRun(runId) === null) {
       chainContinuations.delete(runId);
+      cancel_chain_exec_tokens(runId);
       resolveChildResolversDenied(runId);
     }
   }
@@ -1242,6 +1299,9 @@ app.post('/api/delegate', async (req, res) => {
             cwd: CWD,
             timeout_ms: EXEC_TIMEOUT_MS,
             max_output_bytes: EXEC_MAX_BUFFER,
+            // Forward the runner token: a client abort now kills the child
+            // process group mid-execution, not only at round boundaries.
+            ...(exec_options.cancellation !== undefined ? { cancellation: exec_options.cancellation } : {}),
           });
         } finally {
           activeExecutions -= 1;
@@ -1861,14 +1921,31 @@ function new_web_runner(modelSpec: string, cancellation?: CancellationToken, run
     model: build_delegation_model(modelSpec),
     executor: async (exec_options) => {
       activeExecutions += 1;
+      // One fresh token per child execution (WEB-5): the chain cancel aborts
+      // it and the core executor kills the process group. The runtime always
+      // forwards a token (a never-cancelled stand-in when the runner has
+      // none), so freshness cannot key on presence: register ours for the
+      // run and let an upstream cancel (stateless delegate) trip it too.
+      const exec_token = runId !== undefined ? begin_chain_exec_token(runId) : null;
+      const off_upstream =
+        exec_token !== null && exec_options.cancellation !== undefined
+          ? exec_options.cancellation.on_cancel(() => exec_token.token.cancel())
+          : null;
       try {
         return await run_guarded_execute({
           script: exec_options.script,
           cwd: CWD,
           timeout_ms: EXEC_TIMEOUT_MS,
           max_output_bytes: EXEC_MAX_BUFFER,
+          ...(exec_token !== null
+            ? { cancellation: exec_token.token }
+            : exec_options.cancellation !== undefined
+              ? { cancellation: exec_options.cancellation }
+              : {}),
         });
       } finally {
+        off_upstream?.();
+        exec_token?.end();
         activeExecutions -= 1;
       }
     },
@@ -1965,13 +2042,24 @@ function chain_runner_for(runId: string, modelSpec: string): DelegationRunner {
 async function runChainScript(runId: string, script: string): Promise<void> {
   serverState.commandsRun += 1;
   activeExecutions += 1;
+  // One token per Auto-Run submission (WEB-5): POST cancel aborts it and the
+  // core executor kills the process group instead of waiting out the sleep.
+  const exec_token = begin_chain_exec_token(runId);
   try {
     const result = await run_guarded_execute({
       script,
       cwd: CWD,
       timeout_ms: EXEC_TIMEOUT_MS,
       max_output_bytes: EXEC_MAX_BUFFER,
+      cancellation: exec_token.token,
     });
+    const live_run = chainStore.getRun(runId);
+    if (live_run === null || live_run.status === 'cancelled') {
+      // Cancel landed mid-flight: record nothing after `cancelled`.
+      return;
+    } else {
+      // Still live — record the execution below.
+    }
     // Core verdict, core wording: non-zero exits record the failed variant
     // (with the FAILED self-healing preamble), never the executed wording.
     const record = build_chain_command_record({
@@ -1990,8 +2078,13 @@ async function runChainScript(runId: string, script: string): Promise<void> {
       chainStore.appendEvent(runId, { type: 'executed', script, output: record.output, exitCode: result.exit_code });
     }
   } catch (error: unknown) {
-    // Spawn/cancellation failure (exit statuses never throw): the core
-    // self-heals through FAILED feedback instead of failing the run.
+    if (exec_token.token.cancelled || chainStore.getRun(runId)?.status === 'cancelled') {
+      // Cancelled mid-flight: the process is dead; no feedback follows it.
+      return;
+    } else {
+      // Spawn failure (exit statuses never throw): the core self-heals
+      // through FAILED feedback instead of failing the run.
+    }
     const record = build_chain_command_record({
       script,
       stdout: model_error_message(error) || 'command executor failed',
@@ -2004,6 +2097,7 @@ async function runChainScript(runId: string, script: string): Promise<void> {
     chainStore.pushMessage(runId, { role: 'user', content: record.message });
     chainStore.appendEvent(runId, { type: 'failed', script, output: record.output });
   } finally {
+    exec_token.end();
     activeExecutions -= 1;
   }
 }
@@ -2502,6 +2596,10 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
   } else {
     serverState.commandsRun += 1;
     activeExecutions += 1;
+    // One token per approval decision (WEB-5): POST cancel aborts it, the
+    // core executor kills the process group, and `end` in the finally below
+    // deregisters it so nothing leaks into the next decision of this run.
+    const exec_token = begin_chain_exec_token(runId);
     try {
       // Same core executor as /api/execute: the exit status never throws.
       // Verdict and wording are the core's — a non-zero exit records the
@@ -2512,6 +2610,7 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
         cwd: CWD,
         timeout_ms: EXEC_TIMEOUT_MS,
         max_output_bytes: EXEC_MAX_BUFFER,
+        cancellation: exec_token.token,
       });
       const record = build_chain_command_record({
         script,
@@ -2550,8 +2649,15 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
       // closed without recording a fabricated execution.
       const snapshot = denyChainScript(runId, decisionId, script, 'executor-error', String(error?.message ?? error));
       dropContinuationIfTerminal(runId, snapshot);
-      return res.status(500).json({ error: 'command executor failed', run: snapshot });
+      if (snapshot?.status === 'cancelled') {
+        // The cancel killed the process mid-flight: answer the cancelled
+        // snapshot, not an executor error for a user-requested stop.
+        return res.json(snapshot);
+      } else {
+        return res.status(500).json({ error: 'command executor failed', run: snapshot });
+      }
     } finally {
+      exec_token.end();
       activeExecutions -= 1;
     }
   }

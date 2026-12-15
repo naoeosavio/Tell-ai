@@ -105,6 +105,23 @@ assert.ok(fs.existsSync(DIST_SERVER), `bundle missing: ${DIST_SERVER} (run the w
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// WEB-5 (task_078): pids of `tail -f hello.txt` processes via /proc. The
+// delegation child policy denies `sleep` (medium-unknown family), so the
+// long-running child probe is a `tail -f` on the file bootDelegate seeds.
+function find_tail_pids() {
+  const found = [];
+  for (const entry of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry) || Number(entry) === process.pid) continue;
+    try {
+      const cmdline = fs.readFileSync(`/proc/${entry}/cmdline`, 'utf8');
+      if (cmdline.includes('tail') && cmdline.includes('hello.txt')) found.push(Number(entry));
+    } catch {
+      // Exited between listing and reading — skip it.
+    }
+  }
+  return found;
+}
+
 // Boots a live bundle and resolves its base URL once the readiness probe answers.
 // Shared by every live-server suite (routes, tell transport, initial prompt).
 async function waitForServer(proc, timeoutMs = 45000, probePath = '/api/config') {
@@ -2223,11 +2240,23 @@ describe('web sandbox: chain routes', () => {
         const messages = Array.isArray(payload.messages) ? payload.messages : [];
         const last = messages[messages.length - 1];
         const content = typeof last?.content === 'string' ? last.content : '';
+        const joined = messages.map((m) => (typeof m?.content === 'string' ? m.content : '')).join('\n');
         const done =
           content.startsWith('Executed command:') ||
           content.startsWith('Command failed') ||
           content.startsWith('Skipped by user:');
-        const reply = done ? FINAL_REPLY : SCRIPT_REPLY;
+        // WEB-5 (task_078): content-driven replies for the cancel-in-flight and
+        // sequential-approval probes. Stateless: the history decides the turn.
+        let reply = done ? FINAL_REPLY : SCRIPT_REPLY;
+        if (joined.includes('sleep please')) {
+          reply = '<RUN>echo $$ > web5.pid; sleep 8; touch web5-side-effect.txt</RUN>';
+        } else if (joined.includes('two-step')) {
+          reply = !joined.includes('echo one')
+            ? '<RUN>echo one</RUN>'
+            : joined.includes('echo two')
+              ? FINAL_REPLY
+              : '<RUN>echo two</RUN>';
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -2478,6 +2507,111 @@ describe('web sandbox: chain routes', () => {
       const again = await postJson(base, `/api/chain/${run.runId}/cancel`, {});
       assert.strictEqual(again.status, 200);
       assert.strictEqual((await again.json()).status, 'cancelled');
+    });
+  });
+
+  describe('WEB-5 cancel kills the in-flight command (task_078)', () => {
+    let handle;
+    let base;
+
+    before(async () => {
+      handle = bootChain();
+      base = await handle.basePromise;
+    });
+
+    after(() => shutdown(handle));
+
+    it('cancel during an approved sleep kills the process and leaves no executed event', async () => {
+      const run = await (await createRun(base, 'sleep please')).json();
+      assert.strictEqual(run.status, 'awaiting_approval');
+      const body = {
+        decisionId: run.pending.decisionId,
+        expectedVersion: run.pending.expectedVersion,
+        decision: 'approve',
+      };
+      const confirmPromise = postJson(base, `/api/chain/${run.runId}/confirm`, body)
+        .then((r) => r.json())
+        .catch(() => null);
+      // The executor writes its pid, then sleeps: wait for real execution.
+      const pidPath = path.join(handle.dir, 'web5.pid');
+      let pid = 0;
+      for (let i = 0; i < 50 && !(pid > 0); i += 1) {
+        try {
+          pid = Number(fs.readFileSync(pidPath, 'utf8').trim());
+        } catch {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
+      assert.ok(Number.isInteger(pid) && pid > 0, 'executor must be running (pid file) before cancel');
+      const cancelled = await (await postJson(base, `/api/chain/${run.runId}/cancel`, {})).json();
+      assert.strictEqual(cancelled.status, 'cancelled');
+      const settled = await Promise.race([
+        confirmPromise,
+        new Promise((r) => setTimeout(() => r('timeout'), 3000)),
+      ]);
+      assert.notStrictEqual(settled, 'timeout', 'confirm must settle soon after cancel, not after sleep 8');
+      assert.strictEqual(settled.status, 'cancelled');
+      let is_alive = true;
+      for (let i = 0; i < 20 && is_alive; i += 1) {
+        try {
+          process.kill(pid, 0);
+        } catch {
+          is_alive = false;
+        }
+        if (is_alive) await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.strictEqual(is_alive, false, 'the process group leader must die on cancel');
+      const replay = await (await fetch(`${base}/api/chain/${run.runId}`)).json();
+      assert.strictEqual(replay.status, 'cancelled');
+      const cancel_index = replay.events.findIndex((e) => e.type === 'cancelled');
+      assert.ok(cancel_index >= 0, 'replay must carry the cancelled event');
+      assert.ok(
+        !replay.events.slice(cancel_index).some((e) => e.type === 'executed' || e.type === 'failed'),
+        'no executed/failed event may follow the cancelled event',
+      );
+      assert.ok(!fs.existsSync(path.join(handle.dir, 'web5-side-effect.txt')), 'the touch after sleep must not run');
+      const late = await postJson(base, `/api/chain/${run.runId}/confirm`, body);
+      assert.strictEqual(late.status, 409);
+      assert.strictEqual((await late.json()).error, 'run_cancelled');
+    });
+  });
+
+  describe('WEB-5 sequential approvals share no token (task_078)', () => {
+    let handle;
+    let base;
+
+    before(async () => {
+      handle = bootChain();
+      base = await handle.basePromise;
+    });
+
+    after(() => shutdown(handle));
+
+    it('two sequential approvals in one run both execute', async () => {
+      const run = await (await createRun(base, 'two-step please')).json();
+      assert.strictEqual(run.status, 'awaiting_approval');
+      assert.strictEqual(run.pending.script, 'echo one');
+      const first = await (
+        await postJson(base, `/api/chain/${run.runId}/confirm`, {
+          decisionId: run.pending.decisionId,
+          expectedVersion: run.pending.expectedVersion,
+          decision: 'approve',
+        })
+      ).json();
+      assert.strictEqual(first.status, 'awaiting_approval');
+      assert.strictEqual(first.pending.script, 'echo two');
+      const second = await (
+        await postJson(base, `/api/chain/${run.runId}/confirm`, {
+          decisionId: first.pending.decisionId,
+          expectedVersion: first.pending.expectedVersion,
+          decision: 'approve',
+        })
+      ).json();
+      assert.strictEqual(second.status, 'completed');
+      assert.deepStrictEqual(
+        second.events.filter((e) => e.type === 'executed').map((e) => e.script),
+        ['echo one', 'echo two'],
+      );
     });
   });
 
@@ -3516,6 +3650,124 @@ describe('web sandbox: delegation (sub-tell)', () => {
       await res.json().catch(() => ({}));
       await pollRun(runB.runId, (run) => run.status === 'completed', 'run B completed');
       assert.ok(!fs.existsSync(path.join(handle.dir, 'beta.txt')), 'skipped script of child B never executed');
+    });
+  });
+
+  describe('WEB-5 cancel kills an approved child execution (task_078)', () => {
+    let stub;
+    let handle;
+    let base;
+
+    before(async () => {
+      stub = await startDelegateStub((content) => {
+        if (content === 'please build slow') return '<SUBTASK>make slow file</SUBTASK>';
+        if (content.includes('make slow file')) return '<RUN>tail -f hello.txt</RUN>';
+        if (content.includes('Executed command:')) return 'Child built.';
+        if (content.includes('Task result (')) return 'Build done.';
+        return 'Final answer.';
+      });
+      // No -y: the child parks on the run snapshot until confirm answers.
+      handle = bootDelegate(['-m', 'q', '-t', '%web5-chain', '--prompt', 'cancel child'], {
+        LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1`,
+      });
+      base = await handle.basePromise;
+    });
+
+    after(async () => {
+      await shutdown(handle);
+      stub.server.closeAllConnections?.();
+      stub.server.close();
+    });
+
+    it('POST cancel aborts the child token and the process group dies', async () => {
+      const created = await (
+        await postJson(base, '/api/chain', { messages: [{ role: 'user', content: 'please build slow' }] })
+      ).json();
+      let parked = null;
+      for (let i = 0; i < 4 && parked === null; i += 1) {
+        await sleep(600);
+        const snapshot = await (await fetch(`${base}/api/chain/${created.runId}`)).json();
+        if (snapshot.childPending !== null) parked = snapshot;
+      }
+      assert.ok(parked !== null, 'child must park before approval');
+      const approved = await postJson(base, `/api/chain/${created.runId}/confirm`, {
+        decisionId: parked.childPending.decisionId,
+        expectedVersion: parked.childPending.expectedVersion,
+        decision: 'approve',
+      });
+      assert.strictEqual(approved.status, 200);
+      await approved.json().catch(() => ({}));
+      // The delegation runs in background: wait until the child really executes.
+      // Baseline first: tails leaked by an earlier failure must not count.
+      const baseline = new Set(find_tail_pids());
+      const fresh_pids = () => find_tail_pids().filter((pid) => !baseline.has(pid));
+      let pids = fresh_pids();
+      for (let i = 0; i < 50 && pids.length === 0; i += 1) {
+        pids = fresh_pids();
+        if (pids.length === 0) await sleep(100);
+      }
+      assert.ok(pids.length > 0, 'child executor must be running (tail -f) before cancel');
+      const cancelled = await (await postJson(base, `/api/chain/${created.runId}/cancel`, {})).json();
+      assert.strictEqual(cancelled.status, 'cancelled');
+      pids = fresh_pids();
+      for (let i = 0; i < 30 && pids.length > 0; i += 1) {
+        await sleep(100);
+        pids = fresh_pids();
+      }
+      assert.strictEqual(pids.length, 0, 'the child process must die on cancel');
+      const replay = await (await fetch(`${base}/api/chain/${created.runId}`)).json();
+      assert.strictEqual(replay.status, 'cancelled');
+      assert.ok(!replay.events.some((e) => e.type === 'executed'), 'no executed event after cancel');
+    });
+  });
+
+  describe('WEB-5 client abort kills a stateless delegate child (task_078)', () => {
+    let stub;
+    let handle;
+    let base;
+
+    before(async () => {
+      stub = await startDelegateStub((content) => {
+        if (content.includes('Executed command:')) return 'Child built.';
+        if (content.includes('slow objective')) return '<RUN>tail -f hello.txt</RUN>';
+        return 'Final answer.';
+      });
+      handle = bootDelegate(['-m', 'q', '-t', '%web5-delegate', '--prompt', 'abort child', '-y'], {
+        LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1`,
+      });
+      base = await handle.basePromise;
+    });
+
+    after(async () => {
+      await shutdown(handle);
+      stub.server.closeAllConnections?.();
+      stub.server.close();
+    });
+
+    it('aborting the request cancels the child token and kills the group', async () => {
+      const controller = new AbortController();
+      const pending = fetch(`${base}/api/delegate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'build', objective: 'slow objective' }),
+        signal: controller.signal,
+      }).catch(() => null);
+      const baseline = new Set(find_tail_pids());
+      const fresh_pids = () => find_tail_pids().filter((pid) => !baseline.has(pid));
+      let pids = fresh_pids();
+      for (let i = 0; i < 50 && pids.length === 0; i += 1) {
+        pids = fresh_pids();
+        if (pids.length === 0) await sleep(100);
+      }
+      assert.ok(pids.length > 0, 'delegate child must be running (tail -f) before abort');
+      controller.abort();
+      await pending;
+      pids = fresh_pids();
+      for (let i = 0; i < 30 && pids.length > 0; i += 1) {
+        await sleep(100);
+        pids = fresh_pids();
+      }
+      assert.strictEqual(pids.length, 0, 'the delegate child process must die on client abort');
     });
   });
 

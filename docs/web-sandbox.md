@@ -388,7 +388,10 @@ model directly.
   approval instead and approve runs the server-kept script);
   a cancel that lands mid-flight wins and the run stays cancelled.
 - `POST /api/chain/:runId/cancel` — invalidates the run and its pending
-  approval (idempotent).
+  approval (idempotent). It also aborts the in-flight execution token. The
+  core executor then kills the whole process group at once. An approved long
+  command stops now; it does not run to its timeout. No event follows the
+  `cancelled` event.
 
 `no-exec` denies carry `reason: 'disabled'` with `source: '--no-exec'`
 (never `reason: 'no-exec'`). An edited command in the confirm card never
