@@ -182,7 +182,9 @@ not change. Without the hook, the denial is the only signal.
   executor. It forwards your token, or a never-cancelled stand-in when you
   give none. Create one token per execution when you need a mid-flight stop.
   Pass it in `ExecutorOptions.cancellation`. Call `cancel()` to stop the
-  execution. The Node executor kills the whole process group on cancel. The
+  execution. The Node executor kills the process tree on cancel (cgroup
+  v2 when the host allows it, then descendants, then the process group).
+  The
   Web chain cancel (task_078) uses this contract per approval decision. The
   CLI SIGINT handler (task_085) will reuse the same contract.
 

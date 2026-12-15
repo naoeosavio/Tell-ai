@@ -157,6 +157,52 @@ describe('create_node_executor limits', () => {
     assert.ok(!alive(), `the timed-out background sleeper (pid ${pid}) must be gone`);
   });
 
+  it('kills a setsid escapee on cancel (tree kill beyond the process group)', async () => {
+    const executor = core.create_node_executor();
+    const token = core.create_cancellation_token();
+    const marker = `core-setsid-${process.pid}-${Date.now()}`;
+    const pid_file = `/tmp/${marker}.pid`;
+    // `setsid` puts the sleeper in a new session/group: a group kill (-pid)
+    // misses it. Only a descendant-tree kill (or a cgroup kill) reaches it.
+    const script = `rm -f ${pid_file}; setsid sleep 30 & echo $! > ${pid_file}; sleep 30`;
+    const pending = executor({ script, timeout_ms: 10_000, cancellation: token });
+    let pid = 0;
+    const started = Date.now();
+    while (Date.now() - started < 5_000 && !(pid > 0)) {
+      try {
+        pid = Number(fs.readFileSync(pid_file, 'utf8').trim());
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+    assert.ok(Number.isInteger(pid) && pid > 0, 'the setsid sleeper must report its pid before cancel');
+    token.cancel();
+    await assert.rejects(pending, /cancelled/);
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline && alive()) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    const gone = !alive();
+    if (!gone) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Already gone — nothing to clean up.
+      }
+    } else {
+      // Dead on its own — nothing to clean up.
+    }
+    assert.ok(gone, `the setsid escapee (pid ${pid}) must die on cancel, not run to its sleep end`);
+  });
+
   it('cancels mid-run through the structural token', async () => {
     const token = core.create_cancellation_token();
     const executor = core.create_node_executor();

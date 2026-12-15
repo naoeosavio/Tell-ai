@@ -496,24 +496,178 @@ function cut_to_bytes(text: string, max_bytes: number): string {
   return buffer.subarray(0, end).toString('utf8');
 }
 
+/** Max descendants collected for a tree kill (bounds the `/proc` scan). */
+const EXEC_TREE_KILL_MAX = 512;
+
+/** Unified cgroup v2 root (presence of `cgroup.controllers` marks v2). */
+const CGROUP_ROOT = '/sys/fs/cgroup';
+
+/**
+ * Cached cgroup probe result (`undefined` = not probed yet, `null` = the
+ * host cannot create cgroups and the tree/group kill below is the path).
+ */
+let cgroup_root_cache: string | null | undefined;
+
+/**
+ * Collects descendant pids of a leader from `/proc` (deepest first).
+ *
+ * A `setsid` escapee keeps its `ppid` pointing at the leader shell, so the
+ * tree walk reaches what a process-group kill misses. A double-fork daemon
+ * reparents to init and escapes the walk — only the cgroup kill covers it.
+ * Non-Linux hosts (no `/proc`) collect nothing and keep the group kill.
+ *
+ * @param root_pid - Group leader pid to walk from.
+ * @returns Descendant pids, deepest first (`SIGTERM`/`SIGKILL` order).
+ */
+function descendant_pids(root_pid: number): number[] {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync('/proc');
+  } catch {
+    return [];
+  }
+  const children_of = new Map<number, number[]>();
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) {
+      // Not a pid directory — skip it.
+    } else {
+      try {
+        const stat = fs.readFileSync(`/proc/${entry}/stat`, 'utf8');
+        // `comm` may contain spaces and parens: fields restart after the
+        // last `)` as `state ppid pgrp ...`.
+        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        const ppid = Number(fields[1]);
+        if (Number.isInteger(ppid)) {
+          const siblings = children_of.get(ppid) ?? [];
+          siblings.push(Number(entry));
+          children_of.set(ppid, siblings);
+        } else {
+          // Unparseable stat — the entry contributes no edge.
+        }
+      } catch {
+        // Exited during the scan — no edge to add.
+      }
+    }
+  }
+  const collected: number[] = [];
+  const queue = [root_pid];
+  while (queue.length > 0 && collected.length < EXEC_TREE_KILL_MAX) {
+    const current = queue.shift() ?? root_pid;
+    for (const child of children_of.get(current) ?? []) {
+      collected.push(child);
+      queue.push(child);
+    }
+  }
+  return collected.reverse();
+}
+
+/**
+ * Sends one signal to every descendant (deepest first), then the group.
+ *
+ * @param pid - Process id of the group leader.
+ * @param signal - Signal to send (`SIGTERM` first pass, `SIGKILL` late pass).
+ */
+function signal_process_tree(pid: number | undefined, signal: 'SIGTERM' | 'SIGKILL'): void {
+  if (pid === undefined) {
+    return;
+  } else {
+    for (const target of descendant_pids(pid)) {
+      try {
+        process.kill(target, signal);
+      } catch {
+        // Already exited — the next target still gets its signal.
+      }
+    }
+    try {
+      process.kill(-pid, signal);
+    } catch {
+      try {
+        process.kill(pid, signal);
+      } catch {
+        // Already exited — nothing to kill.
+      }
+    }
+  }
+}
+
 /**
  * Kills a spawned process group (detached `spawn`), then the leader.
  *
  * @param pid - Process id of the group leader.
  */
 function kill_process_group(pid: number | undefined): void {
-  if (pid === undefined) {
-    return;
+  signal_process_tree(pid, 'SIGTERM');
+}
+
+/**
+ * Probes whether this host lets the process create cgroups (once, cached).
+ *
+ * @returns The cgroup root when writable, else `null` (tree/group path).
+ */
+function resolve_cgroup_root(): string | null {
+  if (cgroup_root_cache !== undefined) {
+    return cgroup_root_cache;
   } else {
+    cgroup_root_cache = null;
     try {
-      process.kill(-pid, 'SIGTERM');
+      if (!fs.existsSync(path.join(CGROUP_ROOT, 'cgroup.controllers'))) {
+        // Not a unified v2 hierarchy — no cgroup path on this host.
+      } else {
+        const probe_dir = path.join(CGROUP_ROOT, `.tell-exec-probe-${process.pid}`);
+        fs.mkdirSync(probe_dir);
+        fs.rmdirSync(probe_dir);
+        cgroup_root_cache = CGROUP_ROOT;
+      }
+    } catch {
+      // Unwritable cgroupfs (container, non-delegated root) — stay cached off.
+    }
+    return cgroup_root_cache;
+  }
+}
+
+/**
+ * Moves one spawned leader into its own cgroup (membership survives fork,
+ * `setsid` and double-fork, so a later `cgroup.kill` reaches every member).
+ *
+ * @param pid - Process id of the spawned leader.
+ * @returns The cgroup dir, or `null` when cgroups are unavailable.
+ */
+function join_exec_cgroup(pid: number): string | null {
+  const root = resolve_cgroup_root();
+  if (root === null) {
+    return null;
+  } else {
+    const dir = path.join(root, `tell-exec-${pid}`);
+    try {
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, 'cgroup.procs'), `${pid}\n`);
+      return dir;
     } catch {
       try {
-        process.kill(pid, 'SIGTERM');
+        fs.rmdirSync(dir);
       } catch {
-        // Already exited — nothing to kill.
+        // Never created or already busy — no cgroup to hand back.
       }
+      return null;
     }
+  }
+}
+
+/**
+ * Kills every member of one exec cgroup and removes the empty dir.
+ *
+ * @param dir - Cgroup dir created by `join_exec_cgroup`.
+ */
+function kill_exec_cgroup(dir: string): void {
+  try {
+    fs.writeFileSync(path.join(dir, 'cgroup.kill'), '1\n');
+  } catch {
+    // Already gone or emptied — the tree/group signals still run.
+  }
+  try {
+    fs.rmdirSync(dir);
+  } catch {
+    // Busy while members die — the run cleanup retries the removal.
   }
 }
 
@@ -545,6 +699,9 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
   const { script, shell, cwd, env, timeout_ms, max_output_bytes, token } = input;
   return new Promise<ExecutorResult>((resolve, reject) => {
     const child = spawn(shell, ['-c', script], { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Best-effort cgroup membership: when the host allows it, a later
+    // `cgroup.kill` reaches even `setsid`/double-fork escapees.
+    const cgroup_dir = child.pid !== undefined ? join_exec_cgroup(child.pid) : null;
     let stdout = '';
     let stderr = '';
     let stdout_bytes = 0;
@@ -576,20 +733,36 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
     const cleanup = (): void => {
       clearTimeout(timeout);
       unsubscribe_cancel();
+      if (cgroup_dir !== null) {
+        try {
+          fs.rmdirSync(cgroup_dir);
+        } catch {
+          // Busy or already removed by the kill path — nothing to retry here.
+        }
+      } else {
+        // No cgroup on this path — nothing to remove.
+      }
+    };
+
+    const stop_tree = (): void => {
+      if (cgroup_dir !== null) {
+        kill_exec_cgroup(cgroup_dir);
+      } else {
+        // No cgroup on this host — the tree/group kill below is the path.
+      }
+      kill_process_group(child.pid);
     };
 
     const kill_late = (): void => {
       if (child.exitCode !== null || child.signalCode !== null) {
         return;
-      }
-      try {
-        if (child.pid !== undefined) {
-          process.kill(-child.pid, 'SIGKILL');
+      } else {
+        if (cgroup_dir !== null) {
+          kill_exec_cgroup(cgroup_dir);
         } else {
-          // No group leader — the TERM above already covered it.
+          // No cgroup on this host — the tree SIGKILL below is the path.
         }
-      } catch {
-        // Already gone — nothing to force.
+        signal_process_tree(child.pid, 'SIGKILL');
       }
     };
 
@@ -619,7 +792,7 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
         stderr += text;
       }
       if (stdout_bytes + stderr_bytes > max_output_bytes) {
-        kill_process_group(child.pid);
+        stop_tree();
         arm_kill_late();
         const truncated = cut_to_bytes(`${stdout}\n${stderr}`, max_output_bytes);
         stop_collecting();
@@ -632,7 +805,7 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
     const timeout = setTimeout(
       () => {
         timed_out = true;
-        kill_process_group(child.pid);
+        stop_tree();
         arm_kill_late();
         stop_collecting();
         finish({
@@ -646,7 +819,7 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
 
     const unsubscribe_cancel: () => void =
       token?.on_cancel(() => {
-        kill_process_group(child.pid);
+        stop_tree();
         arm_kill_late();
         stop_collecting();
         fail(new Error('cancelled'));
