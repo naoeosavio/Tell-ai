@@ -30,6 +30,17 @@ import {
 const MAIN_CONTEXT_FILE = 'main.txt';
 /** Pattern of a delegation child record (`delegate-NNN.txt`, optionally `-<runid>` suffixed). */
 const CHILD_RECORD_PATTERN = /^(delegate|subtask)-\d+(?:-[a-z0-9]+)?\.txt$/;
+/** File inside a claim marker carrying the holder identity. */
+const CLAIM_HOLDER_FILE = 'holder';
+/**
+ * Age after which a holder-less claim marker counts as stale, in ms.
+ *
+ * The marker-to-directory claim takes milliseconds; the holder file lands
+ * one write after the marker mkdir, so only a crash in that narrow window
+ * leaves a holder-less marker. Thirty seconds is far beyond any real claim
+ * and far below a human noticing a burned number.
+ */
+const CLAIM_MARKER_STALE_MS = 30_000;
 /** In-flight number claim marker (`.task-NNN.claim` in the context root). */
 const CLAIM_MARKER_PATTERN = /^\.task-(\d+)\.claim$/;
 /** Number prefix of one claimed id (`task-001-...`), for the claim marker. */
@@ -188,6 +199,10 @@ function claim_marker_file(context_dir: string, number: number): string {
 /**
  * Lists the numbers held by in-flight claim markers.
  *
+ * A marker holds its number only while its holder lives: a crashed claim
+ * (marker written, task directory never created) must not burn the number
+ * forever, so stale markers are skipped here and reclaimed by the claim.
+ *
  * @param context_dir - Context root.
  * @returns The claimed numbers, empty when the root is missing.
  */
@@ -203,11 +218,45 @@ function list_claim_numbers(context_dir: string): number[] {
     const match = CLAIM_MARKER_PATTERN.exec(name);
     if (match?.[1] === undefined) {
       // Not a claim marker: it cannot hold a task number.
+    } else if (is_stale_claim_marker(path.join(context_dir, name))) {
+      // The claiming run is gone: the number is free again.
     } else {
       numbers.push(Number(match[1]));
     }
   }
   return numbers;
+}
+
+/**
+ * Tells whether one claim marker no longer represents a live claim.
+ *
+ * With a readable holder identity the marker is stale exactly when the
+ * holder is not alive (dead pid, recycled pid, or a previous boot). A
+ * holder-less marker is the crash window between the marker mkdir and the
+ * holder write: it counts as live until it is older than
+ * `CLAIM_MARKER_STALE_MS`, so a claim in that window still dodges.
+ *
+ * @param marker - The marker directory path.
+ * @returns True when the number may be reclaimed.
+ */
+function is_stale_claim_marker(marker: string): boolean {
+  let holder_text = '';
+  try {
+    holder_text = fs.readFileSync(path.join(marker, CLAIM_HOLDER_FILE), 'utf8');
+  } catch {
+    holder_text = '';
+  }
+  const identity = parse_holder_identity(holder_text);
+  if (identity !== null) {
+    return !is_holder_alive(identity);
+  } else {
+    try {
+      return Date.now() - fs.statSync(marker).mtimeMs > CLAIM_MARKER_STALE_MS;
+    } catch {
+      // The marker raced away; its number is free either way.
+      return true;
+    }
+  }
 }
 
 /**
@@ -246,12 +295,32 @@ export function reserve_task_dir(context_dir: string, reference: string | null, 
         let marker_claimed = false;
         try {
           fs.mkdirSync(marker, { mode: 0o700 });
+          fs.writeFileSync(path.join(marker, CLAIM_HOLDER_FILE), `${holder_identity()}\n`, {
+            encoding: 'utf8',
+            mode: 0o600,
+            flag: 'wx',
+          });
           marker_claimed = true;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-            // A rival holds this number right now: the next pass re-lists
-            // (its directory or its marker both count) and dodges.
+            // A rival holds this number right now — or crashed holding it:
+            // reclaim a stale marker, then the next pass re-lists (its
+            // directory or its live marker both count) and settles.
+            if (is_stale_claim_marker(marker)) {
+              try {
+                fs.rmSync(marker, { recursive: true, force: true });
+              } catch {
+                // A rival reclaimed it first; the retry re-lists anyway.
+              }
+            } else {
+              // Live holder: the next pass dodges to the next number.
+            }
           } else {
+            try {
+              fs.rmSync(marker, { recursive: true, force: true });
+            } catch {
+              // Nothing landed; the error below is the real signal.
+            }
             throw error;
           }
         }
@@ -270,7 +339,7 @@ export function reserve_task_dir(context_dir: string, reference: string | null, 
             }
           } finally {
             try {
-              fs.rmdirSync(marker);
+              fs.rmSync(marker, { recursive: true, force: true });
             } catch {
               // The marker is gone already; the number stays taken by the dir.
             }
@@ -438,26 +507,130 @@ function is_pid_alive(pid: number): boolean {
   }
 }
 
+/** Identity of one lock/marker holder: pid + boot id + process starttime. */
+type HolderIdentity = {
+  /** Holder process id. */
+  pid: number;
+  /** Kernel boot id at write time ('' where the platform hides it). */
+  boot_id: string;
+  /** Process starttime ticks since boot ('' where the platform hides it). */
+  starttime: string;
+};
+
 /**
- * Reads the holder pid stored in one run lock file.
+ * Reads this machine's boot id.
+ *
+ * @returns The boot id, or '' off Linux / when unreadable.
+ */
+function read_boot_id(): string {
+  try {
+    return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Reads one process's starttime.
+ *
+ * Field 22 of `/proc/<pid>/stat` (ticks since boot). The comm field may
+ * contain spaces and parentheses, so fields are counted from the last `)`:
+ * the remainder starts at field 3 (state), putting starttime at index 19.
+ *
+ * @param pid - The process to inspect.
+ * @returns The starttime text, or '' when unreadable.
+ */
+function read_process_starttime(pid: number): string {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const close = stat.lastIndexOf(')');
+    if (close === -1) {
+      return '';
+    } else {
+      return stat.slice(close + 2).split(' ')[19] ?? '';
+    }
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Builds this process's holder identity line.
+ *
+ * The boot id and starttime bind the pid to this exact process incarnation:
+ * after a crash the pid may be recycled by an unrelated process, and a bare
+ * pid probe would call that process the holder. Fields the platform hides
+ * stay absent, which degrades the check to the bare pid there.
+ *
+ * @returns `pid boot_id starttime`, present fields only.
+ */
+function holder_identity(): string {
+  const fields = [String(process.pid), read_boot_id(), read_process_starttime(process.pid)].filter(
+    (field) => field !== '',
+  );
+  return fields.join(' ');
+}
+
+/**
+ * Parses one holder identity line.
+ *
+ * @param text - The stored identity text (lock content or marker holder).
+ * @returns The identity, or null when it carries no usable pid.
+ */
+function parse_holder_identity(text: string): HolderIdentity | null {
+  const parts = text.trim().split(/\s+/);
+  const pid = Number.parseInt(parts[0] ?? '', 10);
+  if (Number.isInteger(pid) && pid > 0) {
+    return { pid, boot_id: parts[1] ?? '', starttime: parts[2] ?? '' };
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Tells whether one holder identity still names a living process.
+ *
+ * The pid must answer a liveness probe; when the identity carries a boot id
+ * it must match this boot, and when it carries a starttime it must match
+ * the process now owning the pid — a recycled pid fails both bindings.
+ *
+ * @param identity - The parsed identity, or null.
+ * @returns True only for the very process that wrote the identity.
+ */
+function is_holder_alive(identity: HolderIdentity | null): boolean {
+  if (identity === null || !is_pid_alive(identity.pid)) {
+    return false;
+  } else if (identity.boot_id !== '' && identity.boot_id !== read_boot_id()) {
+    return false;
+  } else if (identity.starttime !== '') {
+    const current = read_process_starttime(identity.pid);
+    return current !== '' && current === identity.starttime;
+  } else {
+    return true;
+  }
+}
+
+/**
+ * Reads the holder identity stored in one lock file.
  *
  * @param file - The lock file path.
- * @returns The parsed pid, or NaN when unreadable (a stale lock).
+ * @returns The parsed identity, or null when unreadable (a stale lock).
  */
-function read_run_lock_pid(file: string): number {
+function read_lock_identity(file: string): HolderIdentity | null {
   try {
-    return Number.parseInt(fs.readFileSync(file, 'utf8').trim(), 10);
+    return parse_holder_identity(fs.readFileSync(file, 'utf8'));
   } catch {
-    return Number.NaN;
+    return null;
   }
 }
 
 /**
  * Lists every live run lock of one task directory.
  *
- * A lock counts only when its pid still answers: a crashed holder leaves a
- * stale lock behind, and `NaN`/dead pids never block a reset. The directory
- * may not exist yet (a fresh probe), which lists nothing.
+ * A lock counts only when its holder identity still names the living
+ * process that wrote it: a crashed holder leaves a stale lock behind, and
+ * dead or recycled pids never block a reset. The directory may not exist
+ * yet (a fresh probe), which lists nothing.
  *
  * @param task - The task pointer.
  * @returns The live holders, in directory order.
@@ -475,9 +648,9 @@ function list_live_task_runs(task: ReservedTask): LiveTaskRun[] {
     if (match?.[1] === undefined) {
       // Not a run lock: it cannot hold the task.
     } else {
-      const pid = read_run_lock_pid(path.join(task.dir, name));
-      if (is_pid_alive(pid)) {
-        live.push({ run_id: match[1], pid });
+      const identity = read_lock_identity(path.join(task.dir, name));
+      if (identity !== null && is_holder_alive(identity)) {
+        live.push({ run_id: match[1], pid: identity.pid });
       } else {
         // Stale lock: the holder is gone, so the task is free.
       }
@@ -490,9 +663,11 @@ function list_live_task_runs(task: ReservedTask): LiveTaskRun[] {
  * Marks one task as held by the calling run.
  *
  * The lock file is created exclusively (`wx`): a second acquire with the
- * same run id is a no-op, and the content is this process's pid so other
- * processes can probe liveness. Callers acquire once per run (the CLI per
- * invocation, the Web per boot) and release with `release_task_run`.
+ * same run id is a no-op, and the content is this process's holder identity
+ * (pid + boot id + starttime) so other processes can probe liveness without
+ * mistaking a recycled pid for this holder. Callers acquire once per run
+ * (the CLI per invocation, the Web per boot) and release with
+ * `release_task_run`.
  *
  * @param task - The claimed (or resumed) task pointer.
  * @param run_id - The run id from `new_task_run_id`.
@@ -500,7 +675,7 @@ function list_live_task_runs(task: ReservedTask): LiveTaskRun[] {
 export function acquire_task_run(task: ReservedTask, run_id: string): void {
   const file = run_lock_file(task.dir, run_id);
   try {
-    fs.writeFileSync(file, `${process.pid}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    fs.writeFileSync(file, `${holder_identity()}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     tighten_permissions(file, 0o600);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') {

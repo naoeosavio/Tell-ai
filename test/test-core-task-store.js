@@ -20,6 +20,25 @@ function tmp_root() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-store-'));
 }
 
+/** Boot id of this machine ('' off Linux) — locks carry it with the pid. */
+function own_boot_id() {
+  try {
+    return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
+/** Starttime (field 22) of this test process ('' off Linux). */
+function own_starttime() {
+  try {
+    const stat = fs.readFileSync(`/proc/${process.pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] || '';
+  } catch {
+    return '';
+  }
+}
+
 function write_child_record(dir, name, body) {
   fs.writeFileSync(path.join(dir, name), body === undefined ? 'child record content' : body, {
     encoding: 'utf8',
@@ -358,7 +377,15 @@ describe('live run lock (CONC-2 guard)', () => {
       assert.match(run_id, /^[0-9a-f]{12}$/);
       core.acquire_task_run(pointer, run_id);
       const lock_file = path.join(pointer.dir, `.run-${run_id}.lock`);
-      assert.strictEqual(fs.readFileSync(lock_file, 'utf8').trim(), String(process.pid));
+      // The lock carries the holder identity (pid first, then boot/starttime
+      // where the platform exposes them) so a recycled pid cannot pose as
+      // the holder (fact 3).
+      const identity = fs.readFileSync(lock_file, 'utf8').trim().split(/\s+/);
+      assert.strictEqual(identity[0], String(process.pid));
+      if (own_boot_id() !== '') {
+        assert.strictEqual(identity[1], own_boot_id(), 'the identity carries the boot id');
+        assert.strictEqual(identity[2], own_starttime(), 'the identity carries the process starttime');
+      }
       assert.deepStrictEqual(core.find_live_task_run(pointer), { run_id, pid: process.pid });
       assert.throws(() => core.assert_task_resettable(pointer), new RegExp(`in use by run ${run_id}.*reset refused`));
       // The holder itself may reset (its own lock is named in the exception).
@@ -427,6 +454,40 @@ describe('live run lock (CONC-2 guard)', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('ignores a lock whose pid was recycled (same pid, wrong starttime)', () => {
+    // Fact 3: a crashed holder's pid can be handed to a new process. The
+    // lock must not read as live for a process that merely reuses the pid.
+    const root = tmp_root();
+    try {
+      const pointer = core.reserve_task_dir(root, null, 'recycled');
+      core.init_task_context(pointer);
+      fs.writeFileSync(
+        path.join(pointer.dir, '.run-recycled001.lock'),
+        `${process.pid} ${own_boot_id()} 1\n`,
+        'utf8',
+      );
+      assert.strictEqual(core.find_live_task_run(pointer), null, 'a recycled pid is not the holder');
+      core.assert_task_resettable(pointer);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores a lock written under another boot id', () => {
+    const root = tmp_root();
+    try {
+      const pointer = core.reserve_task_dir(root, null, 'otherboot');
+      fs.writeFileSync(
+        path.join(pointer.dir, '.run-otherboot01.lock'),
+        `${process.pid} 00000000-0000-0000-0000-000000000000 12345\n`,
+        'utf8',
+      );
+      assert.strictEqual(core.find_live_task_run(pointer), null, 'a lock from a previous boot is stale');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('reserve_task_dir cross-name claim (TASK-5)', () => {
@@ -468,6 +529,68 @@ describe('reserve_task_dir cross-name claim (TASK-5)', () => {
       }
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('claim marker staleness (fact 4)', () => {
+  function seed_marker(root, number, holder_text) {
+    const marker = path.join(root, `.task-${String(number).padStart(3, '0')}.claim`);
+    fs.mkdirSync(marker, { recursive: true });
+    if (holder_text !== null) {
+      fs.writeFileSync(path.join(marker, 'holder'), holder_text, 'utf8');
+    }
+    return marker;
+  }
+
+  it('reclaims the number of a marker whose holder is dead', () => {
+    const root = tmp_root();
+    try {
+      // A rival crashed after its marker mkdir: dead pid, foreign boot.
+      const marker = seed_marker(root, 1, '999999937 deadbeefboot 1\n');
+      const pointer = core.reserve_task_dir(root, null, 'alpha');
+      assert.strictEqual(pointer.id, 'task-001-alpha', 'a dead holder does not burn the number');
+      assert.ok(!fs.existsSync(marker), 'the reclaimed marker is gone after the claim');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('dodges the number of a marker whose holder is alive', () => {
+    const root = tmp_root();
+    try {
+      // This test process poses as the live rival holder (exact identity).
+      const marker = seed_marker(root, 1, `${process.pid} ${own_boot_id()} ${own_starttime()}\n`);
+      const pointer = core.reserve_task_dir(root, null, 'beta');
+      assert.strictEqual(pointer.id, 'task-002-beta', 'a live holder keeps its number');
+      assert.ok(fs.existsSync(marker), 'an honest live marker stays put');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('reclaims an old empty marker and dodges a fresh empty one', () => {
+    const stale_root = tmp_root();
+    try {
+      // Crash window between marker mkdir and holder write: an empty
+      // marker goes stale by age, never instantly.
+      const marker = seed_marker(stale_root, 1, null);
+      const old = new Date(Date.now() - 3_600_000);
+      fs.utimesSync(marker, old, old);
+      assert.strictEqual(core.reserve_task_dir(stale_root, null, 'alpha').id, 'task-001-alpha');
+    } finally {
+      fs.rmSync(stale_root, { recursive: true, force: true });
+    }
+    const fresh_root = tmp_root();
+    try {
+      seed_marker(fresh_root, 1, null);
+      assert.strictEqual(
+        core.reserve_task_dir(fresh_root, null, 'beta').id,
+        'task-002-beta',
+        'a just-created empty marker still counts (claim in flight)',
+      );
+    } finally {
+      fs.rmSync(fresh_root, { recursive: true, force: true });
     }
   });
 });
