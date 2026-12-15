@@ -783,11 +783,189 @@ async function test_task_sigint_releases_reserved_task() {
     assert.ok(captured && typeof captured._signals.SIGINT === 'function', 'a SIGINT handler is installed');
     captured._signals.SIGINT();
     assert.strictEqual(captured.exitCode, 130, 'SIGINT exits with 128+2');
-    assert.ok(!fs.existsSync(task_directory), 'SIGINT releases the reserved task directory');
+    // Two paths may follow: with no run token registered yet the handler
+    // releases at once; with one it cancels and the release lands when the
+    // run unwinds. Either way the lock must go after the hold resolves.
     release_hold();
     await pending;
+    let lock_gone = false;
+    for (let attempt = 0; attempt < 400 && !lock_gone; attempt += 1) {
+      try {
+        lock_gone = !fs.readdirSync(task_directory).some((entry) => entry.startsWith('.run-'));
+      } catch {
+        lock_gone = true;
+      }
+      if (!lock_gone) await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.ok(lock_gone, 'SIGINT releases the reserved task (lock gone after unwind)');
+    assert.ok(
+      !fs.existsSync(task_directory) || fs.existsSync(path.join(task_directory, 'main.txt')),
+      'an unpersisted reservation is discarded; a persisted one stays',
+    );
   } finally {
     release_hold();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function wait_for_turn(task_directory, needle) {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    let text = '';
+    try {
+      text = fs.readFileSync(path.join(task_directory, 'main.txt'), 'utf8');
+    } catch {
+      text = '';
+    }
+    if (text.includes(needle)) return text;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  return '';
+}
+
+async function test_task_concurrent_runs_keep_both_turns() {
+  // Fact 1 (CONC-1): two overlapping runs on one task must not lose turns.
+  // Both read the same seed; whoever saves last used to overwrite the
+  // other's whole turn (lost update).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
+  let release_a = () => {};
+  let release_b = () => {};
+  const hold_a = new Promise((resolve) => {
+    release_a = resolve;
+  });
+  const hold_b = new Promise((resolve) => {
+    release_b = resolve;
+  });
+  try {
+    await run_tell(['-t', '%Feature', 'seed'], 'seed answer', { dir });
+    const task_directory = task_dir(path.join(dir, 'home'), 'task-001-feature');
+    const run_a = run_tell(['-t', '%Feature', 'turn A'], 'answer A', { dir, holdAsk: hold_a });
+    const run_b = run_tell(['-t', '%Feature', 'turn B'], 'answer B', { dir, holdAsk: hold_b });
+    // Both runs are live (two run locks) and both already read the seed.
+    for (let attempt = 0; attempt < 400; attempt += 1) {
+      const locks = fs.readdirSync(task_directory).filter((name) => name.startsWith('.run-'));
+      if (locks.length >= 2) break;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    release_a();
+    const text_a = await wait_for_turn(task_directory, 'answer A');
+    assert_includes(text_a, 'answer A', 'run A saved its turn');
+    release_b();
+    const text_final = await wait_for_turn(task_directory, 'answer B');
+    assert_includes(text_final, 'answer A', 'run B must not erase run A turn');
+    assert_includes(text_final, 'answer B', 'run B saved its own turn');
+    assert_includes(text_final, 'seed answer', 'the seed turn stays');
+    const result_a = await run_a;
+    const result_b = await run_b;
+    assert.strictEqual(result_a.process.exitCode, undefined);
+    assert.strictEqual(result_b.process.exitCode, undefined);
+  } finally {
+    release_a();
+    release_b();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function test_sigint_kills_running_child_process() {
+  // Fact 2 (EXEC-2): Ctrl-C on the parent must end the detached child group,
+  // not orphan it. Process-level: real binary, stub model, real executor.
+  const http = require('node:http');
+  const { spawn } = require('node:child_process');
+  const binary = path.join(__dirname, '..', 'packages', 'cli', 'dist', 'Tell.mjs');
+  assert.ok(fs.existsSync(binary), `cli bundle missing: ${binary} (run the cli build first)`);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-sigint-'));
+  const home = path.join(dir, 'home');
+  const work = path.join(dir, 'work');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(work, { recursive: true });
+  const pidfile = path.join(work, 'child.pid');
+  let calls = 0;
+  const server = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url.includes('/chat/completions')) {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        calls += 1;
+        const content = calls === 1 ? '<RUN>echo $$ > child.pid; sleep 30</RUN>' : 'done';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'stub',
+            object: 'chat.completion',
+            created: 0,
+            model: 'stub',
+            choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+          }),
+        );
+      });
+    } else {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const env = {
+    ...sanitizedFakeEnv(home),
+    PATH: process.env.PATH || '',
+    LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+  };
+  for (const name of Object.keys(env)) {
+    if (name.endsWith('_API_KEY')) delete env[name];
+  }
+  const child = spawn(process.execPath, [binary, '-m', 'q', '--chain', '-y', 'run the sleeper'], {
+    cwd: work,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let child_pid = 0;
+  const is_alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    for (let attempt = 0; attempt < 500 && child_pid === 0; attempt += 1) {
+      try {
+        child_pid = Number(fs.readFileSync(pidfile, 'utf8').trim());
+      } catch {
+        child_pid = 0;
+      }
+      if (child_pid === 0) await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(child_pid > 0, 'the child process must start and write its pid');
+    assert.ok(is_alive(child_pid), 'the child is running before SIGINT');
+    child.kill('SIGINT');
+    const code = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('tell did not exit within 15s of SIGINT')), 15_000);
+      child.on('exit', (exit_code) => {
+        clearTimeout(timer);
+        resolve(exit_code);
+      });
+    });
+    assert.strictEqual(code, 130, 'SIGINT exits 128+2 after the child dies');
+    let alive_after = true;
+    for (let attempt = 0; attempt < 250 && alive_after; attempt += 1) {
+      alive_after = is_alive(child_pid);
+      if (alive_after) await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(!alive_after, `child ${child_pid} must not outlive the parent SIGINT`);
+  } finally {
+    if (child_pid > 0 && is_alive(child_pid)) {
+      try {
+        process.kill(child_pid, 'SIGKILL');
+      } catch {
+        // Already gone.
+      }
+    }
+    if (!child.killed) child.kill('SIGKILL');
+    server.closeAllConnections?.();
+    server.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -1391,6 +1569,8 @@ describe('task create, numbering and resume', () => {
   it('preserves context when a reset run fails before the first save', test_task_reset_failed_model_preserves_context);
   it('refuses a reset while another run is live', test_task_reset_refused_while_other_run_live);
   it('releases the reserved task on SIGINT', test_task_sigint_releases_reserved_task);
+  it('keeps both turns of two concurrent runs', test_task_concurrent_runs_keep_both_turns);
+  it('kills the running child on SIGINT (process)', test_sigint_kills_running_child_process);
 });
 
 describe('task delegation is task-only', () => {

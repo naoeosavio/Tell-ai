@@ -18,6 +18,8 @@ import {
   collect_exec_secrets,
   collect_sensitive_file_secrets,
   create_base_risk_port,
+  create_cancellation_token,
+  type CancellationToken,
   create_delegation_runner,
   create_secret_redactor,
   DEFAULT_CONTEXT_MAX_CHARS,
@@ -276,6 +278,8 @@ type ConversationState = {
   autoContinue: boolean;
   exec_input: CliExecInput;
   saveContext: boolean;
+  /** Chars of this run's logical context already saved (merge-on-save cursor). */
+  saved_context_chars: number;
   stream: boolean;
   think: boolean;
   showTags: boolean;
@@ -794,37 +798,48 @@ function release_task_claim(task: TaskPlan | undefined): void {
 // The task this process currently holds, for the signal handler below. Set
 // when the plan is built; cleared when the run ends.
 let active_task_plan: TaskPlan | undefined;
-// True once the task signal handler is installed (one handler per process).
-let task_signal_installed = false;
+// The cancellation token of the run currently executing, if any. The first
+// signal cancels it (the core executor then kills the child process group);
+// the run unwinds through the normal cleanup and exits with the code below.
+let active_run_token: (CancellationToken & { cancel(): void }) | undefined;
+// True once the signal handler is installed (one handler per process).
+let cli_signal_installed = false;
 
 /**
- * Frees the held task on SIGINT/SIGTERM and exits `128 + signal number`.
+ * Handles SIGINT/SIGTERM for the whole CLI process (EXEC-2).
  *
- * Only the task claim is released here. Forwarding signals to a running
- * child's process group belongs to the executor hardening (EXEC-2/task_085),
- * so this handler never duplicates that work.
+ * With a run in flight, the first signal cancels its token: the executor
+ * kills the child group synchronously, the loop unwinds, and the process
+ * exits `128 + signal number` through the normal path. A second signal (or
+ * a signal with no run in flight) frees the task claim and exits at once —
+ * that is also the escape hatch when the run is parked inside a model call
+ * that cancellation cannot reach.
  *
  * @param signal - The received signal.
  */
-function handle_task_signal(signal: 'SIGINT' | 'SIGTERM'): void {
-  const task = active_task_plan;
-  active_task_plan = undefined;
-  release_task_claim(task);
+function handle_cli_signal(signal: 'SIGINT' | 'SIGTERM'): void {
   const code = 128 + (SIGNAL_EXIT_NUMBERS[signal] ?? 2);
   process.exitCode = code;
-  process.exit(code);
+  if (active_run_token !== undefined && !active_run_token.cancelled) {
+    active_run_token.cancel();
+  } else {
+    const task = active_task_plan;
+    active_task_plan = undefined;
+    release_task_claim(task);
+    process.exit(code);
+  }
 }
 
 /**
- * Installs the SIGINT/SIGTERM task release, once per process.
+ * Installs the SIGINT/SIGTERM handler, once per process.
  */
-function install_task_signal_release(): void {
-  if (task_signal_installed || typeof process.on !== 'function') {
+function install_cli_signal_release(): void {
+  if (cli_signal_installed || typeof process.on !== 'function') {
     // Already installed — or a host without signals (the vm test sandbox).
   } else {
-    task_signal_installed = true;
-    process.on('SIGINT', () => handle_task_signal('SIGINT'));
-    process.on('SIGTERM', () => handle_task_signal('SIGTERM'));
+    cli_signal_installed = true;
+    process.on('SIGINT', () => handle_cli_signal('SIGINT'));
+    process.on('SIGTERM', () => handle_cli_signal('SIGTERM'));
   }
 }
 
@@ -940,8 +955,9 @@ function limit_context(text: string, max_chars: number = MAX_CONTEXT_CHARS): str
   return truncate_context(text, max_chars);
 }
 
-// shortcut: two runs on the same task keep the last writer's turns (no run
-// lock); add a lock when concurrent editing of one task matters.
+// Concurrent runs merge on save (`save_incremental_context` appends only
+// its own new turns), so no run lock guards the context file; the atomic
+// rename keeps readers from ever seeing a half-written file.
 function write_context(file: string, content: string, max_chars: number = MAX_CONTEXT_CHARS): void {
   ensure_dir(path.dirname(file));
   // Write beside the target and rename: a crash or a concurrent reader never
@@ -956,8 +972,20 @@ function save_incremental_context(contextPath: string, previousContext: string, 
   try {
     flush_pending_task_reset(state.task);
     const turn = strip_think_tags(conversation_text(state));
-    const next_context = previousContext ? `${previousContext}\n${turn}` : turn;
+    const mine = previousContext ? `${previousContext}\n${turn}` : turn;
+    // Merge-on-save (CONC-1): append only the turns this run added since
+    // its last save, on top of whatever is on disk now. A concurrent run's
+    // turns were saved from the same stale base; writing our whole logical
+    // context would erase them (lost update). An empty file (fresh task,
+    // just-flushed reset) takes our full logical context instead.
+    // shortcut: saves that truly overlap (between this read and the rename
+    // in write_context) can still lose one delta; add the task_080 lockfile
+    // if that microsecond window ever matters in practice.
+    const delta = mine.slice(state.saved_context_chars);
+    const current = read_text(contextPath);
+    const next_context = current === '' ? mine : `${current}${delta.startsWith('\n') ? '' : '\n'}${delta}`;
     write_context(contextPath, next_context, state.limits.context_max_chars);
+    state.saved_context_chars = mine.length;
   } catch (err) {
     process.stderr.write(
       `\x1b[33mWarning: failed to save incremental context: ${err instanceof Error ? err.message : String(err)}\x1b[0m\n`,
@@ -1259,7 +1287,43 @@ function should_resume_after_decline(result: TellResult): boolean {
 // Result merging uses the core `merge_tell_results` (D5): the continuation's
 // repeated `User:` line is dropped exactly like the core loop drops it.
 
+/**
+ * Runs one response loop under a fresh cancellation token.
+ *
+ * The token is published for the signal handler while the run executes:
+ * the first SIGINT/SIGTERM cancels it, the core executor kills the child
+ * process group, and the loop unwinds instead of orphaning the command.
+ *
+ * @param ai - The model instance for this invocation.
+ * @param state - The conversation state of the run.
+ * @param log - Conversation log path, or null to skip logging.
+ * @param contextPath - The context file saves land in.
+ * @param previousContext - The seeded context text of this run.
+ * @param redact - Optional secret redactor for records and logs.
+ * @returns The final visible answer text.
+ */
 async function run_response_loop(
+  ai: AskInstance,
+  state: ConversationState,
+  log: string | null,
+  contextPath: string,
+  previousContext: string,
+  redact?: Redactor,
+): Promise<string> {
+  const token = create_cancellation_token();
+  active_run_token = token;
+  try {
+    return await run_response_loop_inner(ai, state, log, contextPath, previousContext, redact);
+  } finally {
+    if (active_run_token === token) {
+      active_run_token = undefined;
+    } else {
+      // A newer run replaced the token — leave its registration alone.
+    }
+  }
+}
+
+async function run_response_loop_inner(
   ai: AskInstance,
   state: ConversationState,
   log: string | null,
@@ -1601,6 +1665,7 @@ async function run_response_loop(
       max_output_bytes: exec_options.max_output_bytes,
       max_buffer_bytes: exec_options.max_buffer_bytes,
       context_max_chars: state.limits.context_max_chars,
+      ...(active_run_token !== undefined ? { cancellation: active_run_token } : {}),
       ...(redact !== undefined ? { redact } : {}),
       ...(delegation_with_display !== undefined ? { delegation: delegation_with_display } : {}),
       ...(delegation_budget > 0 ? { max_delegations: delegation_budget } : {}),
@@ -1693,7 +1758,15 @@ async function maybe_summarize_context(
   try {
     const turn = strip_think_tags(conversation_text(state));
     if (previousContext && previousContext.length + turn.length > state.limits.context_max_chars) {
-      if (turn.length >= state.limits.context_max_chars) {
+      const mine = `${previousContext}\n${turn}`;
+      if (read_text(contextPath) !== limit_context(mine, state.limits.context_max_chars).trim()) {
+        // Another run appended turns meanwhile (merge-on-save): a summary
+        // or truncation built on our stale base would replace its turns.
+        // shortcut: skipping postpones compaction to the next run (its
+        // saves still cap the file); accept it instead of locking the
+        // whole run just to summarize on time.
+        return;
+      } else if (turn.length >= state.limits.context_max_chars) {
         // The newest turn alone overflows: truncation keeps it and drops the
         // summary, so the extra model call would be wasted.
         write_context(contextPath, `${previousContext}\n${turn}`, state.limits.context_max_chars);
@@ -2146,6 +2219,7 @@ async function run_tell(
     autoContinue: task !== undefined ? true : core_config.chain,
     exec_input: exec_input,
     saveContext: save_context,
+    saved_context_chars: previous_context.length,
     // A pipe has no screen to erase: hold the text and print one answer. The
     // terminal keeps the normal stream, narration and child display.
     stream: !is_silent && (task !== undefined || Boolean(opts.stream)),
@@ -2239,6 +2313,7 @@ async function run_tell(
 }
 
 async function main() {
+  install_cli_signal_release();
   if (wants_model_help(process.argv)) {
     print_model_help();
     return;
@@ -2364,7 +2439,6 @@ async function main() {
         task = build_task_plan(opts, prompt, opts.web !== true);
         if (opts.web !== true) {
           active_task_plan = task;
-          install_task_signal_release();
         } else {
           // Web mode: the child server installs its own holder lock.
         }
