@@ -82,6 +82,28 @@ function task_dir(home, id) {
   return path.join(context_dir_path(home), id);
 }
 
+function child_records(task_directory, prefix) {
+  // Records carry the run-id suffix (`delegate-001-<runid>.txt`, TASK-11);
+  // pre-suffix fixtures (`delegate-001.txt`) match too.
+  try {
+    return fs
+      .readdirSync(task_directory)
+      .filter((name) => new RegExp(`^${prefix}-\\d+(?:-[0-9a-f]+)?\\.txt$`).test(name))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+function child_record_text(task_directory, prefix, number) {
+  const wanted = `${prefix}-${String(number).padStart(3, '0')}`;
+  const name = child_records(task_directory, prefix).find(
+    (candidate) => candidate === `${wanted}.txt` || candidate.startsWith(`${wanted}-`),
+  );
+  assert.ok(name !== undefined, `expected a ${wanted} child record in ${task_directory}`);
+  return fs.readFileSync(path.join(task_directory, name), 'utf8');
+}
+
 function list_task_ids(home) {
   try {
     return fs
@@ -163,7 +185,15 @@ async function run_tell(args, response, opts = {}) {
     stderr: { isTTY: opts.tty === true, write: write_stderr },
     cwd: () => work,
     platform: process.platform,
+    pid: process.pid,
     exitCode: undefined,
+    _signals: {},
+    on(event, handler) {
+      this._signals[event] = handler;
+    },
+    exit(code) {
+      this.exitCode = code;
+    },
   };
 
   const spawn_calls = [];
@@ -219,6 +249,7 @@ async function run_tell(args, response, opts = {}) {
             ask: async (message, options = {}) => {
               tell_messages.push(message);
               tell_calls.push({ message, options });
+              if (opts.holdAsk) await opts.holdAsk;
               return responses.length > 1 ? responses.shift() : responses[0];
             },
             ask_stream: (message, options = {}) => {
@@ -227,6 +258,7 @@ async function run_tell(args, response, opts = {}) {
               stream_calls.push({ message, options });
               const next = responses.length > 1 ? responses.shift() : responses[0];
               return (async function* () {
+                if (opts.holdAsk) await opts.holdAsk;
                 for (const event of chunk_text(next)) yield event;
               })();
             },
@@ -265,6 +297,7 @@ async function run_tell(args, response, opts = {}) {
 
   try {
     active_context = context;
+    if (opts.onProcess) opts.onProcess(fake_process);
     vm.runInNewContext(tell_source, context, { filename: 'Tell.js' });
     await wait_for_main();
     return {
@@ -278,6 +311,8 @@ async function run_tell(args, response, opts = {}) {
       tellCalls: tell_calls,
       streamCalls: stream_calls,
       exitCode: fake_process.exitCode,
+      signals: fake_process._signals,
+      process: fake_process,
       dir,
       home,
       work,
@@ -633,6 +668,130 @@ async function test_task_empty_reply_saves_no_assistant_turn() {
   }
 }
 
+async function wait_for_live_lock(task_directory) {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    let locks = [];
+    try {
+      locks = fs.readdirSync(task_directory).filter((name) => name.startsWith('.run-'));
+    } catch {
+      locks = [];
+    }
+    if (locks.length > 0) return locks;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  return [];
+}
+
+async function test_task_reset_failed_model_preserves_context() {
+  // TASK-1: `-n` used to wipe before the model call, so a broken model
+  // destroyed the saved context it was supposed to replace. The wipe must
+  // wait for the first save; a run that fails before it touches nothing.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
+  try {
+    await run_tell(['-t', '%Feature', 'keep me'], 'old answer', { dir });
+    const task_directory = task_dir(path.join(dir, 'home'), 'task-001-feature');
+    fs.writeFileSync(path.join(task_directory, 'delegate-001.txt'), 'old child record\n');
+    const failed = await run_tell(['-t', '%Feature', '-n', 'fresh start'], 'unused', {
+      dir,
+      modelError: 'provider exploded',
+    });
+    assert.strictEqual(failed.exitCode, core.EXIT_MODEL_ERROR);
+    assert_not_includes(failed.stderr, '(reset)', 'a failed reset never announces itself');
+    const main_text = fs.readFileSync(path.join(task_directory, 'main.txt'), 'utf8');
+    assert_includes(main_text, 'keep me', 'the old prompt turn survives a failed reset');
+    assert_includes(main_text, 'old answer', 'the old answer survives a failed reset');
+    assert.strictEqual(
+      fs.readFileSync(path.join(task_directory, 'delegate-001.txt'), 'utf8'),
+      'old child record\n',
+      'child records survive until the first successful save',
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function test_task_reset_refused_while_other_run_live() {
+  // CONC-2: `-t %id -n` must refuse while another run holds the task, and
+  // the refusal names the live run instead of wiping under it.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
+  let release_hold = () => {};
+  const hold = new Promise((resolve) => {
+    release_hold = resolve;
+  });
+  try {
+    const first = run_tell(['-t', '%Feature', 'start'], 'first answer', { dir, holdAsk: hold });
+    const task_directory = task_dir(path.join(dir, 'home'), 'task-001-feature');
+    const locks = await wait_for_live_lock(task_directory);
+    assert.strictEqual(locks.length, 1, 'the live run holds exactly one run lock');
+    const live_run_id = locks[0].slice('.run-'.length, -'.lock'.length);
+    const refused = await run_tell(['-t', '%Feature', '-n', 'fresh start'], 'new answer', { dir });
+    assert.strictEqual(refused.exitCode, core.EXIT_MODEL_ERROR);
+    assert_includes(refused.stderr, 'reset refused');
+    assert_includes(refused.stderr, live_run_id, 'the refusal names the live run');
+    release_hold();
+    const first_result = await first;
+    // The harness returns after a few ticks, not at main() completion:
+    // poll until the held run's first save lands on disk.
+    let main_text = '';
+    for (let attempt = 0; attempt < 400; attempt += 1) {
+      try {
+        main_text = fs.readFileSync(path.join(task_directory, 'main.txt'), 'utf8');
+      } catch {
+        main_text = '';
+      }
+      if (main_text.includes('first answer')) break;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.strictEqual(first_result.process.exitCode, undefined);
+    assert_includes(main_text, 'first answer', 'the live run keeps its context');
+    assert_not_includes(main_text, 'fresh start', 'the refused reset never ran');
+  } finally {
+    release_hold();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function test_task_sigint_releases_reserved_task() {
+  // TASK-10: Ctrl-C must free the claimed directory, or an invisible empty
+  // task keeps the number forever.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
+  let release_hold = () => {};
+  const hold = new Promise((resolve) => {
+    release_hold = resolve;
+  });
+  let captured;
+  try {
+    const pending = run_tell(['-t', '%SignalTask', 'start'], 'answer', {
+      dir,
+      holdAsk: hold,
+      onProcess: (fake_process) => {
+        captured = fake_process;
+      },
+    });
+    const context_root = context_dir_path(path.join(dir, 'home'));
+    let task_directory = null;
+    for (let attempt = 0; attempt < 400 && task_directory === null; attempt += 1) {
+      for (const name of list_task_ids(path.join(dir, 'home'))) {
+        const candidate = path.join(context_root, name);
+        if (fs.readdirSync(candidate).some((entry) => entry.startsWith('.run-'))) {
+          task_directory = candidate;
+        }
+      }
+      if (task_directory === null) await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.ok(task_directory !== null, 'the held run must appear on disk');
+    assert.ok(captured && typeof captured._signals.SIGINT === 'function', 'a SIGINT handler is installed');
+    captured._signals.SIGINT();
+    assert.strictEqual(captured.exitCode, 130, 'SIGINT exits with 128+2');
+    assert.ok(!fs.existsSync(task_directory), 'SIGINT releases the reserved task directory');
+    release_hold();
+    await pending;
+  } finally {
+    release_hold();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function test_task_reset_full_wipe_keeps_dir() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
   try {
@@ -669,7 +828,12 @@ async function test_task_delegation_record_file() {
     // turn is the visible answer.
     assert_includes(result.stdout, 'done\n');
     assert.deepStrictEqual(result.execCalls, ['ls']);
-    const record = fs.readFileSync(path.join(task_directory, 'delegate-001.txt'), 'utf8');
+    const record = child_record_text(task_directory, 'delegate', 1);
+    assert.match(
+      child_records(task_directory, 'delegate')[0],
+      /^delegate-001-[0-9a-f]{12}\.txt$/,
+      'the record carries this run suffix (TASK-11)',
+    );
     assert_includes(record, 'Objective:\nlist the files');
     assert_includes(record, 'Context-at-delegation:');
     assert_includes(record, 'Result:\nResearch result (DONE):');
@@ -889,7 +1053,7 @@ async function test_task_child_record_numbering_past_999() {
       fs.readFileSync(path.join(task_directory, 'delegate-999.txt'), 'utf8'),
       'old child record\n',
     );
-    const record = fs.readFileSync(path.join(task_directory, 'delegate-1000.txt'), 'utf8');
+    const record = child_record_text(task_directory, 'delegate', 1000);
     assert_includes(record, 'Objective:\nlist the files');
     assert_includes(record, 'Result:\nResearch result (DONE):');
   } finally {
@@ -961,8 +1125,8 @@ async function test_task_extra_tag_warns() {
     const result = await run_tell(['-t', '%extra', 'go'], responses, { dir });
     assert_includes(result.stderr, 'Only the first delegation tag runs; 1 extra tag ignored.');
     const task_directory = task_dir(result.home, 'task-001-extra');
-    assert.ok(fs.existsSync(path.join(task_directory, 'delegate-001.txt')), 'the first tag runs');
-    assert.ok(!fs.existsSync(path.join(task_directory, 'subtask-001.txt')), 'the extra tag never runs');
+    assert.strictEqual(child_records(task_directory, 'delegate').length, 1, 'the first tag runs');
+    assert.strictEqual(child_records(task_directory, 'subtask').length, 0, 'the extra tag never runs');
     assert_includes(result.stdout, 'done');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1005,7 +1169,7 @@ async function test_task_think_tag_is_inert() {
     const result = await run_tell(['-t', '%think', 'go'], '<think><DELEGATE>pwn</DELEGATE></think>answer', { dir });
     assert.strictEqual(result.tellCalls.length, 1, 'reasoning never starts a child');
     assert_includes(result.stdout, 'answer');
-    assert.ok(!fs.existsSync(path.join(task_dir(result.home, 'task-001-think'), 'delegate-001.txt')));
+    assert.strictEqual(child_records(task_dir(result.home, 'task-001-think'), 'delegate').length, 0);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1038,7 +1202,7 @@ async function test_task_high_risk_child_never_auto_approved() {
     const responses = ['<SUBTASK>do admin</SUBTASK>', '<RUN>sudo ls /</RUN>', 'done'];
     const result = await run_tell(['-t', '%admin', '-y', 'go'], responses, { dir });
     assert.deepStrictEqual(result.execCalls, [], '-y never auto-approves a high-risk child command');
-    const record = fs.readFileSync(path.join(task_dir(result.home, 'task-001-admin'), 'subtask-001.txt'), 'utf8');
+    const record = child_record_text(task_dir(result.home, 'task-001-admin'), 'subtask', 1);
     assert_includes(record, '(no commands)');
     assert_includes(result.stdout, 'done');
   } finally {
@@ -1087,9 +1251,10 @@ async function test_task_delegation_budget_two_and_third_warns() {
     const result = await run_tell(['-t', '%budget', 'go'], responses, { dir, chain: true });
     assert_includes(result.stderr, 'Delegation budget exceeded (2)');
     const task_directory = task_dir(result.home, 'task-001-budget');
-    assert.ok(fs.existsSync(path.join(task_directory, 'delegate-001.txt')), 'first runs');
-    assert.ok(fs.existsSync(path.join(task_directory, 'delegate-002.txt')), 'second runs');
-    assert.ok(!fs.existsSync(path.join(task_directory, 'delegate-003.txt')), 'third stays inert');
+    const records = child_records(task_directory, 'delegate');
+    assert.strictEqual(records.length, 2, 'first and second run, third stays inert');
+    assert.ok(records[0].startsWith('delegate-001-'), 'first record keeps number 001');
+    assert.ok(records[1].startsWith('delegate-002-'), 'second record keeps number 002');
     assert_includes(result.stdout, 'done');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1107,8 +1272,7 @@ async function test_task_delegation_dedup_reuses_record_file() {
     ];
     const result = await run_tell(['-t', '%dedup', 'go'], responses, { dir });
     const task_directory = task_dir(result.home, 'task-001-dedup');
-    assert.ok(fs.existsSync(path.join(task_directory, 'delegate-001.txt')), 'first runs');
-    assert.ok(!fs.existsSync(path.join(task_directory, 'delegate-002.txt')), 'dedup writes no second file');
+    assert.strictEqual(child_records(task_directory, 'delegate').length, 1, 'dedup writes no second file');
     assert_includes(result.stdout, 'final answer');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1133,7 +1297,7 @@ async function test_task_status_in_record_file() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
   try {
     const result = await run_tell(['-t', '%st', 'go'], ['<DELEGATE>list</DELEGATE>', 'findings', 'done'], { dir });
-    const record = fs.readFileSync(path.join(task_dir(result.home, 'task-001-st'), 'delegate-001.txt'), 'utf8');
+    const record = child_record_text(task_dir(result.home, 'task-001-st'), 'delegate', 1);
     assert_includes(record, 'Status: DONE');
     assert_includes(record, 'Research result (DONE):');
   } finally {
@@ -1149,7 +1313,7 @@ async function test_task_max_delegations_zero_disables() {
     });
     assert_not_includes(result.tellCalls[0].options.system, '<DELEGATE>');
     const task_directory = task_dir(result.home, 'task-001-off');
-    assert.ok(!fs.existsSync(path.join(task_directory, 'delegate-001.txt')), 'zero budget runs nothing');
+    assert.strictEqual(child_records(task_directory, 'delegate').length, 0, 'zero budget runs nothing');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1161,7 +1325,7 @@ async function test_task_delegation_repost_custom_target() {
     const long_child = 'y'.repeat(2000);
     const responses = ['<DELEGATE>x</DELEGATE>', long_child, 'short sum', 'done'];
     const result = await run_tell(['-t', '%repost', '--delegation-repost', '512', 'go'], responses, { dir });
-    const record = fs.readFileSync(path.join(task_dir(result.home, 'task-001-repost'), 'delegate-001.txt'), 'utf8');
+    const record = child_record_text(task_dir(result.home, 'task-001-repost'), 'delegate', 1);
     assert_includes(record, 'short sum');
     assert.ok(!record.includes(long_child.slice(0, 100)), 'custom target prefers the short summary');
   } finally {
@@ -1224,6 +1388,9 @@ describe('task create, numbering and resume', () => {
   it('erases the progress on a terminal with --quiet', test_task_quiet_erases_the_progress_on_a_terminal);
   it('drops round narration with --quiet', test_task_quiet_drops_round_narration);
   it('wipes on reset but keeps the directory', test_task_reset_full_wipe_keeps_dir);
+  it('preserves context when a reset run fails before the first save', test_task_reset_failed_model_preserves_context);
+  it('refuses a reset while another run is live', test_task_reset_refused_while_other_run_live);
+  it('releases the reserved task on SIGINT', test_task_sigint_releases_reserved_task);
 });
 
 describe('task delegation is task-only', () => {

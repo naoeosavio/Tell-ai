@@ -5,7 +5,9 @@ import * as os from 'os';
 import * as path from 'path';
 import * as readline from 'readline';
 import {
+  acquire_task_run,
   assess_base_risk,
+  assert_task_resettable,
   assert_task_value,
   build_execution_options,
   build_project_context,
@@ -45,6 +47,7 @@ import {
   indent_record,
   is_task_id,
   needs_final_answer,
+  new_task_run_id,
   list_task_ids,
   merge_tell_results,
   missing_vendor_key,
@@ -53,6 +56,7 @@ import {
   delegation_prompt_section,
   parse_runtime_limits,
   type Redactor,
+  release_task_run,
   reserve_task_dir,
   resolve_max_delegations,
   resolve_path_token,
@@ -246,7 +250,8 @@ type ContextPlan =
 
 // The resolved plan for one task-mode invocation. The id is `task-NNN-name`;
 // `main.txt` inside its directory is the context file that `--ctx` would use.
-// `reset` starts empty (`-n`) without deleting the child records.
+// `reset` starts empty (`-n`): the in-memory context is empty from the
+// start, but the on-disk wipe waits for the first save (`reset_pending`).
 type TaskPlan = {
   id: string;
   dir: string;
@@ -254,6 +259,10 @@ type TaskPlan = {
   resumed: boolean;
   reset: boolean;
   prompt: string;
+  /** This invocation's run id: its live-run lock and child-record suffix. */
+  run_id: string;
+  /** True while a `-n` wipe still waits for the first save (TASK-1). */
+  reset_pending: boolean;
 };
 
 // Discard/release uses the core owner (`discard_unused_task`): TaskPlan carries the same shape.
@@ -702,6 +711,15 @@ function build_task_plan(opts: CliOptions, prompt: string, reserve = true): Task
   } else {
     // The task can run; claim its number below.
   }
+  // A reset refuses while another run holds the task (CONC-2). The guard
+  // reads the probe pointer before any claim, so a refusal leaves nothing
+  // behind; the Web host runs the same guard at its boot.
+  if (reset && reserve) {
+    const probe_file = task_context_file(context_dir(), probe.id);
+    assert_task_resettable({ id: probe.id, dir: path.dirname(probe_file), file: probe_file, resumed: probe.resumed });
+  } else {
+    // No reset — or the Web forward, whose boot checks before wiping.
+  }
   const resolved = reserve ? reserve_task_dir(context_dir(), raw_ref, name) : probe;
   if (!resolved.resumed && task_prompt === '') {
     // A concurrent run could claim the id between the probe and the claim.
@@ -711,6 +729,12 @@ function build_task_plan(opts: CliOptions, prompt: string, reserve = true): Task
   }
   const effective_prompt = task_prompt === '' ? TASK_RESUME_INSTRUCTION : task_prompt;
   const file = task_context_file(context_dir(), resolved.id);
+  const run_id = new_task_run_id();
+  if (reserve) {
+    acquire_task_run({ id: resolved.id, dir: path.dirname(file), file, resumed: resolved.resumed }, run_id);
+  } else {
+    // Web mode never locks here: the child server acquires at its boot.
+  }
   return {
     id: resolved.id,
     dir: path.dirname(file),
@@ -718,6 +742,8 @@ function build_task_plan(opts: CliOptions, prompt: string, reserve = true): Task
     resumed: resolved.resumed,
     reset,
     prompt: effective_prompt,
+    run_id,
+    reset_pending: reset,
   };
 }
 
@@ -729,10 +755,83 @@ function task_prompt_section(id: string, can_delegate: boolean): string {
 }
 
 // Full-wipe reset uses the core `wipe_task_dir` (child records included, F3).
+// The wipe is deferred (TASK-1): a `-n` run starts with an empty in-memory
+// context, but the disk keeps the saved task until the first save succeeds —
+// a model that fails before that destroys nothing. Every write of this run
+// (incremental context, child record) flushes the pending wipe first.
 
-// Writes one child record (`delegate-NNN.txt` / `subtask-NNN.txt`) beside
-// `main.txt`. The number is the highest present plus one, so a reset never
-// overwrites an old record.
+/**
+ * Applies the deferred `-n` wipe of one task plan, once.
+ *
+ * @param task - The plan, when this run is a task run.
+ */
+function flush_pending_task_reset(task: TaskPlan | undefined): void {
+  if (task === undefined || task.reset_pending !== true) {
+    // Nothing pending: an ordinary resume or create never wipes.
+  } else {
+    wipe_task_dir(task, task.run_id);
+    task.reset_pending = false;
+  }
+}
+
+/**
+ * Releases one run's task lock, then its unused claim.
+ *
+ * Order matters: the discard re-reads the directory, so this run's own lock
+ * must go first or it would read as a foreign holder and pin the directory.
+ *
+ * @param task - The plan of this invocation, when it ran in task mode.
+ */
+function release_task_claim(task: TaskPlan | undefined): void {
+  if (task === undefined) {
+    // No task mode: there is no claim to release.
+  } else {
+    release_task_run(task, task.run_id);
+    discard_unused_task(task);
+  }
+}
+
+// The task this process currently holds, for the signal handler below. Set
+// when the plan is built; cleared when the run ends.
+let active_task_plan: TaskPlan | undefined;
+// True once the task signal handler is installed (one handler per process).
+let task_signal_installed = false;
+
+/**
+ * Frees the held task on SIGINT/SIGTERM and exits `128 + signal number`.
+ *
+ * Only the task claim is released here. Forwarding signals to a running
+ * child's process group belongs to the executor hardening (EXEC-2/task_085),
+ * so this handler never duplicates that work.
+ *
+ * @param signal - The received signal.
+ */
+function handle_task_signal(signal: 'SIGINT' | 'SIGTERM'): void {
+  const task = active_task_plan;
+  active_task_plan = undefined;
+  release_task_claim(task);
+  const code = 128 + (SIGNAL_EXIT_NUMBERS[signal] ?? 2);
+  process.exitCode = code;
+  process.exit(code);
+}
+
+/**
+ * Installs the SIGINT/SIGTERM task release, once per process.
+ */
+function install_task_signal_release(): void {
+  if (task_signal_installed || typeof process.on !== 'function') {
+    // Already installed — or a host without signals (the vm test sandbox).
+  } else {
+    task_signal_installed = true;
+    process.on('SIGINT', () => handle_task_signal('SIGINT'));
+    process.on('SIGTERM', () => handle_task_signal('SIGTERM'));
+  }
+}
+
+// Writes one child record (`delegate-NNN-<runid>.txt` /
+// `subtask-NNN-<runid>.txt`) beside `main.txt`. The number is the highest
+// present plus one and the suffix is this run's id, so concurrent runs on
+// one task can never overwrite each other's records (TASK-11).
 function write_delegation_record(
   task: TaskPlan,
   request: DelegationRequest,
@@ -741,7 +840,7 @@ function write_delegation_record(
   redact?: Redactor,
 ): void {
   const prefix = request.kind === 'research' ? 'delegate' : 'subtask';
-  const pattern = new RegExp(`^${prefix}-(\\d{3,})\\.txt$`);
+  const pattern = new RegExp(`^${prefix}-(\\d{3,})(?:-[0-9a-f]+)?\\.txt$`);
   let highest = 0;
   try {
     for (const name of fs.readdirSync(task.dir)) {
@@ -768,8 +867,9 @@ function write_delegation_record(
     'Result:',
     outcome.record,
   ].join('\n');
-  const file = path.join(task.dir, `${prefix}-${String(highest + 1).padStart(3, '0')}.txt`);
+  const file = path.join(task.dir, `${prefix}-${String(highest + 1).padStart(3, '0')}-${task.run_id}.txt`);
   try {
+    flush_pending_task_reset(task);
     ensure_dir(task.dir);
     fs.writeFileSync(file, `${body}\n`, { encoding: 'utf8', mode: 0o600 });
     tighten_permissions(file, 0o600);
@@ -854,6 +954,7 @@ function write_context(file: string, content: string, max_chars: number = MAX_CO
 
 function save_incremental_context(contextPath: string, previousContext: string, state: ConversationState): void {
   try {
+    flush_pending_task_reset(state.task);
     const turn = strip_think_tags(conversation_text(state));
     const next_context = previousContext ? `${previousContext}\n${turn}` : turn;
     write_context(contextPath, next_context, state.limits.context_max_chars);
@@ -2019,13 +2120,10 @@ async function run_tell(
       `\x1b[33mWarning: approval prompt failed (${error instanceof Error ? error.message : String(error)}); command denied\x1b[0m\n`,
     );
   };
-  // 'create' always starts empty, even if it reuses an existing name (an explicit reset).
-  const active_task = task;
-  if (active_task?.reset === true) {
-    wipe_task_dir(active_task);
-  } else {
-    // No reset — existing records stay.
-  }
+  // A `-n` reset starts empty in memory (`previous_context` below) but the
+  // on-disk wipe waits for the first save (TASK-1, `flush_pending_task_reset`):
+  // nothing here touches the saved task, so a run that fails before its
+  // first save leaves the previous context and child records intact.
   const context_path = task !== undefined ? task.file : plan.$ === 'none' ? context_file(effective_model) : plan.file;
   const previous_context =
     task !== undefined
@@ -2081,7 +2179,7 @@ async function run_tell(
     if (missing !== undefined) {
       // Erase the progress before the error, or the message goes with it.
       erase_progress_region();
-      discard_unused_task(task);
+      release_task_claim(task);
       console.error(
         `\x1b[31mMissing API key for ${spec.vendor}. Set ${missing.env_names.join(' or ')}, or create ~/.config/${missing.token_file}.token.\x1b[0m`,
       );
@@ -2117,7 +2215,7 @@ async function run_tell(
   } catch (error) {
     // Erase the progress before the error, then drop a task that never ran.
     erase_progress_region();
-    discard_unused_task(task);
+    release_task_claim(task);
     console.error('\x1b[31m%s\x1b[0m', format_model_error(error));
     process.exitCode = EXIT_MODEL_ERROR;
     return;
@@ -2264,6 +2362,12 @@ async function main() {
     } else {
       try {
         task = build_task_plan(opts, prompt, opts.web !== true);
+        if (opts.web !== true) {
+          active_task_plan = task;
+          install_task_signal_release();
+        } else {
+          // Web mode: the child server installs its own holder lock.
+        }
         // Web mode forwards the raw prompt: the child host resolves the same
         // id from it, and a resume keeps the chat inbox empty.
         final_prompt = opts.web === true ? prompt : task.prompt;
@@ -2361,14 +2465,15 @@ async function main() {
     await run_tell(effective_model, final_prompt, opts, input.parts.length > 0, task);
   } catch (error) {
     // Unexpected throws bypass the internal cleanup; release the claim here.
-    discard_unused_task(task);
+    release_task_claim(task);
+    active_task_plan = undefined;
     throw error;
   }
   // `run_tell` reports most failures by setting `process.exitCode`, and every
-  // early return after the claim must release it too.
-  if (process.exitCode !== undefined && process.exitCode !== 0) {
-    discard_unused_task(task);
-  }
+  // early return after the claim must release the lock too. The discard part
+  // only drops a claim that never persisted `main.txt`.
+  release_task_claim(task);
+  active_task_plan = undefined;
 }
 
 main().catch((error: unknown) => {
