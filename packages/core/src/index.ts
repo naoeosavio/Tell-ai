@@ -248,6 +248,7 @@ export type {
 } from './runtime-limits';
 export {
   build_execution_options,
+  CONTEXT_OBJECTIVE_MAX_CHARS,
   CONTEXT_TRUNCATE_MARKER,
   DEFAULT_CONTEXT_MAX_CHARS,
   DEFAULT_EXEC_TIMEOUT_MS,
@@ -305,10 +306,12 @@ export {
   resolve_task_id,
   split_task_value,
   task_name_from_ref,
+  task_name_of_id,
   to_task_name,
 } from './task-naming';
 export type { LiveTaskRun, ReservedTask, TaskValue } from './task-store';
 export {
+  acquire_context_file_lock,
   acquire_task_run,
   assert_task_resettable,
   discard_unused_task,
@@ -317,6 +320,8 @@ export {
   list_task_ids,
   new_task_run_id,
   read_task_context,
+  read_task_origin_cwd,
+  record_task_origin_cwd,
   release_task_run,
   reserve_task_dir,
   resolve_task_value,

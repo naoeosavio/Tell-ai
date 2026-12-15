@@ -206,6 +206,7 @@ export type {
 } from './runtime-limits';
 export {
   build_execution_options,
+  CONTEXT_OBJECTIVE_MAX_CHARS,
   CONTEXT_TRUNCATE_MARKER,
   DEFAULT_CONTEXT_MAX_CHARS,
   DEFAULT_EXEC_TIMEOUT_MS,

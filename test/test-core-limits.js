@@ -235,8 +235,11 @@ describe('runtime limits: turn-atomic context truncation', () => {
     assert.ok(out.startsWith(core.CONTEXT_TRUNCATE_MARKER), 'the drop stays explicit');
     // The oversized newest turn is tail-cut: its header is gone, its tail stays.
     assert.ok(out.includes('n'.repeat(1000)), 'the newest turn survives (tail-cut)');
-    assert.ok(!out.includes('OLD-'), 'the older turn is the one dropped');
-    assert.ok(!out.includes('o'.repeat(100)), 'no older-turn content leaks back');
+    // Task 080 TASK-2: the first turn is the pinned objective, so OLD- now
+    // survives as that pin — but only its head-capped slice, never beside
+    // the newest turn at the newest turn's expense.
+    assert.ok(out.includes('OLD-'), 'the first turn survives as the objective pin');
+    assert.ok(out.indexOf('OLD-') < out.indexOf('n'.repeat(100)), 'objective pin precedes the newest tail');
     assert.ok(core.has_balanced_tags(out));
   });
 
@@ -248,7 +251,40 @@ describe('runtime limits: turn-atomic context truncation', () => {
     assert.ok(out.length <= 4096);
     assert.ok(out.includes('NEWEST-'), 'newest kept');
     assert.ok(!out.includes('MIDDLE-'), 'oversized middle dropped');
-    assert.ok(!out.includes('OLDEST-'), 'older small turn not kept past the first non-fit');
+    // Task 080 TASK-2: the oldest turn survives only as the pinned
+    // objective (first turn); the middle still stops the selection, so no
+    // older non-first turn is kept past the first non-fit (LIM-3).
+    assert.ok(out.includes('OLDEST-'), 'first turn kept as the objective pin');
+  });
+
+  it('task 080 TASK-2: truncation preserves the first-turn objective', () => {
+    const objective = `User:\nOBJECTIVE fix the build`;
+    const middle = Array.from({ length: 30 }, (_, i) => `Assistant:\nstep ${i} ${'m'.repeat(400)}`).join('\n');
+    const newest = `User:\nNEWEST-${'n'.repeat(500)}`;
+    const out = core.truncate_context(`${objective}\n${middle}\n${newest}`, 4096);
+    assert.ok(out.length <= 4096, `length ${out.length}`);
+    assert.ok(out.includes('OBJECTIVE fix the build'), 'the objective turn survives truncation');
+    assert.ok(out.includes('NEWEST-'), 'the newest turn survives too');
+    assert.ok(core.has_balanced_tags(out));
+  });
+
+  it('task 080 TASK-2: an oversized first turn keeps its head (the objective start)', () => {
+    const objective = `User:\nOBJECTIVE-HEAD-${'o'.repeat(10 * 1024)}`;
+    const newest = `Assistant:\nNEWEST-${'n'.repeat(500)}`;
+    const out = core.truncate_context(`${objective}\n${newest}`, 4096);
+    assert.ok(out.length <= 4096, `length ${out.length}`);
+    assert.ok(out.includes('OBJECTIVE-HEAD-'), 'the objective head survives');
+    assert.ok(out.includes('NEWEST-'), 'the newest turn survives');
+    assert.ok(core.has_balanced_tags(out));
+  });
+
+  it('task 080 TASK-2: preservation is idempotent across repeated truncations', () => {
+    const turns = [`User:\nOBJECTIVE keep me`, ...Array.from({ length: 20 }, (_, i) => `User:\nturn ${i} ${'x'.repeat(500)}`)];
+    const once = core.truncate_context(turns.join('\n'), 4096);
+    const twice = core.truncate_context(once, 4096);
+    assert.ok(twice.length <= 4096, `length ${twice.length}`);
+    assert.ok(twice.includes('OBJECTIVE keep me'));
+    assert.strictEqual(twice.split('OBJECTIVE keep me').length - 1, 1, 'objective appears exactly once');
   });
 
   it('returns the input untouched when it fits', () => {

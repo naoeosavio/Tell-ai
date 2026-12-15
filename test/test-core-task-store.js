@@ -52,11 +52,11 @@ function task_name_for_ref(reference) {
 }
 
 describe('task_name_from_prompt (D6)', () => {
-  it('returns the first 8 hex characters of sha256(cwd + nl + prompt)', () => {
+  it('returns the first 12 hex characters of sha256(cwd + nl + prompt)', () => {
     const cwd = '/work/somewhere';
-    const wanted = crypto.createHash('sha256').update(`${cwd}\ntell the build`).digest('hex').slice(0, 8);
+    const wanted = crypto.createHash('sha256').update(`${cwd}\ntell the build`).digest('hex').slice(0, 12);
     assert.strictEqual(core.task_name_from_prompt(cwd, 'tell the build'), wanted);
-    assert.match(core.task_name_from_prompt(cwd, 'tell the build'), /^[0-9a-f]{8}$/);
+    assert.match(core.task_name_from_prompt(cwd, 'tell the build'), /^[0-9a-f]{12}$/);
   });
 
   it('differs per cwd and per prompt (the two hosts see the same id)', () => {
@@ -72,8 +72,8 @@ describe('task_name_from_prompt (D6)', () => {
     // the Web used `${CWD}\n${task_prompt}` — byte-identical inputs.
     const prompt = 'obj one / obj two';
     const cwd = process.cwd();
-    const legacy = crypto.createHash('sha256').update(`${cwd}\n${prompt}`).digest('hex').slice(0, 8);
-    assert.strictEqual(core.task_name_from_prompt(cwd, prompt), legacy);
+    const wanted = crypto.createHash('sha256').update(`${cwd}\n${prompt}`).digest('hex').slice(0, 12);
+    assert.strictEqual(core.task_name_from_prompt(cwd, prompt), wanted);
   });
 });
 
@@ -204,6 +204,169 @@ describe('resolve_task_value (F5)', () => {
         () => core.resolve_task_value('%---', 'go', cwd, root),
         /Invalid task name/,
       );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('task 080: %name recency, ambiguity and legacy hash', () => {
+  const cwd = '/work/store-080';
+
+  function plant_homonyms(root) {
+    // Two saved tasks share the normalized name `same`. The newer one
+    // (task-002) has the later main.txt mtime; readdir order is alphabetical,
+    // so a first-match resolver would wrongly resume task-001 (TASK-3).
+    for (const id of ['task-001-same', 'task-002-same']) {
+      const dir = path.join(root, id);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'main.txt'), `User:\ncontext of ${id}\n`, 'utf8');
+    }
+    const older = new Date('2026-01-01T00:00:00Z');
+    const newer = new Date('2026-06-01T00:00:00Z');
+    fs.utimesSync(path.join(root, 'task-001-same', 'main.txt'), older, older);
+    fs.utimesSync(path.join(root, 'task-002-same', 'main.txt'), newer, newer);
+  }
+
+  it('TASK-3: %name resumes the most recently used homonym', () => {
+    const root = tmp_root();
+    try {
+      plant_homonyms(root);
+      const value = core.resolve_task_value('%same', 'continue', cwd, root);
+      assert.strictEqual(value.resumed, true);
+      assert.strictEqual(value.id, 'task-002-same');
+      // The claim path agrees with the probe.
+      const claimed = core.reserve_task_dir(root, 'same', core.task_name_from_ref('same'));
+      assert.strictEqual(claimed.id, 'task-002-same');
+      assert.strictEqual(claimed.resumed, true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('TASK-3: a recency tie is an actionable ambiguity error naming candidates', () => {
+    const root = tmp_root();
+    try {
+      plant_homonyms(root);
+      const same_instant = new Date('2026-03-01T00:00:00Z');
+      for (const id of ['task-001-same', 'task-002-same']) {
+        fs.utimesSync(path.join(root, id, 'main.txt'), same_instant, same_instant);
+        fs.utimesSync(path.join(root, id), same_instant, same_instant);
+      }
+      assert.throws(
+        () => core.resolve_task_value('%same', 'continue', cwd, root),
+        (error) =>
+          /task-001-same/.test(error.message) &&
+          /task-002-same/.test(error.message) &&
+          /%task-001-same|full id/i.test(error.message),
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('TASK-6: the prompt hash name has 12 hex characters', () => {
+    const name = core.task_name_from_prompt(cwd, 'fix the build');
+    assert.match(name, /^[0-9a-f]{12}$/);
+  });
+
+  it('TASK-6: a legacy 8-hex hash task still resumes from the same prompt', () => {
+    const root = tmp_root();
+    try {
+      const prompt = 'legacy objective';
+      const legacy_name = crypto.createHash('sha256').update(`${cwd}\n${prompt}`).digest('hex').slice(0, 8);
+      const dir = path.join(root, `task-001-${legacy_name}`);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'main.txt'), 'User:\nlegacy objective\n', 'utf8');
+      const value = core.resolve_task_value('', prompt, cwd, root);
+      assert.strictEqual(value.resumed, true, `expected resume of the legacy task, got ${value.id}`);
+      assert.strictEqual(value.id, `task-001-${legacy_name}`);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('task 080: capped task-context read (TASK-4) and origin cwd (PATH-3)', () => {
+  it('TASK-4: reading a huge main.txt with a cap keeps objective and newest tail', () => {
+    const root = tmp_root();
+    try {
+      const pointer = core.reserve_task_dir(root, 'big', 'big');
+      const objective = `User:\nOBJECTIVE-HEAD ${'o'.repeat(2000)}`;
+      const body = Array.from({ length: 40 }, (_, i) => `Assistant:\nstep ${i} ${'x'.repeat(8000)}`).join('\n');
+      const newest = `User:\nNEWEST-TAIL ${'n'.repeat(500)}`;
+      fs.writeFileSync(pointer.file, `${objective}\n${body}\n${newest}\n`, 'utf8');
+      const text = core.read_task_context(pointer, 4096);
+      assert.ok(text.length <= 4096, `length ${text.length}`);
+      assert.ok(text.includes('OBJECTIVE-HEAD'), 'objective survives the capped read');
+      assert.ok(text.includes('NEWEST-TAIL'), 'newest turn survives the capped read');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('PATH-3: the origin cwd round-trips through the store sidecar', () => {
+    const root = tmp_root();
+    try {
+      const pointer = core.reserve_task_dir(root, 'elsewhere', 'elsewhere');
+      assert.strictEqual(core.read_task_origin_cwd(pointer), null);
+      core.record_task_origin_cwd(pointer, '/work/origin-a');
+      assert.strictEqual(core.read_task_origin_cwd(pointer), '/work/origin-a');
+      // A second record wins (a reset run re-anchors the task).
+      core.record_task_origin_cwd(pointer, '/work/origin-b');
+      assert.strictEqual(core.read_task_origin_cwd(pointer), '/work/origin-b');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('task 080: context file lock (CONC-1)', () => {
+  it('blocks a second acquire until release, then succeeds', () => {
+    const root = tmp_root();
+    try {
+      const pointer = core.reserve_task_dir(root, 'locked', 'locked');
+      core.init_task_context(pointer);
+      const release = core.acquire_context_file_lock(pointer.file, 200);
+      try {
+        assert.throws(() => core.acquire_context_file_lock(pointer.file, 60), /timed out|lock/i);
+      } finally {
+        release();
+      }
+      // Released: the next acquire is immediate and its release is idempotent.
+      const again = core.acquire_context_file_lock(pointer.file, 200);
+      again();
+      again();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('creates the parent directory when the locked file does not exist yet', () => {
+    const root = tmp_root();
+    try {
+      // A first save of a default context locks before `write_context`
+      // creates the directory; the lock must not fail with ENOENT.
+      const file = path.join(root, 'nested', 'deep', 'main.txt');
+      const release = core.acquire_context_file_lock(file, 200);
+      release();
+      assert.strictEqual(fs.existsSync(`${file}.lock`), false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('reclaims a lock whose holder is dead', () => {
+    const root = tmp_root();
+    try {
+      const pointer = core.reserve_task_dir(root, 'stale', 'stale');
+      core.init_task_context(pointer);
+      const lock_file = `${pointer.file}.lock`;
+      // Pid 2147483647 does not exist; the lock is stale on sight.
+      fs.writeFileSync(lock_file, '2147483647\n', { encoding: 'utf8', mode: 0o600 });
+      const release = core.acquire_context_file_lock(pointer.file, 200);
+      release();
+      assert.strictEqual(fs.existsSync(lock_file), false, 'release removes the lock file');
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

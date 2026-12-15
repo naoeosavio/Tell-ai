@@ -14,7 +14,7 @@
 import { createHash, randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { truncate_context } from './runtime-limits';
+import { CONTEXT_OBJECTIVE_MAX_CHARS, DEFAULT_CONTEXT_MAX_CHARS, truncate_context } from './runtime-limits';
 import {
   assert_task_value,
   find_task_id,
@@ -24,6 +24,7 @@ import {
   resolve_task_id,
   split_task_value,
   task_name_from_ref,
+  task_name_of_id,
 } from './task-naming';
 
 /** Name of the context file inside one task directory. */
@@ -49,6 +50,24 @@ const CLAIM_NUMBER_PATTERN = /^task-(\d+)-/;
 const RUN_LOCK_PATTERN = /^\.run-(.+)\.lock$/;
 /** Claim retries before giving up (a concurrent storm should never hit 8). */
 const RESERVE_MAX_ATTEMPTS = 8;
+/** Sidecar file inside a task directory holding the cwd that created it (PATH-3). */
+const ORIGIN_CWD_FILE = 'cwd.txt';
+/**
+ * Age after which a holder-less context lock counts as stale, in ms.
+ *
+ * Mirrors the claim-marker window: a lock holder writes its identity in
+ * the same create, so a holder-less lock is a crash between create and
+ * write, and thirty seconds is far beyond any real save.
+ */
+const CONTEXT_LOCK_STALE_MS = 30_000;
+/** Default wait for the context file lock, in ms (the critical section is one capped write). */
+const CONTEXT_LOCK_TIMEOUT_MS = 10_000;
+/** Poll interval while waiting for the context file lock, in ms. */
+const CONTEXT_LOCK_POLL_MS = 10;
+/** Length of the prompt-hash task name, in hex characters (TASK-6; legacy tasks used 8). */
+const TASK_HASH_NAME_HEX_CHARS = 12;
+/** Length of the legacy prompt-hash task name, in hex characters (pre-TASK-6 tasks). */
+const LEGACY_TASK_HASH_NAME_HEX_CHARS = 8;
 
 /**
  * Returns the context file path of one task id (`<context_dir>/<id>/main.txt`).
@@ -86,16 +105,18 @@ export type TaskValue = ReservedTask & {
 /**
  * Computes the hash name of a prompt-derived task.
  *
- * Both hosts historically used `sha256(cwd + "\n" + prompt)` and the first
- * `8` hex characters (D6); the owner lives here so the CLI and the Web can
- * never derive a different id from the same value.
+ * Both hosts use `sha256(cwd + "\n" + prompt)` and the first `12` hex
+ * characters (TASK-6; 8 hex could collide and fuse two tasks). The owner
+ * lives here so the CLI and the Web can never derive a different id from
+ * the same value. Tasks saved under the legacy 8-char name still resume
+ * through the prefix fallback in `resolve_claim`/`resolve_task_id`.
  *
  * @param cwd - Working directory the run is anchored to.
  * @param prompt - Full task prompt text.
- * @returns The first 8 hex characters of the hash.
+ * @returns The first 12 hex characters of the hash.
  */
 export function task_name_from_prompt(cwd: string, prompt: string): string {
-  return createHash('sha256').update(`${cwd}\n${prompt}`).digest('hex').slice(0, 8);
+  return createHash('sha256').update(`${cwd}\n${prompt}`).digest('hex').slice(0, TASK_HASH_NAME_HEX_CHARS);
 }
 
 /**
@@ -373,6 +394,82 @@ function list_task_names(context_dir: string): string[] {
 }
 
 /**
+ * Returns the last-activity time of one task directory, in milliseconds.
+ *
+ * `main.txt` is the activity: every save bumps it. A claimed directory
+ * without a context file yet falls back to the directory mtime.
+ *
+ * @param context_dir - Context root.
+ * @param id - The task id.
+ * @returns The activity time, or 0 when nothing can be stated.
+ */
+function task_activity_ms(context_dir: string, id: string): number {
+  try {
+    return fs.statSync(task_context_file(context_dir, id)).mtimeMs;
+  } catch {
+    try {
+      return fs.statSync(path.join(context_dir, id)).mtimeMs;
+    } catch {
+      return 0;
+    }
+  }
+}
+
+/**
+ * Finds the homonym task a name addresses, newest first (TASK-3).
+ *
+ * Several saved tasks can carry one normalized name; `%name` used to
+ * resume the first in readdir order, which is arbitrary. The most
+ * recently used homonym wins (latest `main.txt` activity). An exact tie
+ * at the newest activity is ambiguity the user must resolve: the error
+ * names every candidate and sends them to the full id, never a silent
+ * pick. Legacy 8-hex hash names match a 12-hex prompt name by prefix
+ * (TASK-6), so an old hash task still resumes.
+ *
+ * @param context_dir - Context root.
+ * @param dirs - The directory id listing.
+ * @param name - Normalized task name for this invocation.
+ * @returns The newest matching id, or null when no homonym exists.
+ * @throws Error when the newest activity ties between homonyms.
+ */
+function newest_homonym(context_dir: string, dirs: string[], name: string): string | null {
+  const legacy_prefix = /^[0-9a-f]{12,}$/.test(name) ? name.slice(0, LEGACY_TASK_HASH_NAME_HEX_CHARS) : null;
+  const candidates = dirs.filter((id) => {
+    const carried = task_name_of_id(id);
+    return carried === name || (legacy_prefix !== null && carried === legacy_prefix);
+  });
+  if (candidates.length === 0) {
+    return null;
+  } else if (candidates.length === 1) {
+    return candidates[0] ?? null;
+  } else {
+    let newest_id = candidates[0] as string;
+    let newest_ms = task_activity_ms(context_dir, newest_id);
+    let tied = false;
+    for (const id of candidates.slice(1)) {
+      const activity = task_activity_ms(context_dir, id);
+      if (activity > newest_ms) {
+        newest_id = id;
+        newest_ms = activity;
+        tied = false;
+      } else if (activity === newest_ms) {
+        tied = true;
+      } else {
+        // Older than the current newest: irrelevant to the tie.
+      }
+    }
+    if (tied) {
+      throw new Error(
+        `Ambiguous task name "%${name}" — ${candidates.join(', ')} were used at the same time; ` +
+          `use the full id (for example --task %${candidates[0]})`,
+      );
+    } else {
+      return newest_id;
+    }
+  }
+}
+
+/**
  * Resolves one pointer over the current disk state, then dodges file shadows.
  *
  * Resume semantics read directories only (`find_task_id` over the dir list,
@@ -394,6 +491,15 @@ function resolve_claim(reference: string | null, name: string, context_dir: stri
   } else {
     // Not an exact id on disk: the by-name rule decides resume-or-create
     // below (directories only, so a file never absorbs a task name).
+  }
+  // Homonyms by name resume newest-first (TASK-3); a tie throws before
+  // anything is claimed, so a resume never picks one in silence.
+  const homonym = newest_homonym(context_dir, dirs, name);
+  if (homonym !== null) {
+    const dir = path.join(context_dir, homonym);
+    return { id: homonym, dir, file: task_context_file(context_dir, homonym), resumed: true };
+  } else {
+    // No homonym on disk: the by-name rule below creates a fresh number.
   }
   const resolved = resolve_task_id(reference, name, dirs);
   if (resolved.resumed) {
@@ -440,20 +546,183 @@ export function init_task_context(task: ReservedTask): void {
 }
 
 /**
+ * Reads one byte range of a file as UTF-8 text.
+ *
+ * @param file - The file to read.
+ * @param start - Byte offset of the range.
+ * @param length - Number of bytes to read.
+ * @returns The decoded range (a split character at a seam decodes as U+FFFD).
+ */
+function read_file_range(file: string, start: number, length: number): string {
+  const handle = fs.openSync(file, 'r');
+  try {
+    const buffer = Buffer.alloc(length);
+    const read = fs.readSync(handle, buffer, 0, length, start);
+    return buffer.toString('utf8', 0, read);
+  } finally {
+    fs.closeSync(handle);
+  }
+}
+
+/**
  * Reads the saved task context (`main.txt`), trimmed and capped.
  *
+ * The read itself is bounded (TASK-4): a file far larger than the cap is
+ * read as a head range (the objective turn, `CONTEXT_OBJECTIVE_MAX_CHARS`)
+ * plus a tail range (the newest turns), never whole — a planted or legacy
+ * giant file must not load fully just to be truncated. Byte ranges are
+ * `4x` the char budgets (the UTF-8 maximum), so the head and tail always
+ * carry at least their char budgets. The joined ranges then go through
+ * the same `truncate_context` owner as a whole-file read.
+ *
  * @param task - The task pointer.
- * @param max_chars - Optional delivered-context cap (reuses `truncate_context`).
+ * @param max_chars - Delivered-context cap (defaults to `DEFAULT_CONTEXT_MAX_CHARS`).
  * @returns The stored text, empty when the file is absent.
  */
 export function read_task_context(task: ReservedTask, max_chars?: number): string {
-  let text = '';
+  const limit = max_chars ?? DEFAULT_CONTEXT_MAX_CHARS;
+  let size = 0;
   try {
-    text = fs.readFileSync(task.file, 'utf8').trim();
+    size = fs.statSync(task.file).size;
   } catch {
     return '';
   }
-  return max_chars === undefined ? text : truncate_context(text, max_chars);
+  const head_bytes = CONTEXT_OBJECTIVE_MAX_CHARS * 4;
+  const tail_bytes = limit * 4;
+  try {
+    if (size <= head_bytes + tail_bytes) {
+      return truncate_context(fs.readFileSync(task.file, 'utf8').trim(), limit);
+    } else {
+      const head = read_file_range(task.file, 0, head_bytes);
+      const tail = read_file_range(task.file, size - tail_bytes, tail_bytes);
+      return truncate_context(`${head.trim()}\n${tail.trim()}`, limit);
+    }
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Records the working directory that owns one task (`cwd.txt` sidecar).
+ *
+ * The task context is global by id, so a resume from another directory
+ * replays one repo's history inside another (PATH-3). The sidecar lets
+ * the hosts warn on a divergent resume; approvals still gate execution.
+ * Recording overwrites: a reset run re-anchors the task to its own cwd.
+ *
+ * @param task - The task pointer.
+ * @param cwd - The working directory of the current run.
+ */
+export function record_task_origin_cwd(task: ReservedTask, cwd: string): void {
+  try {
+    fs.writeFileSync(path.join(task.dir, ORIGIN_CWD_FILE), `${cwd}\n`, { encoding: 'utf8', mode: 0o600 });
+    tighten_permissions(path.join(task.dir, ORIGIN_CWD_FILE), 0o600);
+  } catch (error) {
+    console.error('Task origin cwd could not be recorded:', error instanceof Error ? error.message : String(error));
+  }
+}
+
+/**
+ * Reads the recorded origin cwd of one task.
+ *
+ * @param task - The task pointer.
+ * @returns The recorded cwd, or null when none was recorded (legacy task).
+ */
+export function read_task_origin_cwd(task: ReservedTask): string | null {
+  try {
+    const text = fs.readFileSync(path.join(task.dir, ORIGIN_CWD_FILE), 'utf8').trim();
+    return text === '' ? null : text;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Tells whether one context lock file no longer represents a live holder.
+ *
+ * Mirrors the claim-marker rule: a readable holder identity is stale
+ * exactly when its process is gone; a holder-less lock (a crash between
+ * create and identity write) is stale once older than
+ * `CONTEXT_LOCK_STALE_MS`, so a young lock still blocks.
+ *
+ * @param lock - The lock file path.
+ * @returns True when the lock may be reclaimed.
+ */
+function is_stale_context_lock(lock: string): boolean {
+  const identity = read_lock_identity(lock);
+  if (identity !== null) {
+    return !is_holder_alive(identity);
+  } else {
+    try {
+      return Date.now() - fs.statSync(lock).mtimeMs > CONTEXT_LOCK_STALE_MS;
+    } catch {
+      // The lock raced away; acquiring again is free either way.
+      return true;
+    }
+  }
+}
+
+/**
+ * Acquires the exclusive lock of one context file (`<file>.lock`).
+ *
+ * The lock covers one read-modify-write of a shared context file: two
+ * runs saving at once otherwise merge from the same stale base and the
+ * later rename erases the earlier delta (CONC-1). Creates are exclusive
+ * (`wx`) with the holder identity as content, polls until the deadline,
+ * and reclaims a lock whose holder is dead (or holder-less and old), so
+ * a crash never wedges the file. The release function is idempotent.
+ * Never hold this across an `await`: the critical section is one
+ * synchronous read and capped write.
+ *
+ * @param file - The context file to lock (`main.txt` or a context path).
+ * @param timeout_ms - Max wait in ms (defaults to `CONTEXT_LOCK_TIMEOUT_MS`).
+ * @returns The release function (safe to call twice).
+ * @throws Error when the lock is not free within the timeout.
+ */
+export function acquire_context_file_lock(file: string, timeout_ms: number = CONTEXT_LOCK_TIMEOUT_MS): () => void {
+  const lock = `${file}.lock`;
+  try {
+    // The locked file may not exist yet (a first save creates its
+    // directory through the write below); the lock needs the parent.
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  } catch {
+    // Unwritable parent: the exclusive create below surfaces the error.
+  }
+  const deadline = Date.now() + Math.max(0, timeout_ms);
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      fs.writeFileSync(lock, `${holder_identity()}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      tighten_permissions(lock, 0o600);
+      let is_released = false;
+      return (): void => {
+        if (is_released) {
+          // Already released: releasing twice changes nothing.
+        } else {
+          is_released = true;
+          try {
+            fs.unlinkSync(lock);
+          } catch {
+            // The lock is already gone; releasing twice changes nothing.
+          }
+        }
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+        throw error;
+      } else if (is_stale_context_lock(lock)) {
+        try {
+          fs.unlinkSync(lock);
+        } catch {
+          // A rival reclaimed it first; the next pass retries the create.
+        }
+      } else if (Date.now() >= deadline) {
+        throw new Error(`Timed out acquiring the context lock for ${file} — another run is saving; retry the run`);
+      } else {
+        Atomics.wait(wait, 0, 0, CONTEXT_LOCK_POLL_MS);
+      }
+    }
+  }
 }
 
 /** One live holder of a task directory (its pid answered a liveness probe). */
@@ -816,7 +1085,10 @@ export function discard_unused_task(task: ReservedTask | undefined): void {
       return;
     } else {
       for (const name of names) {
-        if (RUN_LOCK_PATTERN.test(name)) {
+        // Store-owned sidecars of a never-persisted claim go too: the
+        // origin cwd record (PATH-3) and a leftover context lock must not
+        // pin an otherwise empty directory.
+        if (RUN_LOCK_PATTERN.test(name) || name === ORIGIN_CWD_FILE || name === `${MAIN_CONTEXT_FILE}.lock`) {
           try {
             fs.unlinkSync(path.join(task.dir, name));
           } catch {

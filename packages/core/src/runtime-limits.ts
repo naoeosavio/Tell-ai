@@ -60,6 +60,15 @@ export const EXIT_LIMIT = 125;
 
 /** Marker prepended when old context turns are dropped. */
 export const CONTEXT_TRUNCATE_MARKER = '[older context truncated]';
+/**
+ * Max chars of the first turn kept when older context is truncated.
+ *
+ * The first turn of a saved task is its objective; without a pin a long
+ * task loses the goal every later run is judged against (TASK-2). The pin
+ * is head-cut at this cap, so a huge first turn (mentions expanded into
+ * the prompt) cannot crowd out the newest turns.
+ */
+export const CONTEXT_OBJECTIVE_MAX_CHARS = 4 * 1024;
 /** Marker appended when delivered output is cut. */
 export const OUTPUT_TRUNCATE_MARKER_PREFIX = '[output truncated at';
 
@@ -753,6 +762,48 @@ function truncate_single_turn(turn: string, max_chars: number): string {
 }
 
 /**
+ * Head-cuts one oversized first turn to its beginning without splitting tags.
+ *
+ * Mirror of `truncate_single_turn` for the objective pin: the head is cut
+ * at the last useful newline inside the budget (one that keeps at least
+ * half of it, so a one-line objective is not reduced to its header), a
+ * trailing partial tag goes, orphan closers drop, and openers close —
+ * the result never exceeds `max_chars`.
+ *
+ * @param turn - The first turn.
+ * @param max_chars - Budget for the returned head.
+ * @returns The safe head (possibly with appended closers).
+ */
+function truncate_first_turn(turn: string, max_chars: number): string {
+  if (max_chars <= 0) {
+    return '';
+  } else if (turn.length <= max_chars) {
+    return turn;
+  } else {
+    let head = turn.slice(0, max_chars);
+    const newline = head.lastIndexOf('\n');
+    if (newline >= Math.floor(max_chars / 2)) {
+      head = head.slice(0, newline);
+    } else {
+      // The only newlines are early (the `User:` header above one long
+      // objective line): cutting there would keep the header and lose the
+      // objective, so the raw head stays.
+    }
+    head = strip_trailing_partial_tag(drop_orphan_closers(head));
+    for (let guard = 0; guard < 64; guard += 1) {
+      const suffix = balancing_suffix(head);
+      const excess = head.length + suffix.length - max_chars;
+      if (excess <= 0) {
+        return `${head}${suffix}`;
+      } else {
+        head = drop_orphan_closers(head.slice(0, head.length - excess));
+      }
+    }
+    return head.slice(0, max_chars);
+  }
+}
+
+/**
  * Truncates conversation context to whole turns with balanced tags.
  *
  * Keeps the newest turns that fit, drops whole old turns with an explicit
@@ -761,6 +812,12 @@ function truncate_single_turn(turn: string, max_chars: number): string {
  * budget is tail-cut at a safe boundary (never leaving a dangling `<`
  * fragment or unclosed tag). The result never exceeds `max_chars` characters — the marker and the closing
  * tags are part of the budget.
+ *
+ * With several turns the first turn stays pinned (head-cut at
+ * `CONTEXT_OBJECTIVE_MAX_CHARS`, at most a quarter of the budget): it is
+ * the task objective, and dropping it would let a long task forget its
+ * goal (TASK-2). The middle turns still drop newest-first with the LIM-3
+ * break, so the pin never replaces a newer turn that failed to fit.
  *
  * @param text - Full conversation text.
  * @param max_chars - Character budget (defaults to 64 Ki).
@@ -791,14 +848,22 @@ export function truncate_context(text: string, max_chars: number = DEFAULT_CONTE
   } else {
     // Multiple turns — select newest-first below.
   }
+  // Pin the first turn (the objective) when it is balanced: head-cut at
+  // the objective cap, itself capped at a quarter of the budget so the
+  // newest turns always keep at least three quarters.
+  const first_turn = turns[0] as string;
+  const objective =
+    budget >= 1024 && has_balanced_tags(first_turn)
+      ? truncate_first_turn(first_turn, Math.min(CONTEXT_OBJECTIVE_MAX_CHARS, Math.floor(budget / 4)))
+      : '';
   const kept: string[] = [];
-  let used = 0;
-  for (let index = turns.length - 1; index >= 0; index -= 1) {
+  let used = objective === '' ? 0 : objective.length;
+  for (let index = turns.length - 1; index >= (objective === '' ? 0 : 1); index -= 1) {
     const turn = turns[index] as string;
     if (!has_balanced_tags(turn)) {
       // Unbalanced turn is dropped — never emitted half-tagged.
     } else {
-      const separator = kept.length > 0 ? 1 : 0;
+      const separator = kept.length > 0 || objective !== '' ? 1 : 0;
       if (used + separator + turn.length <= budget) {
         kept.unshift(turn);
         used += separator + turn.length;
@@ -810,7 +875,18 @@ export function truncate_context(text: string, max_chars: number = DEFAULT_CONTE
       }
     }
   }
-  if (kept.length === 0) {
+  if (objective !== '') {
+    if (kept.length === 0) {
+      // Nothing fits beside the pin: the newest turn is tail-cut into the
+      // remainder instead of vanishing behind the objective.
+      const newest = turns[turns.length - 1] as string;
+      const remainder = budget - objective.length - 1;
+      const tail = remainder > 0 ? truncate_single_turn(newest, remainder) : '';
+      return tail === '' ? `${marker}${objective}` : `${marker}${objective}\n${tail}`;
+    } else {
+      return `${marker}${objective}\n${kept.join('\n')}`;
+    }
+  } else if (kept.length === 0) {
     const newest = turns[turns.length - 1] as string;
     return `${marker}${truncate_single_turn(newest, budget)}`;
   } else if (kept.length === turns.length) {

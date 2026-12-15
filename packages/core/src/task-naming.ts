@@ -54,6 +54,16 @@ export function to_task_name(raw: string): string {
 }
 
 /**
+ * Returns the normalized name carried by one task id (`task-NNN-name`).
+ *
+ * @param id - Candidate task id.
+ * @returns The name part, or null when the value is not a task id.
+ */
+export function task_name_of_id(id: string): string | null {
+  return TASK_ID_PATTERN.exec(id)?.[2] ?? null;
+}
+
+/**
  * Normalizes a `%ref` value into the task name it addresses.
  *
  * A full id (`%task-007-fix-build`) and its short forms (`%007-fix-build`,
@@ -203,6 +213,16 @@ export function resolve_task_id(reference: string | null, name: string, ids: str
   if (by_name !== undefined) {
     return { id: by_name, resumed: true };
   } else {
-    return { id: format_task_id(next_task_number(ids), name), resumed: false };
+    // Legacy hash names (TASK-6): tasks saved before the hash name grew
+    // from 8 to 12 hex characters resume from their 8-char prefix instead
+    // of spawning a duplicate under the longer name.
+    const legacy = /^[0-9a-f]{12,}$/.test(name)
+      ? ids.filter(is_task_id).find((id) => TASK_ID_PATTERN.exec(id)?.[2] === name.slice(0, 8))
+      : undefined;
+    if (legacy !== undefined) {
+      return { id: legacy, resumed: true };
+    } else {
+      return { id: format_task_id(next_task_number(ids), name), resumed: false };
+    }
   }
 }
