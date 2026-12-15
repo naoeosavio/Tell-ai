@@ -2306,14 +2306,23 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
         });
         return chainStore.getRun(runId);
       }
-      const delegated = await run_web_delegation(
-        modelSpec,
-        delegation.kind,
-        delegation.objective,
-        undefined,
-        chain_runner_for(runId, modelSpec),
-        visible_text,
-      );
+      let delegated: Awaited<ReturnType<typeof run_web_delegation>>;
+      try {
+        delegated = await run_web_delegation(
+          modelSpec,
+          delegation.kind,
+          delegation.objective,
+          undefined,
+          chain_runner_for(runId, modelSpec),
+          visible_text,
+        );
+      } catch (error: unknown) {
+        // Guarded foreground delegation: mirror the background catch above —
+        // a runner failure fails the run with a consultable snapshot, never
+        // a raw 500 with the run orphaned in `running` (DELEG-1 borda; the
+        // core runner already resolves model failures as BLOCKED records).
+        return chainStore.failRun(runId, model_error_message(error) || 'AI generation failed');
+      }
       if (delegated === null) {
         chainStore.appendEvent(runId, {
           type: 'denied',
@@ -2720,8 +2729,9 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
     }
   } else {
     serverState.commandsRun += 1;
-    // The execution slot was reserved before the gate above (WEB-3) and is
-    // released in the finally below on every path.
+    // The execution slot was reserved before the gate above (WEB-3). It is
+    // released right after the execution, before the continuation (the
+    // finally below stays as the safety net for the error paths).
     // One token per approval decision (WEB-5): POST cancel aborts it, the
     // core executor kills the process group, and `end` in the finally below
     // deregisters it so nothing leaks into the next decision of this run.
@@ -2765,7 +2775,23 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
         dropContinuationIfTerminal(runId, settled ?? executed);
         return res.json(settled ?? executed);
       } else {
-        const continued = await continueChainAfterConfirm(runId);
+        // Release the gate slot before the continuation: the reservation
+        // covers the decision and its execution; continuation turns reserve
+        // their own slots when they actually execute commands.
+        releaseExecution();
+        let continued: ChainRunSnapshot | null = null;
+        try {
+          continued = await continueChainAfterConfirm(runId);
+        } catch (error: unknown) {
+          // Continuation failure is not an executor failure: fail the RUN
+          // with a consultable snapshot instead of denying a decision that
+          // already finished (which answered 500 with `run: null`).
+          console.error('Chain continuation failed:', error instanceof Error ? error.message : String(error));
+          const failed = chainStore.failRun(runId, model_error_message(error) || 'AI generation failed');
+          const settled = chainStore.settleDecision(runId, decisionId);
+          dropContinuationIfTerminal(runId, settled ?? failed ?? executed);
+          return res.json(settled ?? failed ?? executed);
+        }
         const settled = chainStore.settleDecision(runId, decisionId);
         dropContinuationIfTerminal(runId, settled ?? continued);
         return res.json(settled ?? continued ?? executed);

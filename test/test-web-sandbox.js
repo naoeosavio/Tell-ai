@@ -3394,18 +3394,33 @@ function startDelegateStub(handler) {
       const messages = Array.isArray(payload.messages) ? payload.messages : [];
       const last = messages[messages.length - 1];
       const content = typeof last?.content === 'string' ? last.content : '';
-      const reply = handler(content);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          id: 'stub',
-          object: 'chat.completion',
-          created: 1,
-          model: payload.model,
-          choices: [{ index: 0, message: { role: 'assistant', content: reply }, finish_reason: 'stop' }],
-          usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
-        }),
-      );
+      const out = handler(content);
+      // Handler may return a plain reply string (default), `{status, text}`
+      // for an HTTP error, or `{delay, text}` to hold the response open.
+      const respond = () => {
+        if (out !== null && typeof out === 'object' && 'status' in out) {
+          res.writeHead(out.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: out.text } }));
+          return;
+        }
+        const reply = out !== null && typeof out === 'object' && 'text' in out ? out.text : out;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'stub',
+            object: 'chat.completion',
+            created: 1,
+            model: payload.model,
+            choices: [{ index: 0, message: { role: 'assistant', content: reply }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
+          }),
+        );
+      };
+      if (out !== null && typeof out === 'object' && 'delay' in out) {
+        setTimeout(respond, out.delay);
+      } else {
+        respond();
+      }
     });
   });
   return new Promise((resolve) => {
@@ -3747,6 +3762,107 @@ describe('web sandbox: delegation (sub-tell)', () => {
       for (const controller of controllers) controller.abort();
       await Promise.all(pending);
       assert.strictEqual(read_starts(), 2, 'the third child execution is stopped at the cap');
+    });
+  });
+
+  describe('foreground delegation model failure resolves BLOCKED (DELEG-1, task_081 resíduos)', () => {
+    let stub;
+    let handle;
+    let base;
+
+    before(async () => {
+      stub = await startDelegateStub((content) => {
+        if (content.startsWith('Objective:\nMARKER fail-child-081')) {
+          return { status: 500, text: 'stub child failure' };
+        } else if (content.includes('Research result (BLOCKED)')) {
+          return 'final answer after blocked delegation';
+        } else if (content.startsWith('Executed command:')) {
+          return '<DELEGATE>\nMARKER fail-child-081: read hello.txt and report its content\n</DELEGATE>';
+        } else {
+          return '<RUN>truncate -s 0 probe.db</RUN>';
+        }
+      });
+      handle = bootDelegate(['-m', 'q', '-t', '%fg-blocked', '--prompt', 'probe fg', '-y'], {
+        LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1`,
+      });
+      base = await handle.basePromise;
+    });
+
+    after(async () => {
+      await shutdown(handle);
+      stub.server.closeAllConnections?.();
+      stub.server.close();
+    });
+
+    it('confirm answers 200 completed with the BLOCKED record, never a 500 orphan', async () => {
+      const created = await (await postJson(base, '/api/chain', { messages: [{ role: 'user', content: 'start' }] })).json();
+      assert.strictEqual(created.status, 'awaiting_approval');
+      const res = await postJson(base, `/api/chain/${created.runId}/confirm`, {
+        decisionId: created.pending.decisionId,
+        expectedVersion: created.pending.expectedVersion,
+        decision: 'approve',
+      });
+      assert.strictEqual(res.status, 200);
+      const run = await res.json();
+      assert.strictEqual(run.status, 'completed');
+      assert.ok(
+        run.events.some((e) => typeof e.text === 'string' && e.text.includes('Research result (BLOCKED)')),
+        'the BLOCKED record reached the parent as data',
+      );
+      assert.ok(!run.events.some((e) => e.type === 'error'), 'no error event on the resolved run');
+    });
+  });
+
+  describe('confirm slot released before continuation (task_081 resíduos)', () => {
+    let stub;
+    let handle;
+    let base;
+
+    before(async () => {
+      stub = await startDelegateStub((content) => {
+        if (content.startsWith('Executed command:')) {
+          return { delay: 6000, text: 'final answer after delay' };
+        } else if (content.includes('start2')) {
+          return '<RUN>sleep 6</RUN>';
+        } else {
+          return 'plain answer';
+        }
+      });
+      handle = bootDelegate(['-m', 'q'], {
+        LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1`,
+      });
+      base = await handle.basePromise;
+    });
+
+    after(async () => {
+      await shutdown(handle);
+      stub.server.closeAllConnections?.();
+      stub.server.close();
+    });
+
+    it('two executes fit during the continuation model call (no command running)', async () => {
+      const created = await (await postJson(base, '/api/chain', { messages: [{ role: 'user', content: 'start2' }] })).json();
+      assert.strictEqual(created.status, 'awaiting_approval');
+      const confirmPromise = postJson(base, `/api/chain/${created.runId}/confirm`, {
+        decisionId: created.pending.decisionId,
+        expectedVersion: created.pending.expectedVersion,
+        decision: 'approve',
+      });
+      // Executor sleep 6 ends ~T+6; the stub then holds the continuation
+      // model call open for 6s (~T+6..T+12) with no command running.
+      await sleep(7500);
+      const results = await Promise.all([
+        postJson(base, '/api/execute', { command: 'sleep 6' }),
+        postJson(base, '/api/execute', { command: 'sleep 6' }),
+      ]);
+      assert.deepStrictEqual(
+        results.map((r) => r.status),
+        [200, 200],
+        'both slots are free while the continuation waits on the model',
+      );
+      for (const res of results) await res.json().catch(() => ({}));
+      const confirmed = await (await confirmPromise).json();
+      assert.strictEqual(confirmed.status, 'completed');
     });
   });
 
