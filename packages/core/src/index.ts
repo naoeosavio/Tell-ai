@@ -307,12 +307,17 @@ export {
   task_name_from_ref,
   to_task_name,
 } from './task-naming';
-export type { ReservedTask, TaskValue } from './task-store';
+export type { LiveTaskRun, ReservedTask, TaskValue } from './task-store';
 export {
+  acquire_task_run,
+  assert_task_resettable,
   discard_unused_task,
+  find_live_task_run,
   init_task_context,
   list_task_ids,
+  new_task_run_id,
   read_task_context,
+  release_task_run,
   reserve_task_dir,
   resolve_task_value,
   task_context_file,

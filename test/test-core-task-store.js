@@ -347,3 +347,127 @@ describe('init_task_context / wipe_task_dir / discard_unused_task (F3)', () => {
     }
   });
 });
+
+describe('live run lock (CONC-2 guard)', () => {
+  it('acquire -> find -> assert refuses with the run id -> release clears', () => {
+    const root = tmp_root();
+    try {
+      const pointer = core.reserve_task_dir(root, null, 'guarded');
+      core.init_task_context(pointer);
+      const run_id = core.new_task_run_id();
+      assert.match(run_id, /^[0-9a-f]{12}$/);
+      core.acquire_task_run(pointer, run_id);
+      const lock_file = path.join(pointer.dir, `.run-${run_id}.lock`);
+      assert.strictEqual(fs.readFileSync(lock_file, 'utf8').trim(), String(process.pid));
+      assert.deepStrictEqual(core.find_live_task_run(pointer), { run_id, pid: process.pid });
+      assert.throws(() => core.assert_task_resettable(pointer), new RegExp(`in use by run ${run_id}.*reset refused`));
+      // The holder itself may reset (its own lock is named in the exception).
+      core.assert_task_resettable(pointer, run_id);
+      core.release_task_run(pointer, run_id);
+      assert.strictEqual(fs.existsSync(lock_file), false);
+      assert.strictEqual(core.find_live_task_run(pointer), null);
+      core.assert_task_resettable(pointer);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores a stale lock whose pid is not readable as a live pid', () => {
+    const root = tmp_root();
+    try {
+      const pointer = core.reserve_task_dir(root, null, 'stale');
+      fs.writeFileSync(path.join(pointer.dir, '.run-deadbeef0000.lock'), 'not-a-pid\n', 'utf8');
+      assert.strictEqual(core.find_live_task_run(pointer), null);
+      core.assert_task_resettable(pointer);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('wipe refuses under a live foreign run and proceeds for the holder', () => {
+    const root = tmp_root();
+    try {
+      const pointer = core.reserve_task_dir(root, null, 'wipeme');
+      core.init_task_context(pointer);
+      fs.writeFileSync(pointer.file, 'old context', 'utf8');
+      write_child_record(pointer.dir, 'delegate-001-abc123def456.txt');
+      write_child_record(pointer.dir, 'delegate-002.txt');
+      const other_run = core.new_task_run_id();
+      core.acquire_task_run(pointer, other_run);
+      assert.throws(() => core.wipe_task_dir(pointer), /reset refused/);
+      assert.strictEqual(fs.readFileSync(pointer.file, 'utf8'), 'old context', 'a refused wipe touches nothing');
+      core.wipe_task_dir(pointer, other_run);
+      assert.strictEqual(core.read_task_context(pointer), '');
+      assert.ok(
+        fs.readdirSync(pointer.dir).every((name) => !/^(delegate|subtask)-\d+/.test(name)),
+        'suffixed and plain child records both go',
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('discard keeps a directory held by a live run and cleans stale locks', () => {
+    const root = tmp_root();
+    try {
+      const held = core.reserve_task_dir(root, null, 'held');
+      const run_id = core.new_task_run_id();
+      core.acquire_task_run(held, run_id);
+      core.discard_unused_task(held);
+      assert.ok(fs.existsSync(held.dir), 'a live lock keeps the claimed directory');
+      core.release_task_run(held, run_id);
+      core.discard_unused_task(held);
+      assert.ok(!fs.existsSync(held.dir), 'released and empty: discard removes it');
+
+      const stale = core.reserve_task_dir(root, null, 'staleheld');
+      fs.writeFileSync(path.join(stale.dir, '.run-deadbeef0000.lock'), 'not-a-pid\n', 'utf8');
+      core.discard_unused_task(stale);
+      assert.ok(!fs.existsSync(stale.dir), 'stale locks do not pin an empty directory forever');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('reserve_task_dir cross-name claim (TASK-5)', () => {
+  it('never shares a number with a rival claim of a different name', () => {
+    const root = tmp_root();
+    try {
+      const real_mkdir = fs.mkdirSync;
+      let hijacked = false;
+      // Rival interleave: while this run allocates number 001, a rival with
+      // a DIFFERENT name completes its whole claim first. Every mkdir this
+      // run aims at number 001 must lose or dodge — sharing 001 is the bug.
+      fs.mkdirSync = function patched(target, options) {
+        const name = String(target);
+        if (hijacked === false && name.endsWith('.task-001.claim')) {
+          hijacked = true;
+          real_mkdir.call(fs, path.join(root, '.task-001.claim'), { mode: 0o700 });
+          real_mkdir.call(fs, path.join(root, 'task-001-alpha'), { mode: 0o700 });
+          fs.rmdirSync(path.join(root, '.task-001.claim'));
+          const deadlock = new Error('EEXIST: file already exists, mkdir');
+          deadlock.code = 'EEXIST';
+          throw deadlock;
+        }
+        if (hijacked === false && name.endsWith('task-001-beta')) {
+          // Pre-claim implementation: no shared contended entry exists, so
+          // the rival simply appears and this mkdir succeeds — two tasks
+          // then share number 001. Let it happen so the assert goes red.
+          hijacked = true;
+          real_mkdir.call(fs, path.join(root, 'task-001-alpha'), { mode: 0o700 });
+          return real_mkdir.call(fs, target, options);
+        }
+        return real_mkdir.call(fs, target, options);
+      };
+      try {
+        const pointer = core.reserve_task_dir(root, null, 'beta');
+        assert.strictEqual(pointer.id, 'task-002-beta', 'the rival keeps 001, this run dodges to 002');
+        assert.deepStrictEqual(core.list_task_ids(root).sort(), ['task-001-alpha', 'task-002-beta']);
+      } finally {
+        fs.mkdirSync = real_mkdir;
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

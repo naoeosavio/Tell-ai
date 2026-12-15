@@ -6,10 +6,12 @@
  * atomic claim (F4), the directory-only id listing (F6), the prompt rule for
  * a new task (F5) and the full-wipe reset (F3) must live in exactly one
  * module. Pure naming stays in `./task-naming` (browser-safe); this module
- * reads and writes the filesystem and never runs in the browser.
+ * reads and writes the filesystem and never runs in the browser. It also owns
+ * the live-run lock (`.run-<id>.lock`): a run marks its task while it runs,
+ * and a reset refuses to wipe under a live foreign lock.
  */
 
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { truncate_context } from './runtime-limits';
@@ -26,8 +28,14 @@ import {
 
 /** Name of the context file inside one task directory. */
 const MAIN_CONTEXT_FILE = 'main.txt';
-/** Pattern of a delegation child record (`delegate-NNN.txt`/`subtask-NNN.txt`). */
-const CHILD_RECORD_PATTERN = /^(delegate|subtask)-\d+\.txt$/;
+/** Pattern of a delegation child record (`delegate-NNN.txt`, optionally `-<runid>` suffixed). */
+const CHILD_RECORD_PATTERN = /^(delegate|subtask)-\d+(?:-[a-z0-9]+)?\.txt$/;
+/** In-flight number claim marker (`.task-NNN.claim` in the context root). */
+const CLAIM_MARKER_PATTERN = /^\.task-(\d+)\.claim$/;
+/** Number prefix of one claimed id (`task-001-...`), for the claim marker. */
+const CLAIM_NUMBER_PATTERN = /^task-(\d+)-/;
+/** Live-run lock file inside a task directory (`.run-<runid>.lock`, content = holder pid). */
+const RUN_LOCK_PATTERN = /^\.run-(.+)\.lock$/;
 /** Claim retries before giving up (a concurrent storm should never hit 8). */
 const RESERVE_MAX_ATTEMPTS = 8;
 
@@ -167,11 +175,50 @@ function tighten_permissions(target: string, mode: number): void {
 }
 
 /**
+ * Returns the claim marker path for one task number (`<context_dir>/.task-NNN.claim`).
+ *
+ * @param context_dir - Context root.
+ * @param number - The candidate task number.
+ * @returns The marker directory path.
+ */
+function claim_marker_file(context_dir: string, number: number): string {
+  return path.join(context_dir, `.task-${String(number).padStart(3, '0')}.claim`);
+}
+
+/**
+ * Lists the numbers held by in-flight claim markers.
+ *
+ * @param context_dir - Context root.
+ * @returns The claimed numbers, empty when the root is missing.
+ */
+function list_claim_numbers(context_dir: string): number[] {
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(context_dir);
+  } catch {
+    return [];
+  }
+  const numbers: number[] = [];
+  for (const name of names) {
+    const match = CLAIM_MARKER_PATTERN.exec(name);
+    if (match?.[1] === undefined) {
+      // Not a claim marker: it cannot hold a task number.
+    } else {
+      numbers.push(Number(match[1]));
+    }
+  }
+  return numbers;
+}
+
+/**
  * Claims a task directory atomically.
  *
  * A plain `mkdir` (never `recursive`) fails with `EEXIST` when a concurrent
  * run took the number first; the claim then retries with a fresh id listing
- * so two runs can never share one task directory (F4). An existing
+ * so two runs can never share one task directory (F4). Two different names
+ * would both pass that mkdir (distinct paths), so a fresh claim first takes
+ * the number itself through a `.task-NNN.claim` marker: exactly one run wins
+ * the number cross-name, the loser re-lists and dodges (TASK-5). An existing
  * directory id resumes without claiming anything.
  *
  * @param context_dir - Context root (`~/.ai/tell_context`).
@@ -191,16 +238,43 @@ export function reserve_task_dir(context_dir: string, reference: string | null, 
       } catch {
         // Root exists or is unwritable: the claim below surfaces the error.
       }
-      try {
-        fs.mkdirSync(resolved.dir, { mode: 0o700 });
-        tighten_permissions(resolved.dir, 0o700);
-        return resolved;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-          // The number was taken between the listing and this mkdir (a
-          // concurrent claim, or a file shadowed it in the same window).
+      const number_match = CLAIM_NUMBER_PATTERN.exec(resolved.id);
+      if (number_match?.[1] === undefined) {
+        throw new Error('Could not allocate a task number — retry the run');
+      } else {
+        const marker = claim_marker_file(context_dir, Number(number_match[1]));
+        let marker_claimed = false;
+        try {
+          fs.mkdirSync(marker, { mode: 0o700 });
+          marker_claimed = true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+            // A rival holds this number right now: the next pass re-lists
+            // (its directory or its marker both count) and dodges.
+          } else {
+            throw error;
+          }
+        }
+        if (!marker_claimed) {
+          // Number lost this pass; retry with a fresh listing.
         } else {
-          throw error;
+          try {
+            fs.mkdirSync(resolved.dir, { mode: 0o700 });
+            tighten_permissions(resolved.dir, 0o700);
+            return resolved;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+              // The directory appeared between the listing and this mkdir.
+            } else {
+              throw error;
+            }
+          } finally {
+            try {
+              fs.rmdirSync(marker);
+            } catch {
+              // The marker is gone already; the number stays taken by the dir.
+            }
+          }
         }
       }
     }
@@ -257,17 +331,23 @@ function resolve_claim(reference: string | null, name: string, context_dir: stri
     const dir = path.join(context_dir, resolved.id);
     return { id: resolved.id, dir, file: task_context_file(context_dir, resolved.id), resumed: true };
   }
-  // A fresh number: skip every id-pattern name on disk (a file included) so
-  // the claim above can never run into a standing EEXIST wall of shadows.
+  // A fresh number: skip every id-pattern name on disk (a file included) and
+  // every in-flight claim marker, so two names can never take one number and
+  // the claim above never runs into a standing EEXIST wall of shadows. The
+  // marker numbers ride in as pseudo ids, which `next_task_number` reads.
   const taken = list_task_names(context_dir);
-  const shadowed = taken.includes(resolved.id);
+  const marker_numbers = list_claim_numbers(context_dir);
+  const candidate_number = Number(CLAIM_NUMBER_PATTERN.exec(resolved.id)?.[1]);
+  const shadowed = taken.includes(resolved.id) || marker_numbers.includes(candidate_number);
   if (!shadowed) {
     const dir = path.join(context_dir, resolved.id);
     return { id: resolved.id, dir, file: task_context_file(context_dir, resolved.id), resumed: false };
   } else {
-    // The number is taken by an entry `resolve_task_id` cannot see.
+    // The number is taken by an entry `resolve_task_id` cannot see, or held
+    // by a rival claim marker: dodge past every taken number.
   }
-  const free = format_task_id(next_task_number([...new Set([...dirs, ...taken])]), name);
+  const marker_ids = marker_numbers.map((number) => format_task_id(number, 'claim'));
+  const free = format_task_id(next_task_number([...new Set([...dirs, ...taken, ...marker_ids])]), name);
   const dir = path.join(context_dir, free);
   return { id: free, dir, file: task_context_file(context_dir, free), resumed: false };
 }
@@ -307,6 +387,178 @@ export function read_task_context(task: ReservedTask, max_chars?: number): strin
   return max_chars === undefined ? text : truncate_context(text, max_chars);
 }
 
+/** One live holder of a task directory (its pid answered a liveness probe). */
+export type LiveTaskRun = {
+  /** The holder run id (from its `.run-<id>.lock` file name). */
+  run_id: string;
+  /** The holder process id (from the lock file content). */
+  pid: number;
+};
+
+/**
+ * Mints one run id for a task invocation.
+ *
+ * @returns Twelve hex characters from a random UUID (lock file and child
+ * record suffixes share this one id per run).
+ */
+export function new_task_run_id(): string {
+  return randomUUID().replace(/-/g, '').slice(0, 12);
+}
+
+/**
+ * Returns the run lock path of one run inside one task directory.
+ *
+ * @param dir - The task directory.
+ * @param run_id - The run id.
+ * @returns The `.run-<runid>.lock` path.
+ */
+function run_lock_file(dir: string, run_id: string): string {
+  return path.join(dir, `.run-${run_id}.lock`);
+}
+
+/**
+ * Probes whether one pid currently lives.
+ *
+ * Signal 0 asks without delivering: success means alive, `EPERM` means alive
+ * under another user, anything else (dead, garbage) means not alive.
+ *
+ * @param pid - The pid to probe.
+ * @returns True when the pid answers.
+ */
+function is_pid_alive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  } else {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'EPERM';
+    }
+  }
+}
+
+/**
+ * Reads the holder pid stored in one run lock file.
+ *
+ * @param file - The lock file path.
+ * @returns The parsed pid, or NaN when unreadable (a stale lock).
+ */
+function read_run_lock_pid(file: string): number {
+  try {
+    return Number.parseInt(fs.readFileSync(file, 'utf8').trim(), 10);
+  } catch {
+    return Number.NaN;
+  }
+}
+
+/**
+ * Lists every live run lock of one task directory.
+ *
+ * A lock counts only when its pid still answers: a crashed holder leaves a
+ * stale lock behind, and `NaN`/dead pids never block a reset. The directory
+ * may not exist yet (a fresh probe), which lists nothing.
+ *
+ * @param task - The task pointer.
+ * @returns The live holders, in directory order.
+ */
+function list_live_task_runs(task: ReservedTask): LiveTaskRun[] {
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(task.dir);
+  } catch {
+    return [];
+  }
+  const live: LiveTaskRun[] = [];
+  for (const name of names) {
+    const match = RUN_LOCK_PATTERN.exec(name);
+    if (match?.[1] === undefined) {
+      // Not a run lock: it cannot hold the task.
+    } else {
+      const pid = read_run_lock_pid(path.join(task.dir, name));
+      if (is_pid_alive(pid)) {
+        live.push({ run_id: match[1], pid });
+      } else {
+        // Stale lock: the holder is gone, so the task is free.
+      }
+    }
+  }
+  return live;
+}
+
+/**
+ * Marks one task as held by the calling run.
+ *
+ * The lock file is created exclusively (`wx`): a second acquire with the
+ * same run id is a no-op, and the content is this process's pid so other
+ * processes can probe liveness. Callers acquire once per run (the CLI per
+ * invocation, the Web per boot) and release with `release_task_run`.
+ *
+ * @param task - The claimed (or resumed) task pointer.
+ * @param run_id - The run id from `new_task_run_id`.
+ */
+export function acquire_task_run(task: ReservedTask, run_id: string): void {
+  const file = run_lock_file(task.dir, run_id);
+  try {
+    fs.writeFileSync(file, `${process.pid}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    tighten_permissions(file, 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      // This run id already holds the lock; acquiring again changes nothing.
+    } else {
+      console.error('Task run lock could not be created:', error instanceof Error ? error.message : String(error));
+    }
+  }
+}
+
+/**
+ * Releases one run's lock on one task.
+ *
+ * @param task - The task pointer the run held.
+ * @param run_id - The run id from `new_task_run_id`.
+ */
+export function release_task_run(task: ReservedTask, run_id: string): void {
+  try {
+    fs.unlinkSync(run_lock_file(task.dir, run_id));
+  } catch {
+    // The lock is already gone; releasing twice changes nothing.
+  }
+}
+
+/**
+ * Finds one live holder of a task, when any run currently holds it.
+ *
+ * @param task - The task pointer to inspect.
+ * @returns The first live holder, or null when the task is free.
+ */
+export function find_live_task_run(task: ReservedTask): LiveTaskRun | null {
+  const live = list_live_task_runs(task);
+  if (live.length === 0) {
+    return null;
+  } else {
+    return live[0] ?? null;
+  }
+}
+
+/**
+ * Refuses a reset while a foreign run holds the task.
+ *
+ * The error names the blocking run id and pid: silently queueing or wiping
+ * under a live run would destroy work the other run can still save.
+ *
+ * @param task - The task pointer about to be reset.
+ * @param except_run_id - A run id to ignore (the resetting run itself).
+ * @throws Error when another live run holds the task.
+ */
+export function assert_task_resettable(task: ReservedTask, except_run_id?: string): void {
+  const blocker = list_live_task_runs(task).find((run) => run.run_id !== except_run_id);
+  if (blocker === undefined) {
+    // Free, or only the excepted run holds it: the reset may proceed.
+  } else {
+    throw new Error(`Task ${task.id} is in use by run ${blocker.run_id} (pid ${blocker.pid}) — reset refused`);
+  }
+}
+
 /**
  * Full-wipe reset of one task directory (`-n` modifier).
  *
@@ -316,8 +568,12 @@ export function read_task_context(task: ReservedTask, max_chars?: number): strin
  * files in the directory never get touched.
  *
  * @param task - The task pointer to reset.
+ * @param except_run_id - A run id to ignore in the live-run guard (the
+ * resetting run itself, when it already holds its lock).
+ * @throws Error when a foreign live run holds the task (nothing is wiped).
  */
-export function wipe_task_dir(task: ReservedTask): void {
+export function wipe_task_dir(task: ReservedTask, except_run_id?: string): void {
+  assert_task_resettable(task, except_run_id);
   let names: string[] = [];
   try {
     names = fs.readdirSync(task.dir);
@@ -355,18 +611,51 @@ export function wipe_task_dir(task: ReservedTask): void {
  * Resumed tasks keep their directory, and a task whose `main.txt` exists was
  * persisted, so neither is removed.
  *
+ * The directory is re-read right before the remove, and a live run lock
+ * collected in that same pass also keeps it: between the claim and the
+ * discard another run may have resumed the directory, and removing the
+ * anchor under it loses its later writes. Any entry the rival creates after
+ * the re-read still defeats the `rmdir` itself (it only removes empty
+ * directories), so a resumed run's files are never deleted here. Stale locks
+ * (dead holder pids) are cleaned so they cannot pin the directory forever;
+ * callers release their own live lock first, so a lock still present here
+ * belongs to someone else or to a crash.
+ *
  * @param task - The claimed task plan for this invocation, if any.
  */
 export function discard_unused_task(task: ReservedTask | undefined): void {
   if (task === undefined || task.resumed) {
     return;
-  } else if (fs.existsSync(task.file)) {
-    return;
   } else {
+    let names: string[] = [];
     try {
-      fs.rmdirSync(task.dir);
+      names = fs.readdirSync(task.dir);
     } catch {
-      // The directory is gone or not empty — nothing to clean.
+      return;
+    }
+    if (names.includes(MAIN_CONTEXT_FILE)) {
+      // Persisted (`main.txt` exists): the directory stays.
+      return;
+    } else if (list_live_task_runs(task).length > 0) {
+      // A live run holds the directory: it was resumed after our claim.
+      return;
+    } else {
+      for (const name of names) {
+        if (RUN_LOCK_PATTERN.test(name)) {
+          try {
+            fs.unlinkSync(path.join(task.dir, name));
+          } catch {
+            // A stale lock raced away; the rmdir below decides.
+          }
+        } else {
+          // Another entry stays: the rmdir below refuses a non-empty dir.
+        }
+      }
+      try {
+        fs.rmdirSync(task.dir);
+      } catch {
+        // The directory is gone or not empty — nothing to clean.
+      }
     }
   }
 }
