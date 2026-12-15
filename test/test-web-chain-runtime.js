@@ -378,6 +378,21 @@ describe('web chain runtime', () => {
     assert.strictEqual(chain.can_start_chain_execution(3, 2), false);
   });
 
+  it('reserve burst respects the cap and release frees exactly one slot (WEB-3/16)', () => {
+    const counter = { active: 0 };
+    assert.strictEqual(chain.reserve_chain_execution(counter, 2), true);
+    assert.strictEqual(chain.reserve_chain_execution(counter, 2), true);
+    assert.strictEqual(chain.reserve_chain_execution(counter, 2), false, 'a simultaneous burst stops at the cap');
+    assert.strictEqual(counter.active, 2);
+    chain.release_chain_execution(counter);
+    assert.strictEqual(counter.active, 1);
+    assert.strictEqual(chain.reserve_chain_execution(counter, 2), true, 'a released slot admits one more');
+    chain.release_chain_execution(counter);
+    chain.release_chain_execution(counter);
+    chain.release_chain_execution(counter);
+    assert.strictEqual(counter.active, 0, 'release never drives the counter negative');
+  });
+
   it('extra tag instruction asks for the final answer once', () => {
     const text = chain.format_extras_instruction(['cat a.txt', 'cat b.txt']);
     assert.ok(text.includes('Only the first <RUN> block ran.'), text);

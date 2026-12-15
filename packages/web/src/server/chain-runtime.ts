@@ -234,3 +234,42 @@ export function can_start_chain_execution(active: number, max: number): boolean 
     return false;
   }
 }
+
+/** Mutable execution counter owned by the server (one slot per live command). */
+export type ChainExecutionCounter = {
+  /** Commands currently running on this server. */
+  active: number;
+};
+
+/**
+ * Reserves one execution slot in a single synchronous gesture.
+ *
+ * Check and increment happen together with no await between them, so a
+ * simultaneous burst cannot slip past the cap (WEB-3/16). The caller owns
+ * the counter and must release the slot in a `finally`.
+ *
+ * @param counter - Server-owned execution counter.
+ * @param max - Host concurrency cap.
+ * @returns True when the slot was reserved; false leaves the counter unchanged.
+ */
+export function reserve_chain_execution(counter: ChainExecutionCounter, max: number): boolean {
+  if (can_start_chain_execution(counter.active, max)) {
+    counter.active += 1;
+    return true;
+  } else {
+    return false;
+  }
+}
+
+/**
+ * Releases one previously reserved execution slot.
+ *
+ * @param counter - Server-owned execution counter.
+ */
+export function release_chain_execution(counter: ChainExecutionCounter): void {
+  if (counter.active > 0) {
+    counter.active -= 1;
+  } else {
+    // Already at zero — a double release must not drive the counter negative.
+  }
+}

@@ -393,6 +393,8 @@ model directly.
   command stops now; it does not run to its timeout. No event follows the
   `cancelled` event.
 
+Robustness rules (task_081): The server runs at most two commands at the same time. All execution paths use the same counter. A command stops at the counter. The server gives the command a busy error. The run keeps the error record. A script with more than 65536 characters does not run. The server records a denied event. The event text gives the limit. The model gets the same text. The model can send a shorter command. A run keeps its final status. A completed run does not become running again. The TTL does not delete a run with a confirm in flight. The server deletes the run after the confirm ends. Each run has one completed event. A failed final call fails the run. The client can read the failed run with GET.
+
 `no-exec` denies carry `reason: 'disabled'` with `source: '--no-exec'`
 (never `reason: 'no-exec'`). An edited command in the confirm card never
 enters the server confirm path: the client cancels the run and executes

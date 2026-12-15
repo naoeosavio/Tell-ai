@@ -78,15 +78,19 @@ import { type ChatStreamEvent, encode_chat_stream_event } from '../shared/chat-s
 import {
   build_chain_command_record,
   can_start_chain_execution,
+  type ChainExecutionCounter,
   classify_web_script,
   decide_chain_gate,
   extract_run_scripts,
   format_extras_instruction,
   is_web_blocked_script,
+  release_chain_execution,
+  reserve_chain_execution,
 } from './chain-runtime';
 import {
   CHAIN_MAX_ROUNDS,
   CHAIN_MAX_RUNS,
+  CHAIN_MAX_TEXT_CHARS,
   CHAIN_TTL_MS,
   type ChainConfirmError,
   type ChainRunSnapshot,
@@ -702,7 +706,10 @@ const continuationSweep = setInterval(pruneContinuations, 60_000);
 continuationSweep.unref?.();
 // Brute-force shield for the login page: 5 attempts per 15min per IP.
 const authRateLimit = createRateLimiter({ max: 5, windowMs: 15 * 60_000 });
-let activeExecutions = 0;
+// Live execution slots (WEB-3/16, task_081): every execution site reserves
+// in one synchronous gesture and releases in its `finally`. Entry checks
+// that only read the counter stay advisory early rejects.
+const execution_counter: ChainExecutionCounter = { active: 0 };
 
 function clientIp(req: { ip?: string | undefined; socket: { remoteAddress?: string | undefined } }): string {
   return req.ip || req.socket.remoteAddress || 'unknown';
@@ -1202,12 +1209,11 @@ app.post('/api/execute', async (req, res) => {
     });
   }
 
-  if (!can_start_chain_execution(activeExecutions, EXEC_MAX_CONCURRENCY)) {
+  if (!reserve_chain_execution(execution_counter, EXEC_MAX_CONCURRENCY)) {
     return res.status(429).json({ error: 'Server busy: max concurrent executions reached' });
   }
 
   serverState.commandsRun += 1;
-  activeExecutions += 1;
   // Abort → cancel (WEB-5): a client disconnect cancels the token; the core
   // executor kills the whole process group instead of letting the command
   // run to its timeout as an orphan. Listen on the response close, like
@@ -1255,7 +1261,7 @@ app.post('/api/execute', async (req, res) => {
     });
   } finally {
     liveExecTokens.delete(token);
-    activeExecutions -= 1;
+    release_chain_execution(execution_counter);
   }
 });
 
@@ -1288,7 +1294,7 @@ app.post('/api/delegate', async (req, res) => {
   if (!delegateRateLimit.check(clientIp(req))) {
     return res.status(429).json({ error: 'Rate limit exceeded (10/min). Slow down.' });
   }
-  if (!can_start_chain_execution(activeExecutions, EXEC_MAX_CONCURRENCY)) {
+  if (!can_start_chain_execution(execution_counter.active, EXEC_MAX_CONCURRENCY)) {
     return res.status(429).json({ error: 'Server busy: max concurrent executions reached' });
   }
   const modelSpec = typeof modelAlias === 'string' && modelAlias.trim() ? modelAlias : DEFAULT_MODEL;
@@ -1352,7 +1358,11 @@ app.post('/api/delegate', async (req, res) => {
     const runner = create_delegation_runner({
       model: build_delegation_model(modelSpec),
       executor: async (exec_options) => {
-        activeExecutions += 1;
+        if (!reserve_chain_execution(execution_counter, EXEC_MAX_CONCURRENCY)) {
+          throw new Error('Server busy: max concurrent executions reached');
+        } else {
+          // Slot reserved — released in the finally below.
+        }
         try {
           return await run_guarded_execute({
             script: exec_options.script,
@@ -1364,7 +1374,7 @@ app.post('/api/delegate', async (req, res) => {
             ...(exec_options.cancellation !== undefined ? { cancellation: exec_options.cancellation } : {}),
           });
         } finally {
-          activeExecutions -= 1;
+          release_chain_execution(execution_counter);
         }
       },
       approval: async (request) => {
@@ -1458,7 +1468,7 @@ app.post('/api/delegate/:decisionId/confirm', async (req, res) => {
   if (waiter === undefined) {
     return res.status(409).json({ error: 'no_pending_approval' });
   }
-  if (decision === 'approve' && !can_start_chain_execution(activeExecutions, EXEC_MAX_CONCURRENCY)) {
+  if (decision === 'approve' && !can_start_chain_execution(execution_counter.active, EXEC_MAX_CONCURRENCY)) {
     return res.status(429).json({ error: 'Server busy: max concurrent executions reached' });
   }
   task.decided.set(decisionId, { verdict: decision, inFlight: true, result: null });
@@ -1980,7 +1990,11 @@ function new_web_runner(modelSpec: string, cancellation?: CancellationToken, run
   return create_delegation_runner({
     model: build_delegation_model(modelSpec),
     executor: async (exec_options) => {
-      activeExecutions += 1;
+      if (!reserve_chain_execution(execution_counter, EXEC_MAX_CONCURRENCY)) {
+        throw new Error('Server busy: max concurrent executions reached');
+      } else {
+        // Slot reserved — released in the finally below.
+      }
       // One fresh token per child execution (WEB-5): the chain cancel aborts
       // it and the core executor kills the process group. The runtime always
       // forwards a token (a never-cancelled stand-in when the runner has
@@ -2006,7 +2020,7 @@ function new_web_runner(modelSpec: string, cancellation?: CancellationToken, run
       } finally {
         off_upstream?.();
         exec_token?.end();
-        activeExecutions -= 1;
+        release_chain_execution(execution_counter);
       }
     },
     approval: build_gate,
@@ -2055,7 +2069,7 @@ async function run_web_delegation(
   if (kind === 'build' && !AUTO_EXECUTE && runner === undefined) {
     return null;
   }
-  if (!can_start_chain_execution(activeExecutions, EXEC_MAX_CONCURRENCY)) {
+  if (!can_start_chain_execution(execution_counter.active, EXEC_MAX_CONCURRENCY)) {
     return null;
   }
   const active = runner ?? new_web_runner(modelSpec, cancellation);
@@ -2101,11 +2115,18 @@ function chain_runner_for(runId: string, modelSpec: string): DelegationRunner {
 
 async function runChainScript(runId: string, script: string): Promise<void> {
   serverState.commandsRun += 1;
-  activeExecutions += 1;
   // One token per Auto-Run submission (WEB-5): POST cancel aborts it and the
   // core executor kills the process group instead of waiting out the sleep.
   const exec_token = begin_chain_exec_token(runId);
+  let reserved = false;
   try {
+    if (!reserve_chain_execution(execution_counter, EXEC_MAX_CONCURRENCY)) {
+      // Busy: throw into the catch below, which records the failed feedback
+      // for the next model turn exactly like an executor failure (WEB-3).
+      throw new Error('Server busy: max concurrent executions reached');
+    } else {
+      reserved = true;
+    }
     const result = await run_guarded_execute({
       script,
       cwd: CWD,
@@ -2158,7 +2179,11 @@ async function runChainScript(runId: string, script: string): Promise<void> {
     chainStore.appendEvent(runId, { type: 'failed', script, output: record.output });
   } finally {
     exec_token.end();
-    activeExecutions -= 1;
+    if (reserved) {
+      release_chain_execution(execution_counter);
+    } else {
+      // The busy throw never held a slot — nothing to release.
+    }
   }
 }
 
@@ -2310,6 +2335,14 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
     const script = scripts[0];
     if (script === undefined) {
       return chainStore.completeRun(runId, visible_text);
+    } else if (script.length > CHAIN_MAX_TEXT_CHARS) {
+      // Oversized <RUN> (WEB-15): never execute it or park it under an
+      // opaque failure — record the cap, tell the model, and continue so
+      // it can retry with a shorter command.
+      const notice = `Command not executed: it exceeds the ${CHAIN_MAX_TEXT_CHARS}-character limit (${script.length} chars). Shorten the command and try again.`;
+      chainStore.appendEvent(runId, { type: 'denied', script, text: notice });
+      chainStore.pushMessage(runId, { role: 'user', content: notice });
+      continue;
     } else {
       // Extra scripts are never dropped in silence (core parity): only the
       // first runs, the rest are recorded skipped and stay visible. One
@@ -2410,7 +2443,14 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
       chainStore.markFinalAsked(runId) === true
     ) {
       chainStore.pushMessage(runId, { role: 'user', content: FINAL_ANSWER_INSTRUCTION });
-      const reply = await generateOnce(modelSpec, chainStore.messagesOf(runId), system);
+      let reply: { text: string; reasoning: string | null };
+      try {
+        reply = await generateOnce(modelSpec, chainStore.messagesOf(runId), system);
+      } catch (error: unknown) {
+        // Guarded final call (WEB-2): a provider failure fails the run with
+        // a consultable snapshot, never a raw 500 with the run left running.
+        return chainStore.failRun(runId, model_error_message(error) || 'AI generation failed');
+      }
       // A cancel that landed during the final model call wins, like in the
       // loop body above: never append to a run that is no longer live.
       const live_run = chainStore.getRun(runId);
@@ -2426,8 +2466,9 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
     } else {
       // Nothing ran, an answer already exists, or the ask already happened.
     }
-    chainStore.appendEvent(runId, { type: 'completed', text: chain_limit_notice(CHAIN_ROUND_CAP) });
-    return chainStore.completeRun(runId);
+    // One `completed` event per run (WEB-11): the notice rides the event
+    // the store stamps, instead of a second append before it.
+    return chainStore.completeRun(runId, undefined, chain_limit_notice(CHAIN_ROUND_CAP));
   }
 }
 
@@ -2529,14 +2570,36 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
     return res.status(429).json({ error: 'Rate limit exceeded (10/min). Slow down.' });
   }
   const runId = String(req.params.runId || '');
-  if (validation.value.decision === 'approve' && !can_start_chain_execution(activeExecutions, EXEC_MAX_CONCURRENCY)) {
-    return res.status(429).json({ error: 'Server busy: max concurrent executions reached' });
+  // Atomic admission (WEB-3): a parent approval reserves its execution slot
+  // before the gate consumes the decision, so a busy server answers 429 with
+  // the decision still retryable. Child approvals reserve nothing here —
+  // the delegation executor reserves when the child command actually runs.
+  const isChildDecision = chainStore.getRun(runId)?.childPending?.decisionId === validation.value.decision_id;
+  let executionReserved = false;
+  if (validation.value.decision === 'approve' && !isChildDecision) {
+    if (!reserve_chain_execution(execution_counter, EXEC_MAX_CONCURRENCY)) {
+      return res.status(429).json({ error: 'Server busy: max concurrent executions reached' });
+    } else {
+      executionReserved = true;
+    }
+  } else {
+    // Skip and child decisions hold no slot at confirm time.
   }
+  const releaseExecution = (): void => {
+    if (executionReserved) {
+      executionReserved = false;
+      release_chain_execution(execution_counter);
+    } else {
+      // Nothing held — skip and child decisions never reserved.
+    }
+  };
   const gate = chainStore.tryBeginConfirm(runId, validation.value);
   if (!gate.ok) {
+    releaseExecution();
     return res.status(chainConfirmHttpStatus(gate.error)).json({ error: gate.error });
   } else if ('snapshot' in gate) {
     // Same decision id + same verdict replayed: stored result, no re-execution.
+    releaseExecution();
     return res.json(gate.snapshot);
   } else {
     // Single-flight approval below: the script runs at most once per
@@ -2544,7 +2607,7 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
   }
   const script = gate.script;
   const decisionId = validation.value.decision_id;
-  const isChildApproval = chainStore.getRun(runId)?.childPending?.decisionId === decisionId;
+  const isChildApproval = isChildDecision;
   if (isChildApproval) {
     // v2 nested approval: the child waits on a deferred promise in
     // `childResolvers`. The confirm only records approved/skipped/denied and
@@ -2615,10 +2678,12 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
   } else if (NO_EXEC) {
     const snapshot = denyChainScript(runId, decisionId, script, 'disabled', '--no-exec');
     dropContinuationIfTerminal(runId, snapshot);
+    releaseExecution();
     return res.status(403).json({ error: 'disabled', run: snapshot });
   } else if (is_web_blocked_script(script, CWD) && !REQUIRE_APPROVAL) {
     const snapshot = denyChainScript(runId, decisionId, script, 'high-risk', 'risk-check');
     dropContinuationIfTerminal(runId, snapshot);
+    releaseExecution();
     return res.status(403).json({ error: 'high-risk script blocked without execution', run: snapshot });
   } else if (validation.value.decision === 'skip') {
     chainStore.pushMessage(runId, { role: 'user', content: format_command_skipped(script) });
@@ -2655,7 +2720,8 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
     }
   } else {
     serverState.commandsRun += 1;
-    activeExecutions += 1;
+    // The execution slot was reserved before the gate above (WEB-3) and is
+    // released in the finally below on every path.
     // One token per approval decision (WEB-5): POST cancel aborts it, the
     // core executor kills the process group, and `end` in the finally below
     // deregisters it so nothing leaks into the next decision of this run.
@@ -2718,7 +2784,7 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
       }
     } finally {
       exec_token.end();
-      activeExecutions -= 1;
+      releaseExecution();
     }
   }
 });

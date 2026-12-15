@@ -210,7 +210,7 @@ export function createChainStore(options: ChainStoreOptions = {}): {
    * the first confirm answered, never a stale prefix and never a re-run).
    */
   settleDecision(runId: string, decisionId: string): ChainRunSnapshot | null;
-  completeRun(runId: string, text?: string): ChainRunSnapshot | null;
+  completeRun(runId: string, text?: string, eventText?: string): ChainRunSnapshot | null;
   failRun(runId: string, text: string): ChainRunSnapshot | null;
   cancelRun(runId: string): ChainRunSnapshot | null;
   size(): number;
@@ -264,7 +264,14 @@ export function createChainStore(options: ChainStoreOptions = {}): {
   }
 
   function isExpired(run: ChainRun, at: number): boolean {
-    return at - run.updatedAt > ttlMs;
+    const has_in_flight_confirm = Object.values(run.decided).some((entry) => entry.inFlight);
+    if (has_in_flight_confirm) {
+      // A confirm in flight (approved command still executing) is never
+      // reaped: expiry waits until the decision settles (WEB-10).
+      return false;
+    } else {
+      return at - run.updatedAt > ttlMs;
+    }
   }
 
   /**
@@ -572,14 +579,15 @@ export function createChainStore(options: ChainStoreOptions = {}): {
       if (run === undefined || run === null || entry === undefined || !entry.inFlight) {
         return null;
       } else {
-        // A cancel that landed mid-flight wins: the outcome event is dropped,
-        // so `cancelled` stays the last event (WEB-5: no `executed` after it),
-        // and a cancelled run never flips back to running.
-        const wasCancelled = run.status === 'cancelled';
+        // A terminal state that landed mid-flight wins: the outcome event is
+        // dropped, so `cancelled`/`completed`/`failed` stays the last event
+        // (WEB-5: no `executed` after it; WEB-9: terminal never flips back
+        // to running).
+        const wasTerminal = run.status === 'cancelled' || run.status === 'completed' || run.status === 'failed';
         const isChild = run.childPending?.decisionId === decisionId;
         const isParent = run.pending?.decisionId === decisionId;
-        if (wasCancelled) {
-          // Terminal already — nothing is stamped after `cancelled`.
+        if (wasTerminal) {
+          // Terminal already — nothing is stamped after the terminal event.
         } else {
           stamp(run, { ...outcome, decisionId });
         }
@@ -599,8 +607,8 @@ export function createChainStore(options: ChainStoreOptions = {}): {
         } else {
           // No outstanding level to refresh.
         }
-        if (wasCancelled) {
-          run.status = 'cancelled';
+        if (wasTerminal) {
+          // Keep the terminal status exactly as it is.
         } else if (isChild) {
           // Child confirm never completes the parent: restore the
           // parent-driven state (still awaiting when the parent waits,
@@ -641,12 +649,13 @@ export function createChainStore(options: ChainStoreOptions = {}): {
       }
     },
 
-    completeRun(runId: string, text?: string): ChainRunSnapshot | null {
+    completeRun(runId: string, text?: string, eventText?: string): ChainRunSnapshot | null {
       const run = live(runId);
       if (run === null) {
         return null;
-      } else if (run.status === 'cancelled') {
-        // Cancel is terminal: completing must never resurrect the run.
+      } else if (run.status === 'cancelled' || run.status === 'completed' || run.status === 'failed') {
+        // Terminal is terminal: completing never resurrects the run and
+        // never stamps a second `completed` event (WEB-11).
         return takeSnapshot(run);
       } else {
         if (text !== undefined) {
@@ -654,7 +663,10 @@ export function createChainStore(options: ChainStoreOptions = {}): {
         } else {
           // Keep the last assistant text.
         }
-        stamp(run, { type: 'completed' });
+        stamp(run, {
+          type: 'completed',
+          ...(eventText !== undefined ? { text: clampText(eventText) } : {}),
+        });
         run.status = 'completed';
         run.pending = null;
         run.childPending = null;
@@ -667,8 +679,9 @@ export function createChainStore(options: ChainStoreOptions = {}): {
       const run = live(runId);
       if (run === null) {
         return null;
-      } else if (run.status === 'cancelled') {
-        // Cancel is terminal: failing must never overwrite it.
+      } else if (run.status === 'cancelled' || run.status === 'completed' || run.status === 'failed') {
+        // Terminal is terminal: failing never overwrites a completed,
+        // failed or cancelled run with a second terminal event.
         return takeSnapshot(run);
       } else {
         run.text = clampText(text);

@@ -2264,6 +2264,24 @@ describe('web sandbox: chain routes', () => {
             : joined.includes('web5-auto.pid')
               ? FINAL_REPLY
               : '<RUN>echo $$ > web5-auto.pid; sleep 8; touch web5-auto-side-effect.txt</RUN>';
+        } else if (joined.includes('burst please')) {
+          // WEB-3 probe (task_081): each burst run auto-runs one sleep.
+          reply = done ? FINAL_REPLY : '<RUN>sleep 3; echo burst-done</RUN>';
+        } else if (joined.includes('giant please')) {
+          // WEB-15 probe (task_081): turn 1 emits an oversized <RUN>; the
+          // clear-limit feedback turn gets a plain final answer.
+          reply = joined.includes('character limit')
+            ? 'Shortened answer, no more commands.'
+            : `<RUN>echo ${'x'.repeat(70_000)}</RUN>`;
+        } else if (joined.includes('final-fails please')) {
+          // WEB-2 probe (task_081): one auto-run round, then the intercepted
+          // final call below fails with HTTP 500.
+          reply = done ? FINAL_REPLY : '<RUN>echo x</RUN>';
+        }
+        if (joined.includes('final-fails please') && content.includes('Provide the final visible answer now')) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'stub final failure' } }));
+          return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
@@ -3096,6 +3114,7 @@ describe('web sandbox: chain routes', () => {
       assert.strictEqual(approved.pending, null);
       assert.strictEqual(approved.events.filter((e) => e.type === 'executed').length, 1);
       const completed = approved.events.filter((e) => e.type === 'completed');
+      assert.strictEqual(completed.length, 1, 'exactly one completed event per run (WEB-11)');
       assert.ok(
         completed.some((e) => /Chain limit reached \(1\); ignoring further requested commands\./.test(e.text || '')),
         'expected the cap notice among completed events',
@@ -3115,6 +3134,81 @@ describe('web sandbox: chain routes', () => {
       assert.strictEqual(body.maxDelegations, 0, 'chain cap 1 → budget 0');
       assert.strictEqual(body.delegationRepostChars, 2048, 'default repost target');
       assert.strictEqual(body.delegationMaxRounds, 32, 'default round cap');
+    });
+  });
+
+  describe('final call failure after the cap (WEB-2, task_081)', () => {
+    let handle;
+    let base;
+
+    before(async () => {
+      handle = bootChain(['-y', '--max-chain-steps', '1']);
+      base = await handle.basePromise;
+    });
+
+    after(() => shutdown(handle));
+
+    it('a throwing final call fails the run with a consultable snapshot', async () => {
+      const res = await createRun(base, 'final-fails please');
+      assert.strictEqual(res.status, 200, 'never a raw 500 for a failed final call');
+      const run = await res.json();
+      assert.strictEqual(run.status, 'failed');
+      assert.ok(run.events.some((e) => e.type === 'error'));
+      const replay = await (await fetch(`${base}/api/chain/${run.runId}`)).json();
+      assert.strictEqual(replay.status, 'failed', 'the failed run stays consultable');
+    });
+  });
+
+  describe('oversized RUN script (WEB-15, task_081)', () => {
+    let handle;
+    let base;
+
+    before(async () => {
+      handle = bootChain();
+      base = await handle.basePromise;
+    });
+
+    after(() => shutdown(handle));
+
+    it('rejects the script with an error that names the cap, then completes', async () => {
+      const res = await createRun(base, 'giant please');
+      assert.strictEqual(res.status, 200);
+      const run = await res.json();
+      assert.strictEqual(run.status, 'completed', 'the run continues from the clear error');
+      assert.ok(!run.events.some((e) => e.type === 'executed'), 'the giant script never runs');
+      const denied = run.events.find((e) => e.type === 'denied');
+      assert.ok(denied, 'a denied event records the rejection');
+      assert.match(denied.text || '', /65536/, 'the error names the character cap');
+    });
+  });
+
+  describe('concurrent auto-run burst respects the cap (WEB-3, task_081)', () => {
+    let handle;
+    let base;
+
+    before(async () => {
+      handle = bootChain(['-y']);
+      base = await handle.basePromise;
+    });
+
+    after(() => shutdown(handle));
+
+    it('three simultaneous sleep runs execute at most two at the cap', async () => {
+      const results = await Promise.all([createRun(base, 'burst please'), createRun(base, 'burst please'), createRun(base, 'burst please')]);
+      const runs = [];
+      for (const res of results) {
+        assert.strictEqual(res.status, 200);
+        runs.push(await res.json());
+      }
+      for (const run of runs) {
+        assert.strictEqual(run.status, 'completed');
+      }
+      const executed = runs.filter((run) => run.events.some((e) => e.type === 'executed'));
+      const busy = runs.filter((run) =>
+        run.events.some((e) => e.type === 'failed' && /Server busy/.test(`${e.output || ''} ${e.text || ''}`)),
+      );
+      assert.strictEqual(executed.length, 2, 'only the cap runs sleeps execute');
+      assert.strictEqual(busy.length, 1, 'the third run gets the busy feedback');
     });
   });
 
@@ -3596,6 +3690,63 @@ describe('web sandbox: delegation (sub-tell)', () => {
       assert.ok(typeof done.record === 'string' && done.record.includes('Task result ('));
       assert.ok(!done.record.includes('echo hi > out.txt'), 'summary only, never the raw script');
       assert.ok(fs.existsSync(path.join(handle.dir, 'out.txt')), 'build child executed');
+    });
+  });
+
+  describe('delegate burst respects the execution cap (WEB-16, task_081)', () => {
+    let stub;
+    let handle;
+    let base;
+
+    before(async () => {
+      stub = await startDelegateStub((content) => {
+        if (content.includes('please build burst')) {
+          // Write+read families pass the child gate; tail -f then blocks
+          // until the client aborts, holding the execution slot.
+          return '<RUN>echo start >> concur.txt && tail -f hello.txt</RUN>';
+        } else if (content.includes('Executed command:')) {
+          return 'child done';
+        } else if (content.includes('Command failed')) {
+          return 'child done busy';
+        } else {
+          return 'child done';
+        }
+      });
+      handle = bootDelegate(['-m', 'q', '-t', '%burst-delegate', '--prompt', 'burst delegate', '-y'], {
+        LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1`,
+      });
+      base = await handle.basePromise;
+    });
+
+    after(async () => {
+      await shutdown(handle);
+      stub.server.closeAllConnections?.();
+      stub.server.close();
+    });
+
+    it('three simultaneous delegation sleeps start at most two child executions', async () => {
+      const body = { kind: 'build', objective: 'please build burst' };
+      const controllers = [new AbortController(), new AbortController(), new AbortController()];
+      const pending = controllers.map((controller) =>
+        fetch(`${base}/api/delegate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        }).catch(() => null),
+      );
+      const marker_path = path.join(handle.dir, 'concur.txt');
+      const read_starts = () =>
+        fs.existsSync(marker_path) ? fs.readFileSync(marker_path, 'utf8').split('\n').filter((line) => line === 'start').length : 0;
+      let starts = 0;
+      for (let i = 0; i < 100 && starts < 2; i += 1) {
+        await sleep(100);
+        starts = read_starts();
+      }
+      assert.strictEqual(starts, 2, 'two child executions hold the cap slots');
+      for (const controller of controllers) controller.abort();
+      await Promise.all(pending);
+      assert.strictEqual(read_starts(), 2, 'the third child execution is stopped at the cap');
     });
   });
 

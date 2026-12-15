@@ -1211,6 +1211,103 @@ test('chain: complete/fail after cancel keep the cancelled run (no resurrection)
   assert.ok(!snap.events.some((e) => e.type === 'completed' || e.type === 'error'));
 });
 
+test('chain: finishConfirm after complete/fail keeps the terminal run (WEB-9)', () => {
+  const done_store = createChainStore();
+  const done_run = done_store.createRun([{ role: 'user', content: 'hi' }]);
+  const done_pending = done_store.requestApproval(done_run.runId, 'echo hi');
+  assert.strictEqual(
+    done_store.tryBeginConfirm(done_run.runId, {
+      decision_id: done_pending.decisionId,
+      expected_version: done_pending.expectedVersion,
+      decision: 'approve',
+    }).ok,
+    true,
+  );
+  done_store.completeRun(done_run.runId, 'done');
+  const done_finished = done_store.finishConfirm(done_run.runId, done_pending.decisionId, {
+    type: 'executed',
+    script: 'echo hi',
+    output: 'hi',
+    exitCode: 0,
+    status: 'running',
+  });
+  assert.strictEqual(done_finished.status, 'completed', 'a completed run never returns to running');
+  assert.ok(!done_finished.events.some((e) => e.type === 'executed'), 'no executed event after completed');
+
+  const failed_store = createChainStore();
+  const failed_run = failed_store.createRun([{ role: 'user', content: 'hi' }]);
+  const failed_pending = failed_store.requestApproval(failed_run.runId, 'echo hi');
+  assert.strictEqual(
+    failed_store.tryBeginConfirm(failed_run.runId, {
+      decision_id: failed_pending.decisionId,
+      expected_version: failed_pending.expectedVersion,
+      decision: 'approve',
+    }).ok,
+    true,
+  );
+  failed_store.failRun(failed_run.runId, 'boom');
+  const failed_finished = failed_store.finishConfirm(failed_run.runId, failed_pending.decisionId, {
+    type: 'executed',
+    script: 'echo hi',
+    output: 'hi',
+    exitCode: 0,
+    status: 'running',
+  });
+  assert.strictEqual(failed_finished.status, 'failed', 'a failed run never returns to running');
+  assert.ok(!failed_finished.events.some((e) => e.type === 'executed'), 'no executed event after error');
+});
+
+test('chain: complete/fail are terminal-idempotent with one completed event (WEB-11)', () => {
+  const store = createChainStore();
+  const created = store.createRun([{ role: 'user', content: 'hi' }]);
+  store.completeRun(created.runId, 'done');
+  store.completeRun(created.runId, 'done again');
+  store.failRun(created.runId, 'boom');
+  const snap = store.getRun(created.runId);
+  assert.strictEqual(snap.status, 'completed', 'fail after complete keeps the completed run');
+  assert.strictEqual(
+    snap.events.filter((e) => e.type === 'completed').length,
+    1,
+    'exactly one completed event per run',
+  );
+  assert.ok(!snap.events.some((e) => e.type === 'error'), 'no error event after completed');
+
+  const second = createChainStore();
+  const run = second.createRun([{ role: 'user', content: 'hi' }]);
+  second.failRun(run.runId, 'boom');
+  second.completeRun(run.runId, 'done');
+  const failed_snap = second.getRun(run.runId);
+  assert.strictEqual(failed_snap.status, 'failed', 'complete after fail keeps the failed run');
+  assert.ok(!failed_snap.events.some((e) => e.type === 'completed'), 'no completed event after error');
+});
+
+test('chain: TTL does not expire a run with a confirm in flight (WEB-10)', () => {
+  let at = 1_000_000;
+  const store = createChainStore({ now: () => at });
+  const created = store.createRun([{ role: 'user', content: 'hi' }]);
+  const pending = store.requestApproval(created.runId, 'echo slow');
+  assert.strictEqual(
+    store.tryBeginConfirm(created.runId, {
+      decision_id: pending.decisionId,
+      expected_version: pending.expectedVersion,
+      decision: 'approve',
+    }).ok,
+    true,
+  );
+  at += CHAIN_TTL_MS + 1;
+  assert.ok(store.getRun(created.runId), 'a run with a confirm in flight survives the TTL');
+  const finished = store.finishConfirm(created.runId, pending.decisionId, {
+    type: 'executed',
+    script: 'echo slow',
+    output: 'slow',
+    exitCode: 0,
+    status: 'running',
+  });
+  assert.ok(finished, 'the in-flight confirm settles after the TTL boundary');
+  at += CHAIN_TTL_MS + 1;
+  assert.strictEqual(store.getRun(created.runId), null, 'a settled run expires normally');
+});
+
 test('chain: stale expectedVersion is rejected without executing (TOCTOU)', () => {
   const store = createChainStore();
   const created = store.createRun([{ role: 'user', content: 'hi' }]);
