@@ -611,7 +611,7 @@ export function create_child_approval(
   root?: string | undefined,
   resolve_path_token?: ResolvePathToken | undefined,
 ): ApprovalPort {
-  return async (request: { script: string }): Promise<'approved' | 'denied' | 'skipped'> => {
+  return async (request: Parameters<ApprovalPort>[0]): Promise<'approved' | 'denied' | 'skipped'> => {
     const decided = decide_child_command(request.script, kind, cwd, root, resolve_path_token);
     if (!decided.allowed) {
       return 'denied';
@@ -862,7 +862,7 @@ export function create_delegation_runner(options: DelegationRunnerOptions): Dele
     const child_approval =
       emit_child === undefined || base_approval === undefined
         ? base_approval
-        : async (ask: { script: string }): Promise<'approved' | 'denied' | 'skipped'> => {
+        : async (ask: Parameters<ApprovalPort>[0]): Promise<'approved' | 'denied' | 'skipped'> => {
             emit_child({ type: 'approval_request', script: ask.script });
             const verdict = await base_approval(ask);
             emit_child({ type: 'approval_resolved', script: ask.script, verdict });

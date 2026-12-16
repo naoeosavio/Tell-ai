@@ -165,6 +165,12 @@ throws, the core removes the waiter and resolves `denied` too. The host
 can pass `on_error`. The core calls it with the cause. The verdict does
 not change. Without the hook, the denial is the only signal.
 
+The pending record also carries the approval facts. `pending()` and the
+request observer event include `risk` when the runtime sends a risk
+assessment. They include `escalation` when the model sends a
+justification. A plain ask has neither key. The host shows both facts on
+the card. The facts do not change the verdict.
+
 ## Structural contracts (no DOM, no globals)
 
 - `StorageLike` (`getItem`/`setItem`/`removeItem`, sync) — the browser adapter

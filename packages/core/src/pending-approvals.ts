@@ -14,7 +14,7 @@
  * host provides the global.
  */
 
-import type { ApprovalDecision, ApprovalPort } from './runtime-api';
+import type { ApprovalDecision, ApprovalPort, RiskAssessment } from './runtime-api';
 
 /** Idempotent confirm outcome (replay never re-executes). */
 export type PendingConfirmResult = { ok: true; replay: boolean } | { ok: false; reason: 'unknown' | 'conflict' };
@@ -25,6 +25,10 @@ export type PendingApproval = {
   decision_id: string;
   /** Script waiting for a verdict. */
   script: string;
+  /** Advisory risk assessment from the approval request, when the runtime sent one. */
+  risk?: RiskAssessment | undefined;
+  /** Model justification for a one-shot escalation, when present. */
+  escalation?: string | undefined;
 };
 
 /** Parking approval port with idempotent confirm (created by `create_pending_approvals`). */
@@ -49,7 +53,14 @@ export type PendingApprovalsOptions = {
    */
   make_id?: (() => string) | undefined;
   /** Observer for a fresh park (host returns 202/asks from here). */
-  on_request?: ((event: { decision_id: string; script: string }) => void) | undefined;
+  on_request?:
+    | ((event: {
+        decision_id: string;
+        script: string;
+        risk?: RiskAssessment | undefined;
+        escalation?: string | undefined;
+      }) => void)
+    | undefined;
   /**
    * Cause reporter for a failed park (broken factory or throwing observer).
    * The park still resolves `denied`; the hook only makes the cause visible
@@ -73,7 +84,15 @@ export function create_pending_approvals(options: PendingApprovalsOptions = {}):
   const on_request = options.on_request;
   const on_error = options.on_error;
   let counter = 0;
-  const waiters = new Map<string, { script: string; resolve: (verdict: ApprovalDecision) => void }>();
+  const waiters = new Map<
+    string,
+    {
+      script: string;
+      risk?: RiskAssessment | undefined;
+      escalation?: string | undefined;
+      resolve: (verdict: ApprovalDecision) => void;
+    }
+  >();
   const decided = new Map<string, ApprovalDecision>();
 
   function default_id(): string {
@@ -117,7 +136,7 @@ export function create_pending_approvals(options: PendingApprovalsOptions = {}):
     }
   }
 
-  async function approval(request: { script: string }): Promise<ApprovalDecision> {
+  async function approval(request: Parameters<ApprovalPort>[0]): Promise<ApprovalDecision> {
     let decision_id: string;
     try {
       decision_id = next_id();
@@ -128,11 +147,21 @@ export function create_pending_approvals(options: PendingApprovalsOptions = {}):
       return 'denied';
     }
     const parked = new Promise<ApprovalDecision>((resolve) => {
-      waiters.set(decision_id, { script: request.script, resolve });
+      waiters.set(decision_id, {
+        script: request.script,
+        ...(request.risk !== undefined ? { risk: request.risk } : {}),
+        ...(request.escalation !== undefined ? { escalation: request.escalation } : {}),
+        resolve,
+      });
     });
     if (on_request !== undefined) {
       try {
-        on_request({ decision_id, script: request.script });
+        on_request({
+          decision_id,
+          script: request.script,
+          ...(request.risk !== undefined ? { risk: request.risk } : {}),
+          ...(request.escalation !== undefined ? { escalation: request.escalation } : {}),
+        });
       } catch (error) {
         // Fail closed: a host that cannot take the park gets a denial.
         waiters.delete(decision_id);
@@ -148,7 +177,12 @@ export function create_pending_approvals(options: PendingApprovalsOptions = {}):
   function pending(): PendingApproval[] {
     const out: PendingApproval[] = [];
     for (const [decision_id, waiter] of waiters) {
-      out.push({ decision_id, script: waiter.script });
+      out.push({
+        decision_id,
+        script: waiter.script,
+        ...(waiter.risk !== undefined ? { risk: waiter.risk } : {}),
+        ...(waiter.escalation !== undefined ? { escalation: waiter.escalation } : {}),
+      });
     }
     return out;
   }

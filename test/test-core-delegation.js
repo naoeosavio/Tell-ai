@@ -80,10 +80,7 @@ describe('core delegation parser', () => {
     const trailing = core.extract_delegation('<SUBTASK >\nbuild\n</SUBTASK>');
     assert.strictEqual(trailing.kind, 'build');
     assert.strictEqual(trailing.objective, 'build');
-    assert.strictEqual(
-      core.strip_delegation_tags('a< DELEGATE >x</ DELEGATE >b<SUBTASK >y</ SUBTASK >c'),
-      'abc',
-    );
+    assert.strictEqual(core.strip_delegation_tags('a< DELEGATE >x</ DELEGATE >b<SUBTASK >y</ SUBTASK >c'), 'abc');
   });
 
   it('keeps the </RUN> last-closer trick inside DELEGATE', () => {
@@ -1016,11 +1013,7 @@ describe('delegation runner', () => {
   });
 
   it('retries once after a denied child command', async () => {
-    const answers = [
-      '<RUN>\ncd .. && cat AGENTS.md\n</RUN>',
-      '<RUN>\ncat package.json\n</RUN>',
-      'done',
-    ];
+    const answers = ['<RUN>\ncd .. && cat AGENTS.md\n</RUN>', '<RUN>\ncat package.json\n</RUN>', 'done'];
     let calls = 0;
     const runner = core.create_delegation_runner({
       model: { ask: async () => answers[Math.min(calls++, answers.length - 1)] },
@@ -1206,7 +1199,12 @@ describe('parent seam (runtime-api + loop)', () => {
     // Regression: the runtime and the loop counted every delegation record,
     // so a SUPERSEDED replay consumed a budget slot and a later distinct
     // objective was refused even though only one child had run.
-    const answers = ['<DELEGATE>\nsame\n</DELEGATE>', '<DELEGATE>\nsame\n</DELEGATE>', '<DELEGATE>\nother\n</DELEGATE>', 'final answer'];
+    const answers = [
+      '<DELEGATE>\nsame\n</DELEGATE>',
+      '<DELEGATE>\nsame\n</DELEGATE>',
+      '<DELEGATE>\nother\n</DELEGATE>',
+      'final answer',
+    ];
     let calls = 0;
     let child_calls = 0;
     const parent = core.createTellRuntime({
@@ -1481,6 +1479,27 @@ describe('pending approvals (v2 lifecycle)', () => {
     pending.cancel_all();
     assert.strictEqual(await asked, 'denied');
     assert.strictEqual(pending.pending().length, 0);
+  });
+
+  it('task 082 APPR-3: pending carries the risk assessment and the escalation justification', async () => {
+    const events = [];
+    const risk = { risky: true, reason: 'destructive write', severity: 'high', category: 'destructive' };
+    const pending = core.create_pending_approvals({ on_request: (event) => events.push(event) });
+    const asked = pending.approval({ script: 'truncate -s 0 probe.db', risk, escalation: 'probe is stale' });
+    const open = pending.pending();
+    assert.strictEqual(open.length, 1);
+    assert.deepStrictEqual(open[0].risk, risk, 'pending() exposes the risk assessment');
+    assert.strictEqual(open[0].escalation, 'probe is stale', 'pending() exposes the model justification');
+    assert.deepStrictEqual(events[0].risk, risk, 'on_request carries the risk assessment');
+    assert.strictEqual(events[0].escalation, 'probe is stale', 'on_request carries the model justification');
+    pending.confirm(open[0].decision_id, 'approved');
+    assert.strictEqual(await asked, 'approved');
+    // A plain ask keeps both keys absent (cards render without the lines).
+    const plain = core.create_pending_approvals();
+    const asked_plain = plain.approval({ script: 'echo hi' });
+    assert.ok(!('risk' in plain.pending()[0]) && !('escalation' in plain.pending()[0]));
+    plain.cancel_all();
+    assert.strictEqual(await asked_plain, 'denied');
   });
 
   it('task 075 APPR-1: two instances never expose the same decision id', async () => {
