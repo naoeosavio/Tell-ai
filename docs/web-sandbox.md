@@ -530,6 +530,22 @@ the upgrade query string, so avoid exposing query strings in proxy logs.
   `.git/`, `*.key`, `*.pem`) and cannot be overwritten via the editor API.
   The deny applies to the lexical name before existence is checked, so a
   missing `absent.key` answers `403` exactly like a present one (no oracle).
+- **The static layer never serves `.tell/`.** The server answers `404` for a
+  `.tell` path in dev mode and in production. A valid token does not change
+  the answer. The Vite dev server also denies `**/.tell/**`. Encoded paths
+  get the same deny. Legitimate files and the SPA index keep serving.
+- **A child approval waits in the run snapshot.** The snapshot field
+  `childPending` shows the script, the risk reason, and the escalation
+  justification. The client polls `GET /api/chain/:runId` while the run
+  advances. The poll stops at a park or at a terminal status. One confirm
+  route answers the child card and the parent card.
+- **One approval authorizes an escalated script.** An escalation parks once,
+  with or without `--require-approval`. Approve executes the server-kept
+  script one time. Skip continues the run. A forbidden script never parks.
+- **A delegation refusal names the cause.** The cause can be a busy server,
+  `--no-exec`, a spent delegation budget, or an empty objective. A retry of
+  a delegate confirm returns the stored terminal result. A client
+  disconnect does not delete the decision.
 - **API keys come from the environment** (`OPENAI_API_KEY`, etc.). The sandbox never
   stores key values — only the provider names you used. The server captures
   provider configuration in memory and purges credential/loader variables from

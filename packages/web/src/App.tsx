@@ -160,8 +160,14 @@ interface ChainSnapshot {
   rounds: number;
   text: string;
   events: ChainSnapshotEvent[];
-  pending: { decisionId: string; script: string; expectedVersion: number; risk?: string } | null;
-  childPending?: { decisionId: string; script: string; expectedVersion: number; risk?: string } | null;
+  pending: { decisionId: string; script: string; expectedVersion: number; risk?: string; escalation?: string } | null;
+  childPending?: {
+    decisionId: string;
+    script: string;
+    expectedVersion: number;
+    risk?: string;
+    escalation?: string;
+  } | null;
 }
 
 // Server-kept approval the confirm card answers (decision id + version, no script).
@@ -171,7 +177,11 @@ interface ServerChainPending {
   expectedVersion: number;
   script: string;
   risk?: string;
+  escalation?: string;
 }
+
+/** Interval between snapshot polls while a server run advances in background. */
+const CHAIN_POLL_MS = 2_000;
 
 export default function App({ onLogout }: { onLogout?: (() => void) | undefined }) {
   const {
@@ -282,6 +292,8 @@ export default function App({ onLogout }: { onLogout?: (() => void) | undefined 
   const delegateDecisionRef = useRef<{ decisionId: string } | null>(null);
   // Last rendered event seq per run (incremental feed/message rendering).
   const chainSeqRef = useRef<{ runId: string; seq: number } | null>(null);
+  // Snapshot poll generation: bumping it stops polls of a dropped run.
+  const chainPollGenRef = useRef(0);
   const lastAgentErrorCountRef = useRef<number>(0);
   useEffect(() => {
     const error_count = terminalLines.filter((line) => line.type === 'error').length;
@@ -699,6 +711,7 @@ export default function App({ onLogout }: { onLogout?: (() => void) | undefined 
     const pending = serverChainRef.current;
     serverChainRef.current = null;
     chainSeqRef.current = null;
+    chainPollGenRef.current += 1;
     if (delegateWaitRef.current !== null) {
       delegateWaitRef.current.resolve('skip');
       delegateWaitRef.current = null;
@@ -752,6 +765,7 @@ export default function App({ onLogout }: { onLogout?: (() => void) | undefined 
           expectedVersion: snapshot.childPending.expectedVersion,
           script: snapshot.childPending.script,
           ...(snapshot.childPending.risk !== undefined ? { risk: snapshot.childPending.risk } : {}),
+          ...(snapshot.childPending.escalation !== undefined ? { escalation: snapshot.childPending.escalation } : {}),
         };
         setPendingCommand(snapshot.childPending.script);
         setPendingRisk(snapshot.childPending.risk ?? null);
@@ -762,6 +776,7 @@ export default function App({ onLogout }: { onLogout?: (() => void) | undefined 
           expectedVersion: snapshot.pending.expectedVersion,
           script: snapshot.pending.script,
           ...(snapshot.pending.risk !== undefined ? { risk: snapshot.pending.risk } : {}),
+          ...(snapshot.pending.escalation !== undefined ? { escalation: snapshot.pending.escalation } : {}),
         };
         setPendingCommand(snapshot.pending.script);
         setPendingRisk(snapshot.pending.risk ?? null);
@@ -773,6 +788,34 @@ export default function App({ onLogout }: { onLogout?: (() => void) | undefined 
       setRefreshFileTreeTrigger((prev) => prev + 1);
     },
     [appendAgentLine, setMessagesAndSync],
+  );
+
+  // Polls one running server run until it parks or ends (WEB-4): a
+  // background delegation parks the child after the POST already answered,
+  // so only the GET snapshot can surface that card. `applyChainSnapshot`
+  // dedupes events by seq, so replay is safe. A dropped generation stops.
+  const pollServerChain = useCallback(
+    async (runId: string): Promise<void> => {
+      const generation = ++chainPollGenRef.current;
+      for (;;) {
+        if (chainPollGenRef.current !== generation) return;
+        await new Promise((resolve) => setTimeout(resolve, CHAIN_POLL_MS));
+        if (chainPollGenRef.current !== generation) return;
+        let snapshot: ChainSnapshot;
+        try {
+          const res = await apiFetch(`/api/chain/${encodeURIComponent(runId)}`);
+          if (res.status === 429) continue;
+          if (!res.ok) return;
+          snapshot = (await res.json()) as ChainSnapshot;
+        } catch {
+          return;
+        }
+        if (chainPollGenRef.current !== generation) return;
+        applyChainSnapshot(snapshot);
+        if (snapshot.pending !== null || snapshot.childPending || snapshot.status !== 'running') return;
+      }
+    },
+    [applyChainSnapshot],
   );
 
   // Starts a server-side chain run (the loop, the pending script and the
@@ -1204,7 +1247,7 @@ export default function App({ onLogout }: { onLogout?: (() => void) | undefined 
         },
         delegate: async (kind: 'research' | 'build', objective: string) => {
           if (delegations_used >= delegation_budget) {
-            const denied = `${kind === 'research' ? 'Research result:' : 'Task result:'}\ndenied — ${kind} delegation not enabled on this host (budget spent).`;
+            const denied = `${kind === 'research' ? 'Research result:' : 'Task result:'}\ndenied — ${kind} delegation refused: delegation budget spent (${delegation_budget}).`;
             appendAgentLine('system', `Delegation denied: budget spent (${delegation_budget}).`);
             return denied;
           }
@@ -1225,6 +1268,7 @@ export default function App({ onLogout }: { onLogout?: (() => void) | undefined 
             if (typeof delegate_data.record === 'string') {
               appendAgentLine('output', delegate_data.record);
               setPendingCommand(null);
+              setPendingRisk(null);
               delegateDecisionRef.current = null;
               return delegate_data.record;
             } else if (
@@ -1234,6 +1278,13 @@ export default function App({ onLogout }: { onLogout?: (() => void) | undefined 
             ) {
               delegateDecisionRef.current = { decisionId: delegate_data.decisionId };
               setPendingCommand(delegate_data.script);
+              const delegate_risk = [
+                typeof delegate_data.risk === 'string' ? delegate_data.risk : undefined,
+                typeof delegate_data.escalation === 'string' ? `Escalation: ${delegate_data.escalation}` : undefined,
+              ]
+                .filter((part) => part !== undefined)
+                .join(' — ');
+              setPendingRisk(delegate_risk || null);
               const userDecision = await new Promise<'approve' | 'skip'>((resolve, reject) => {
                 delegateWaitRef.current = { resolve };
                 if (controller.signal.aborted) {
@@ -1344,6 +1395,7 @@ export default function App({ onLogout }: { onLogout?: (() => void) | undefined 
       try {
         const snapshot = await runServerChain(updatedMessages, controller.signal);
         applyChainSnapshot(snapshot);
+        if (snapshot.status === 'running') void pollServerChain(snapshot.runId);
         setLoading(false);
         if (abortRef.current === controller) abortRef.current = null;
         return;
@@ -1411,6 +1463,7 @@ export default function App({ onLogout }: { onLogout?: (() => void) | undefined 
       try {
         const snapshot = await confirmServerChain('approve');
         applyChainSnapshot(snapshot);
+        if (snapshot.status === 'running') void pollServerChain(snapshot.runId);
       } catch (error: any) {
         if (isAbortError(error)) {
           appendAgentLine('system', 'Execution stopped by user.');
@@ -1520,6 +1573,7 @@ export default function App({ onLogout }: { onLogout?: (() => void) | undefined 
         try {
           const snapshot = await confirmServerChain('skip');
           applyChainSnapshot(snapshot);
+          if (snapshot.status === 'running') void pollServerChain(snapshot.runId);
         } catch (error: any) {
           appendAgentLine('error', `Chain skip failed: ${error.message}`);
           toast('error', `Chain skip failed: ${error.message}`);

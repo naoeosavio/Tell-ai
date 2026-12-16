@@ -10,6 +10,7 @@ import {
   assert_task_resettable,
   build_project_context,
   build_sdk_config_from_env,
+  create_base_risk_port,
   canonical_path,
   canonical_write_path,
   chain_limit_notice,
@@ -56,8 +57,10 @@ import {
   resolve_max_delegations,
   strip_delegation_tags,
   truncate_output,
+  type ApprovalPort,
   type CancellationToken,
   type DelegationRunner,
+  type PendingApproval,
   type PendingApprovals,
   validate_chain_decision_payload,
 } from '@tell-ai/core';
@@ -453,6 +456,9 @@ const executeRateLimit = createRateLimiter({ max: 10, windowMs: 60_000 });
 const delegateRateLimit = createRateLimiter({ max: 10, windowMs: 60_000 });
 const tellRateLimit = createRateLimiter({ max: 10, windowMs: 60_000 });
 const chainRateLimit = createRateLimiter({ max: 10, windowMs: 60_000 });
+// Replay polls (WEB-4) read far more often than mutations; a shared budget
+// would starve the confirm that answers the park. Reads get their own cap.
+const chainGetRateLimit = createRateLimiter({ max: 60, windowMs: 60_000 });
 const apiRateLimit = createRateLimiter({ max: 120, windowMs: 60_000 });
 // Server-side chain runs: the pending script lives here, never in the client.
 const chainStore = createChainStore(); // Model + system per run (kept beside the store so confirms resume context).
@@ -581,7 +587,36 @@ function resolveChildResolversDenied(runId: string): void {
  * task holds exactly one delegation; confirm blocks until the next pause or
  * the summary, so the browser needs no GET to poll.`
  */
-type DelegateDecisionResult = { status: 'awaiting_approval'; decisionId: string; script: string } | { record: string };
+type DelegateDecisionResult =
+  | { status: 'awaiting_approval'; decisionId: string; script: string; risk?: string; escalation?: string }
+  | { record: string }
+  | { error: string; httpStatus: number };
+
+/**
+ * Builds the 202 awaiting payload for one parked delegate (APPR-3).
+ *
+ * The card shows the same risk line as a chain pending: the assessment
+ * `reason (category)` when the runtime sent one, plus the model
+ * escalation justification as its own field.
+ *
+ * @param open - Parked approval from the pending-approvals port.
+ * @returns The awaiting result stored for idempotent replay.
+ */
+function delegate_awaiting_result(open: PendingApproval): DelegateDecisionResult {
+  const risk_text =
+    open.risk?.reason !== undefined
+      ? open.risk.category !== undefined
+        ? `${open.risk.reason} (${open.risk.category})`
+        : open.risk.reason
+      : undefined;
+  return {
+    status: 'awaiting_approval',
+    decisionId: open.decision_id,
+    script: open.script,
+    ...(risk_text !== undefined ? { risk: risk_text } : {}),
+    ...(open.escalation !== undefined ? { escalation: open.escalation } : {}),
+  };
+}
 
 type DelegateTask = {
   delegationId: string;
@@ -1317,10 +1352,10 @@ app.post('/api/delegate', async (req, res) => {
   if (kind === 'research' || AUTO_EXECUTE) {
     try {
       const outcome = await run_web_delegation(modelSpec, kind, objective, token);
-      if (outcome === null) {
-        return res.status(403).json({ error: `${kind} delegation not enabled on this host` });
-      } else if ('refused' in outcome) {
+      if ('refused' in outcome && outcome.refused === 'budget') {
         return res.status(429).json({ error: delegation_budget_notice(DELEGATION_BUDGET) });
+      } else if ('refused' in outcome) {
+        return res.status(outcome.httpStatus).json({ error: `${kind} delegation refused: ${outcome.reason}` });
       } else {
         return res.json({ record: outcome.record });
       }
@@ -1386,6 +1421,9 @@ app.post('/api/delegate', async (req, res) => {
           return approvals.approval(request);
         }
       },
+      // APPR-3: the runtime sends the assessment on every approval ask, so
+      // the parked card can show the risk reason (shared core port).
+      risk: create_base_risk_port('strict'),
       redact: serverRedact,
       cwd: CWD,
       resolve_path_token,
@@ -1400,7 +1438,12 @@ app.post('/api/delegate', async (req, res) => {
       try {
         const delegation_result = await runner({ kind, objective });
         if (delegation_result === null || !('outcome' in delegation_result)) {
-          task.error = `${kind} delegation not enabled on this host`;
+          task.error =
+            delegation_result !== null && 'refused' in delegation_result
+              ? delegation_result.refused === 'budget'
+                ? delegation_budget_notice(DELEGATION_BUDGET)
+                : `${kind} delegation refused: ${delegation_result.refused}`
+              : `${kind} delegation refused: no result`;
         } else {
           task.record = delegation_result.outcome.record;
         }
@@ -1421,11 +1464,11 @@ app.post('/api/delegate', async (req, res) => {
       }
       const open = approvals.pending()[0];
       if (open !== undefined) {
-        return res.status(202).json({ status: 'awaiting_approval', decisionId: open.decision_id, script: open.script });
+        return res.status(202).json(delegate_awaiting_result(open));
       } else if (task.record !== null) {
         return res.json({ record: task.record });
       } else {
-        return res.status(500).json({ error: 'delegation failed' });
+        return res.status(500).json({ error: task.error ?? 'delegation failed' });
       }
     }
   }
@@ -1452,16 +1495,20 @@ app.post('/api/delegate/:decisionId/confirm', async (req, res) => {
   }
   const previous = task.decided.get(decisionId);
   if (previous !== undefined) {
-    if (previous.inFlight || previous.result === null) {
+    if (previous.inFlight) {
       return res.status(409).json({ error: 'decision_in_flight' });
     } else if (previous.verdict !== decision) {
       return res.status(409).json({ error: 'conflicting_decision' });
-    } else if (previous.result !== null && 'status' in previous.result) {
-      return res.status(202).json(previous.result);
-    } else if (previous.result !== null && 'record' in previous.result) {
-      return res.json({ record: previous.result.record });
-    } else {
+    } else if (previous.result === null) {
       return res.status(409).json({ error: 'conflicting_decision' });
+    } else if ('error' in previous.result) {
+      // Terminal refusal replayed as-is (APPR-2): a retry after a 403 gets
+      // the same 403, never a fake `decision_in_flight`.
+      return res.status(previous.result.httpStatus).json({ error: previous.result.error });
+    } else if ('status' in previous.result) {
+      return res.status(202).json(previous.result);
+    } else {
+      return res.json({ record: previous.result.record });
     }
   }
   const waiter = task.approvals.pending().find((open) => open.decision_id === decisionId);
@@ -1472,22 +1519,24 @@ app.post('/api/delegate/:decisionId/confirm', async (req, res) => {
     return res.status(429).json({ error: 'Server busy: max concurrent executions reached' });
   }
   task.decided.set(decisionId, { verdict: decision, inFlight: true, result: null });
-  let settled = false;
-  res.on('close', () => {
-    if (!res.writableEnded && !settled) {
-      const entry = task.decided.get(decisionId);
-      if (entry !== null && entry !== undefined && entry.result === null) {
-        task.decided.delete(decisionId);
-      }
-    }
-  });
+  // No disconnect cleanup (APPR-2): the waiter is already resolved and the
+  // loop below stores the terminal result even when this client is gone, so
+  // a retry replays it instead of losing the decision.
   if (NO_EXEC) {
-    task.decided.set(decisionId, { verdict: decision, inFlight: false, result: null });
+    task.decided.set(decisionId, {
+      verdict: decision,
+      inFlight: false,
+      result: { error: 'disabled', httpStatus: 403 },
+    });
     task.approvals.confirm(decisionId, 'denied');
     delegate_task_notify(task);
     return res.status(403).json({ error: 'disabled' });
   } else if (is_web_blocked_script(waiter.script, CWD)) {
-    task.decided.set(decisionId, { verdict: decision, inFlight: false, result: null });
+    task.decided.set(decisionId, {
+      verdict: decision,
+      inFlight: false,
+      result: { error: 'high-risk script blocked without execution', httpStatus: 403 },
+    });
     task.approvals.confirm(decisionId, 'denied');
     delegate_task_notify(task);
     return res.status(403).json({ error: 'high-risk script blocked without execution' });
@@ -1501,18 +1550,20 @@ app.post('/api/delegate/:decisionId/confirm', async (req, res) => {
     }
     const next = task.approvals.pending()[0];
     if (next !== undefined) {
-      const result = { status: 'awaiting_approval' as const, decisionId: next.decision_id, script: next.script };
+      const result = delegate_awaiting_result(next);
       task.decided.set(decisionId, { verdict: decision, inFlight: false, result });
-      settled = true;
       return res.status(202).json(result);
     } else if (task.record !== null) {
       task.decided.set(decisionId, { verdict: decision, inFlight: false, result: { record: task.record } });
-      settled = true;
       return res.json({ record: task.record });
     } else {
-      task.decided.set(decisionId, { verdict: decision, inFlight: false, result: null });
-      settled = true;
-      return res.status(500).json({ error: 'delegation failed' });
+      const error_text = task.error ?? 'delegation failed';
+      task.decided.set(decisionId, {
+        verdict: decision,
+        inFlight: false,
+        result: { error: error_text, httpStatus: 500 },
+      });
+      return res.status(500).json({ error: error_text });
     }
   }
 });
@@ -1954,7 +2005,7 @@ function build_delegation_model(modelSpec: string): {
  * @returns A runner with the parent's delegation budget.
  */
 function new_web_runner(modelSpec: string, cancellation?: CancellationToken, runId?: string): DelegationRunner {
-  const build_gate = async (request: { script: string }): Promise<'approved' | 'denied' | 'skipped'> => {
+  const build_gate = async (request: Parameters<ApprovalPort>[0]): Promise<'approved' | 'denied' | 'skipped'> => {
     const gate = decide_chain_gate({
       no_exec: NO_EXEC,
       require_approval: REQUIRE_APPROVAL,
@@ -1969,12 +2020,22 @@ function new_web_runner(modelSpec: string, cancellation?: CancellationToken, run
       return 'denied';
     } else {
       // With `--require-approval` a high-risk child parks here (ask with the
-      // server-kept risk reason) instead of the denied branch above.
+      // server-kept risk reason) instead of the denied branch above. A child
+      // escalation justification rides the same card (APPR-3/WEB-14).
+      const escalation = request.escalation?.trim() ? request.escalation.trim() : undefined;
+      const child_risk = highRiskReason(request.script);
+      const card_risk =
+        escalation !== undefined && child_risk !== undefined
+          ? `${child_risk} — Escalation: ${escalation}`
+          : escalation !== undefined
+            ? `Escalation: ${escalation}`
+            : child_risk;
       const pending = chainStore.requestApproval(
         runId,
         `[sub-tarefa] ${request.script}`,
         'child',
-        highRiskReason(request.script),
+        card_risk,
+        escalation,
       );
       if (pending === null) {
         return 'denied';
@@ -2024,6 +2085,8 @@ function new_web_runner(modelSpec: string, cancellation?: CancellationToken, run
       }
     },
     approval: build_gate,
+    // APPR-3: the runtime sends the assessment on every approval ask.
+    risk: create_base_risk_port('strict'),
     redact: serverRedact,
     cwd: CWD,
     resolve_path_token,
@@ -2053,7 +2116,8 @@ function new_web_runner(modelSpec: string, cancellation?: CancellationToken, run
  * @param cancellation - Optional token (request abort on `/api/delegate`).
  * @param runner - Optional prebuilt runner (the chain passes its cached one so the budget spans the run).
  * @param context - Briefing context (the turno that emitted the tag, sanitized by the runner).
- * @returns The ready record with its host status, a budget refusal, or null when denied.
+ * @returns The ready record with its host status, a budget refusal, or an
+ * unavailable refusal naming the real cause (DELEG-6: never a generic label).
  */
 async function run_web_delegation(
   modelSpec: string,
@@ -2062,15 +2126,23 @@ async function run_web_delegation(
   cancellation?: CancellationToken,
   runner?: DelegationRunner,
   context?: string,
-): Promise<{ record: string; status?: string } | { refused: 'budget' } | null> {
+): Promise<
+  | { record: string; status?: string }
+  | { refused: 'budget' }
+  | { refused: 'unavailable'; reason: string; httpStatus: number }
+> {
   if (NO_EXEC) {
-    return null;
+    return { refused: 'unavailable', reason: 'execution disabled (--no-exec)', httpStatus: 403 };
   }
   if (kind === 'build' && !AUTO_EXECUTE && runner === undefined) {
-    return null;
+    return {
+      refused: 'unavailable',
+      reason: 'build delegation needs auto-run (-y) or a parked approval',
+      httpStatus: 403,
+    };
   }
   if (!can_start_chain_execution(execution_counter.active, EXEC_MAX_CONCURRENCY)) {
-    return null;
+    return { refused: 'unavailable', reason: 'Server busy: max concurrent executions reached', httpStatus: 429 };
   }
   const active = runner ?? new_web_runner(modelSpec, cancellation);
   const delegation_result = await active({
@@ -2079,9 +2151,15 @@ async function run_web_delegation(
     ...(context !== undefined && context.trim() !== '' ? { context } : {}),
   });
   if (delegation_result === null) {
-    return null;
+    return { refused: 'unavailable', reason: 'the delegation runner returned no result', httpStatus: 403 };
   } else if (!('outcome' in delegation_result)) {
-    return delegation_result.refused === 'budget' ? { refused: 'budget' as const } : null;
+    return delegation_result.refused === 'budget'
+      ? { refused: 'budget' as const }
+      : {
+          refused: 'unavailable' as const,
+          reason: `delegation refused: ${delegation_result.refused}`,
+          httpStatus: delegation_result.refused === 'empty_objective' ? 400 : 403,
+        };
   } else {
     const outcome = delegation_result.outcome;
     return { record: outcome.record, ...(outcome.status !== undefined ? { status: outcome.status } : {}) };
@@ -2275,10 +2353,10 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
             const live = chainStore.getRun(runId);
             if (live === null || live.status === 'cancelled') {
               return;
-            } else if (delegated === null) {
+            } else if ('refused' in delegated && delegated.refused === 'unavailable') {
               chainStore.appendEvent(runId, {
                 type: 'denied',
-                text: `${bgKind} delegation not enabled on this host`,
+                text: `${bgKind} delegation refused: ${delegated.reason}`,
               });
               dropContinuationIfTerminal(runId, chainStore.completeRun(runId, bgVisible));
               return;
@@ -2323,10 +2401,10 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
         // core runner already resolves model failures as BLOCKED records).
         return chainStore.failRun(runId, model_error_message(error) || 'AI generation failed');
       }
-      if (delegated === null) {
+      if ('refused' in delegated && delegated.refused === 'unavailable') {
         chainStore.appendEvent(runId, {
           type: 'denied',
-          text: `${delegation.kind} delegation not enabled on this host`,
+          text: `${delegation.kind} delegation refused: ${delegated.reason}`,
         });
         return chainStore.completeRun(runId, visible_text);
       } else if ('refused' in delegated) {
@@ -2423,7 +2501,7 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
           : fresh_escalation !== null
             ? `Escalation: ${fresh_escalation}`
             : risk;
-      const pending = chainStore.requestApproval(runId, script, 'parent', card_risk);
+      const pending = chainStore.requestApproval(runId, script, 'parent', card_risk, fresh_escalation ?? undefined);
       if (pending === null) {
         return chainStore.failRun(runId, 'Chain approval could not be recorded');
       } else {
@@ -2554,8 +2632,8 @@ app.post('/api/chain', async (req, res) => {
 
 // API: Replay a chain run (event sequence for idempotent clients).
 app.get('/api/chain/:runId', (req, res) => {
-  if (!chainRateLimit.check(clientIp(req))) {
-    return res.status(429).json({ error: 'Rate limit exceeded (10/min). Slow down.' });
+  if (!chainGetRateLimit.check(clientIp(req))) {
+    return res.status(429).json({ error: 'Rate limit exceeded (60/min). Slow down.' });
   }
   const snapshot = chainStore.getRun(String(req.params.runId || ''));
   if (snapshot === null) {
@@ -2583,7 +2661,13 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
   // before the gate consumes the decision, so a busy server answers 429 with
   // the decision still retryable. Child approvals reserve nothing here —
   // the delegation executor reserves when the child command actually runs.
-  const isChildDecision = chainStore.getRun(runId)?.childPending?.decisionId === validation.value.decision_id;
+  const pending_snapshot = chainStore.getRun(runId);
+  const isChildDecision = pending_snapshot?.childPending?.decisionId === validation.value.decision_id;
+  // WEB-14: an escalated park approves like a `--require-approval` park; the
+  // stored flag (not the card text) is the authority.
+  const escalated_decision =
+    (isChildDecision ? pending_snapshot?.childPending?.escalation : pending_snapshot?.pending?.escalation) !==
+    undefined;
   let executionReserved = false;
   if (validation.value.decision === 'approve' && !isChildDecision) {
     if (!reserve_chain_execution(execution_counter, EXEC_MAX_CONCURRENCY)) {
@@ -2636,7 +2720,11 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
       }
       dropContinuationIfTerminal(runId, snapshot);
       return res.status(403).json({ error: 'disabled', run: snapshot });
-    } else if (is_web_blocked_script(script.replace(/^\[sub-tarefa\] /, ''), CWD, REPO_ROOT) && !REQUIRE_APPROVAL) {
+    } else if (
+      is_web_blocked_script(script.replace(/^\[sub-tarefa\] /, ''), CWD, REPO_ROOT) &&
+      !REQUIRE_APPROVAL &&
+      !escalated_decision
+    ) {
       const snapshot = chainStore.finishConfirm(runId, decisionId, {
         type: 'denied',
         script,
@@ -2689,7 +2777,7 @@ app.post('/api/chain/:runId/confirm', async (req, res) => {
     dropContinuationIfTerminal(runId, snapshot);
     releaseExecution();
     return res.status(403).json({ error: 'disabled', run: snapshot });
-  } else if (is_web_blocked_script(script, CWD) && !REQUIRE_APPROVAL) {
+  } else if (is_web_blocked_script(script, CWD) && !REQUIRE_APPROVAL && !escalated_decision) {
     const snapshot = denyChainScript(runId, decisionId, script, 'high-risk', 'risk-check');
     dropContinuationIfTerminal(runId, snapshot);
     releaseExecution();
@@ -2999,6 +3087,37 @@ process.on('SIGTERM', () => {
   process.exit(143);
 });
 
+/**
+ * True when a URL path must never become a file answer (WEB-1).
+ *
+ * `.tell/` is session data, never an asset: the deny is absolute, with or
+ * without a token. The path is decoded and normalized first, so encoded or
+ * dotted variants cannot slip past; the shared sensitive-path predicate
+ * covers `.env*`, keys, certs and `.git` beside it.
+ *
+ * @param urlPath - Request path from the URL line.
+ * @returns True when the static layer must answer 404.
+ */
+function is_denied_static_path(urlPath: string): boolean {
+  let decoded = urlPath;
+  try {
+    decoded = decodeURIComponent(urlPath);
+  } catch {
+    // Malformed encoding stays as-is; the segment checks below still run.
+  }
+  const parts: string[] = [];
+  for (const segment of decoded.replace(/\\/g, '/').split('/')) {
+    if (segment === '' || segment === '.') {
+      // Empty or current-dir segment carries no meaning.
+    } else if (segment === '..') {
+      parts.pop();
+    } else {
+      parts.push(segment);
+    }
+  }
+  return parts.includes('.tell') || isSensitiveRelPath(parts.join('/'));
+}
+
 // Serve the built client from `dist/` (the published `tell-web` binary) and
 // use Vite only for source/dev runs. Relying on NODE_ENV alone left the
 // documented `tell-web --cwd <project>` invocation serving Vite from the
@@ -3013,10 +3132,20 @@ async function startServer() {
     nodeEnv: process.env['NODE_ENV'],
     distIndexExists: fs.existsSync(path.join(__dirname, 'index.html')),
   });
+  // WEB-1 gate (both modes, before Vite and the static bundle): session data
+  // under `.tell/` and sensitive files never become HTTP assets. A token
+  // gate here would break the pre-login page load, so the deny is absolute.
+  app.use((req, res, next) => {
+    if ((req.method === 'GET' || req.method === 'HEAD') && is_denied_static_path(req.path)) {
+      res.status(404).end();
+    } else {
+      next();
+    }
+  });
 
   if (assetMode === 'vite') {
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: { server } },
+      server: { middlewareMode: true, hmr: { server }, fs: { deny: ['**/.tell/**'] } },
       appType: 'spa',
     });
     app.use(vite.middlewares);

@@ -941,12 +941,8 @@ describe('web sandbox: exec toggles', () => {
 // NDJSON codec shared by /api/tell (encode) and the chat client (decode).
 // ---------------------------------------------------------------------------
 describe('web sandbox: chat stream codec', () => {
-  const {
-    consume_chat_stream,
-    decode_chat_stream_chunk,
-    encode_chat_stream_event,
-    CHAT_STREAM_MALFORMED_ERROR,
-  } = loadModule('src/shared/chat-stream.ts');
+  const { consume_chat_stream, decode_chat_stream_chunk, encode_chat_stream_event, CHAT_STREAM_MALFORMED_ERROR } =
+    loadModule('src/shared/chat-stream.ts');
 
   it('round-trips every event type', () => {
     const events = [
@@ -1023,7 +1019,10 @@ describe('web sandbox: chat stream codec', () => {
         controller.close();
       },
     });
-    await assert.rejects(consume_chat_stream(new Response(stream), () => {}), /boom/);
+    await assert.rejects(
+      consume_chat_stream(new Response(stream), () => {}),
+      /boom/,
+    );
   });
 });
 
@@ -1031,8 +1030,9 @@ describe('web sandbox: chat stream codec', () => {
 // Reasoning header labels (pure formatters behind the collapsible header).
 // ---------------------------------------------------------------------------
 describe('web sandbox: reasoning header', () => {
-  const { format_reasoning_duration, format_reasoning_elapsed, resolve_reasoning_open } =
-    loadModule('src/shared/reasoning-header.ts');
+  const { format_reasoning_duration, format_reasoning_elapsed, resolve_reasoning_open } = loadModule(
+    'src/shared/reasoning-header.ts',
+  );
 
   it('formats the live counter in whole seconds', () => {
     assert.strictEqual(format_reasoning_elapsed(0), '0s');
@@ -1688,14 +1688,10 @@ describe('web sandbox: auth', () => {
     it('rejects DNS-rebinding Host headers before routing', async () => {
       const target = new URL('/api/config', base);
       const status = await new Promise((resolve, reject) => {
-        const req = http.request(
-          target,
-          { headers: { Host: 'rebind.attacker.test' } },
-          (res) => {
-            res.resume();
-            res.once('end', () => resolve(res.statusCode));
-          },
-        );
+        const req = http.request(target, { headers: { Host: 'rebind.attacker.test' } }, (res) => {
+          res.resume();
+          res.once('end', () => resolve(res.statusCode));
+        });
         req.once('error', reject);
         req.end();
       });
@@ -1896,7 +1892,9 @@ describe('web sandbox: auth', () => {
           reject(new Error('PTY environment probe timed out'));
         }, 5000);
         ws.on('open', () => {
-          ws.send(JSON.stringify({ type: 'input', data: `printf '%s|%s' "$OPENAI_API_KEY" "$TELL_TOKEN"; printf PTY_DONE` }));
+          ws.send(
+            JSON.stringify({ type: 'input', data: `printf '%s|%s' "$OPENAI_API_KEY" "$TELL_TOKEN"; printf PTY_DONE` }),
+          );
         });
         ws.on('message', (raw) => {
           const event = JSON.parse(raw.toString());
@@ -2264,6 +2262,11 @@ describe('web sandbox: chain routes', () => {
             : joined.includes('web5-auto.pid')
               ? FINAL_REPLY
               : '<RUN>echo $$ > web5-auto.pid; sleep 8; touch web5-auto-side-effect.txt</RUN>';
+        } else if (joined.includes('escalate please')) {
+          // WEB-14 probe (task_082): a high script with a model justification.
+          reply = done
+            ? FINAL_REPLY
+            : '<RUN>truncate -s 0 probe.db</RUN>\n<ESCALATE>probe is stale and safe to truncate</ESCALATE>';
         } else if (joined.includes('burst please')) {
           // WEB-3 probe (task_081): each burst run auto-runs one sleep.
           reply = done ? FINAL_REPLY : '<RUN>sleep 3; echo burst-done</RUN>';
@@ -2380,7 +2383,10 @@ describe('web sandbox: chain routes', () => {
         created.events.map((e) => e.type),
       );
       const seqs = replay.events.map((e) => e.seq);
-      assert.deepStrictEqual(seqs, seqs.map((_, i) => i));
+      assert.deepStrictEqual(
+        seqs,
+        seqs.map((_, i) => i),
+      );
     });
 
     it('rejects invalid payloads without a run', async () => {
@@ -2571,10 +2577,7 @@ describe('web sandbox: chain routes', () => {
       assert.ok(Number.isInteger(pid) && pid > 0, 'executor must be running (pid file) before cancel');
       const cancelled = await (await postJson(base, `/api/chain/${run.runId}/cancel`, {})).json();
       assert.strictEqual(cancelled.status, 'cancelled');
-      const settled = await Promise.race([
-        confirmPromise,
-        new Promise((r) => setTimeout(() => r('timeout'), 3000)),
-      ]);
+      const settled = await Promise.race([confirmPromise, new Promise((r) => setTimeout(() => r('timeout'), 3000))]);
       assert.notStrictEqual(settled, 'timeout', 'confirm must settle soon after cancel, not after sleep 8');
       assert.strictEqual(settled.status, 'cancelled');
       let is_alive = true;
@@ -2677,10 +2680,7 @@ describe('web sandbox: chain routes', () => {
       assert.ok(Number.isInteger(pid) && pid > 0, 'Auto-Run executor must be running before cancel');
       const cancelled = await (await postJson(base, `/api/chain/${run.runId}/cancel`, {})).json();
       assert.strictEqual(cancelled.status, 'cancelled');
-      const settled = await Promise.race([
-        confirmPromise,
-        new Promise((r) => setTimeout(() => r('timeout'), 3000)),
-      ]);
+      const settled = await Promise.race([confirmPromise, new Promise((r) => setTimeout(() => r('timeout'), 3000))]);
       assert.notStrictEqual(settled, 'timeout', 'confirm must settle soon after cancel, not after sleep 8');
       assert.strictEqual(settled.status, 'cancelled');
       let is_alive = true;
@@ -2701,7 +2701,10 @@ describe('web sandbox: chain routes', () => {
         !replay.events.slice(cancel_index).some((e) => e.type === 'executed' || e.type === 'failed'),
         'no executed/failed event may follow the cancelled event',
       );
-      assert.ok(!fs.existsSync(path.join(handle.dir, 'web5-auto-side-effect.txt')), 'the touch after sleep must not run');
+      assert.ok(
+        !fs.existsSync(path.join(handle.dir, 'web5-auto-side-effect.txt')),
+        'the touch after sleep must not run',
+      );
     });
   });
 
@@ -2746,7 +2749,10 @@ describe('web sandbox: chain routes', () => {
         if (is_alive) await new Promise((r) => setTimeout(r, 100));
       }
       assert.strictEqual(is_alive, false, 'the /api/execute process group leader must die on abort');
-      assert.ok(!fs.existsSync(path.join(handle.dir, 'web5-exec-side-effect.txt')), 'the touch after sleep must not run');
+      assert.ok(
+        !fs.existsSync(path.join(handle.dir, 'web5-exec-side-effect.txt')),
+        'the touch after sleep must not run',
+      );
     });
   });
 
@@ -2923,6 +2929,37 @@ describe('web sandbox: chain routes', () => {
         assert.ok(!run.events.some((e) => e.type === 'executed'));
         const replay = await (await fetch(`${base}/api/chain/${run.runId}`)).json();
         assert.strictEqual(replay.status, 'completed');
+      });
+    });
+
+    describe('WEB-14 escalation parks and approves without --require-approval (task_082)', () => {
+      let handle;
+      let base;
+
+      before(async () => {
+        handle = bootChain();
+        base = await handle.basePromise;
+      });
+
+      after(() => shutdown(handle));
+
+      it('shows the justification on the card and executes on approve', async () => {
+        const run = await (await createRun(base, 'escalate please')).json();
+        assert.strictEqual(run.status, 'awaiting_approval', 'escalation parks without --require-approval');
+        assert.strictEqual(run.pending.script, 'truncate -s 0 probe.db');
+        assert.strictEqual(run.pending.escalation, 'probe is stale and safe to truncate');
+        assert.match(run.pending.risk, /Escalation: probe is stale/);
+        const res = await postJson(base, `/api/chain/${run.runId}/confirm`, {
+          decisionId: run.pending.decisionId,
+          expectedVersion: run.pending.expectedVersion,
+          decision: 'approve',
+        });
+        assert.strictEqual(res.status, 200, 'an escalated park is not a dead end');
+        const approved = await res.json();
+        assert.ok(
+          approved.events.some((e) => e.type === 'executed' && e.script === 'truncate -s 0 probe.db'),
+          'approve executes the escalated script once',
+        );
       });
     });
 
@@ -3194,7 +3231,11 @@ describe('web sandbox: chain routes', () => {
     after(() => shutdown(handle));
 
     it('three simultaneous sleep runs execute at most two at the cap', async () => {
-      const results = await Promise.all([createRun(base, 'burst please'), createRun(base, 'burst please'), createRun(base, 'burst please')]);
+      const results = await Promise.all([
+        createRun(base, 'burst please'),
+        createRun(base, 'burst please'),
+        createRun(base, 'burst please'),
+      ]);
       const runs = [];
       for (const res of results) {
         assert.strictEqual(res.status, 200);
@@ -3256,15 +3297,15 @@ describe('web sandbox: chain routes', () => {
 
     after(() => shutdown(handle));
 
-    it('throttles chain reads past 10/min per IP', async () => {
+    it('throttles chain read polls past 60/min per IP (task_082 WEB-4)', async () => {
       const statuses = [];
-      for (let i = 0; i < 11; i += 1) {
+      for (let i = 0; i < 61; i += 1) {
         const res = await fetch(`${base}/api/chain/00000000-0000-0000-0000-000000000000`);
         statuses.push(res.status);
         await res.json().catch(() => ({}));
       }
-      assert.deepStrictEqual(statuses.slice(0, 10), Array(10).fill(404));
-      assert.strictEqual(statuses[10], 429);
+      assert.deepStrictEqual(statuses.slice(0, 60), Array(60).fill(404));
+      assert.strictEqual(statuses[60], 429);
     });
   });
 
@@ -3343,8 +3384,14 @@ describe('web sandbox: chain routes', () => {
       assert.strictEqual(res.status, 200);
       const run = await res.json();
       assert.strictEqual(run.status, 'completed');
-      assert.ok(run.events.some((event) => event.type === 'executed'), 'the first command ran');
-      assert.ok(run.events.some((event) => event.type === 'skipped'), 'the extra tag is recorded skipped');
+      assert.ok(
+        run.events.some((event) => event.type === 'executed'),
+        'the first command ran',
+      );
+      assert.ok(
+        run.events.some((event) => event.type === 'skipped'),
+        'the extra tag is recorded skipped',
+      );
       const user_messages = seen
         .flat()
         .filter((message) => message.role === 'user')
@@ -3353,10 +3400,7 @@ describe('web sandbox: chain routes', () => {
         user_messages.some((text) => text.includes('Only the first <RUN> block ran')),
         'the model reads one instruction',
       );
-      assert.ok(
-        !user_messages.some((text) => text.startsWith('Skipped by user:')),
-        'no per-extra skip message',
-      );
+      assert.ok(!user_messages.some((text) => text.startsWith('Skipped by user:')), 'no per-extra skip message');
     });
   });
 });
@@ -3374,6 +3418,91 @@ const postJsonAny = (base, urlPath, body, headers = {}) =>
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(body),
   });
+
+// ---------------------------------------------------------------------------
+// WEB-1 (task_082): `.tell/` is data, never an asset — in dev (Vite) and in
+// production, with or without a token. Legitimate dev files keep serving.
+// ---------------------------------------------------------------------------
+describe('web sandbox: .tell is never served (task_082 WEB-1)', () => {
+  const CANARY = 'tell082-secret-canary';
+
+  function bootTell082(extraEnv, probePath = '/api/config') {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-web-tell082-'));
+    fs.mkdirSync(path.join(dir, '.tell'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.tell', 'session.json'), JSON.stringify({ secret: CANARY }));
+    fs.writeFileSync(path.join(dir, 'index.html'), '<div>legit-app</div>');
+    fs.writeFileSync(path.join(dir, 'hello.txt'), 'hi\n');
+    const home = path.join(dir, 'home');
+    fs.mkdirSync(home, { recursive: true });
+    const env = { ...process.env, HOME: home, PORT: '0', ...extraEnv };
+    if (!('TELL_TOKEN' in extraEnv)) delete env.TELL_TOKEN;
+    // The process cwd is the Vite root: this is the documented default boot.
+    const child = spawn(process.execPath, [DIST_SERVER, '--cwd', dir], {
+      cwd: dir,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { dir, child, basePromise: waitForServer(child, 45000, probePath) };
+  }
+
+  async function stopTell082(handle) {
+    // Wait for exit before the wipe: Vite keeps writing its cache dir after
+    // SIGTERM lands, and removing the tree under it races (ENOTEMPTY).
+    if (handle.child && !handle.child.killed) {
+      handle.child.kill('SIGTERM');
+      await Promise.race([new Promise((resolve) => handle.child.once('exit', resolve)), sleep(3000)]);
+      if (handle.child.exitCode === null) handle.child.kill('SIGKILL');
+    }
+    fs.rmSync(handle.dir, { recursive: true, force: true });
+  }
+
+  it('dev (vite): /.tell/session.json is never served without a token', async () => {
+    const handle = bootTell082({ NODE_ENV: 'development' });
+    try {
+      const base = await handle.basePromise;
+      for (const urlPath of ['/.tell/session.json', '/%2etell/session.json', '/.tell%2fsession.json']) {
+        const res = await fetch(`${base}${urlPath}`);
+        const body = await res.text();
+        assert.notStrictEqual(res.status, 200, `${urlPath} must not serve the session file`);
+        assert.ok(!body.includes(CANARY), `${urlPath} leaks no session content`);
+      }
+      const legit = await fetch(`${base}/hello.txt`);
+      assert.strictEqual(legit.status, 200, 'legitimate dev files keep serving');
+      assert.strictEqual(await legit.text(), 'hi\n');
+      const index = await fetch(`${base}/`);
+      assert.strictEqual(index.status, 200, 'the SPA index keeps serving in dev');
+      assert.ok((await index.text()).includes('legit-app'));
+    } finally {
+      await stopTell082(handle);
+    }
+  });
+
+  it('dev (vite): /.tell/session.json is never served even with a valid token', async () => {
+    const handle = bootTell082({ NODE_ENV: 'development', TELL_TOKEN: 'tell082-token' }, '/api/auth/status');
+    try {
+      const base = await handle.basePromise;
+      const res = await fetch(`${base}/.tell/session.json`, { headers: { Authorization: 'Bearer tell082-token' } });
+      const body = await res.text();
+      assert.notStrictEqual(res.status, 200, 'a token never turns .tell into an asset');
+      assert.ok(!body.includes(CANARY));
+    } finally {
+      await stopTell082(handle);
+    }
+  });
+
+  it('production: /.tell/session.json is never served', async () => {
+    const handle = bootTell082({ NODE_ENV: 'production' });
+    try {
+      const base = await handle.basePromise;
+      const res = await fetch(`${base}/.tell/session.json`);
+      const body = await res.text();
+      assert.strictEqual(res.status, 404, 'production answers 404 for .tell, not the SPA shell');
+      assert.ok(!body.includes(CANARY));
+    } finally {
+      await stopTell082(handle);
+    }
+  });
+});
 
 // Shared delegation stub and boot helpers (the delegation suite and the F7/F8
 // suites both need a scripted OpenAI-compatible model and a hermetic server).
@@ -3505,7 +3634,8 @@ describe('web sandbox: delegation (sub-tell)', () => {
       await sleep(1500);
       const res = await postJson(base, '/api/delegate', { kind: 'research', objective: 'list files' });
       assert.strictEqual(res.status, 429);
-      await res.json().catch(() => ({}));
+      const busy_body = await res.json().catch(() => ({}));
+      assert.match(busy_body.error || '', /busy/i, 'the refusal names the busy server, not a missing host feature');
       await Promise.all([first, second].map((p) => p.then((r) => r.json().catch(() => ({})))));
     });
   });
@@ -3549,7 +3679,9 @@ describe('web sandbox: delegation (sub-tell)', () => {
         if (content.includes('list the txt files')) return '<RUN>ls</RUN>';
         return 'Final answer.';
       });
-      handle = bootDelegate(['-m', 'q', '-t', '%research', '--prompt', 'research session', '-y'], { LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1` });
+      handle = bootDelegate(['-m', 'q', '-t', '%research', '--prompt', 'research session', '-y'], {
+        LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1`,
+      });
       base = await handle.basePromise;
     });
 
@@ -3600,6 +3732,47 @@ describe('web sandbox: delegation (sub-tell)', () => {
     });
   });
 
+  describe('task 082 DELEG-6: a busy server names the busy cause on a chain delegation', () => {
+    let stub;
+    let handle;
+    let base;
+
+    before(async () => {
+      stub = await startDelegateStub((content) => {
+        if (content === 'please research busy') return '<DELEGATE>list the txt files</DELEGATE>';
+        if (content.includes('Research result (')) return 'Research done.';
+        if (content.includes('list the txt files')) return '<RUN>ls</RUN>';
+        return 'Final answer.';
+      });
+      handle = bootDelegate(['-m', 'q', '-t', '%deleg6', '--prompt', 'busy delegation', '-y'], {
+        LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1`,
+      });
+      base = await handle.basePromise;
+    });
+
+    after(async () => {
+      await shutdown(handle);
+      stub.server.closeAllConnections?.();
+      stub.server.close();
+    });
+
+    it('records the busy refusal instead of a host-feature label', async () => {
+      const sleeps = [
+        postJson(base, '/api/execute', { command: 'sleep 20' }),
+        postJson(base, '/api/execute', { command: 'sleep 20' }),
+      ];
+      await sleep(1500);
+      const run = await (
+        await postJson(base, '/api/chain', { messages: [{ role: 'user', content: 'please research busy' }] })
+      ).json();
+      const denied = run.events.find((e) => e.type === 'denied');
+      assert.ok(denied, 'a denied delegation event exists');
+      assert.match(denied.text || '', /busy/i, 'the cause is the busy execution cap');
+      assert.ok(!denied.text.includes('not enabled on this host'), 'no wrong host label');
+      await Promise.all(sleeps.map((p) => p.then((r) => r.json().catch(() => ({})))));
+    });
+  });
+
   describe('chain build end-to-end with -y (stub model)', () => {
     let stub;
     let handle;
@@ -3613,7 +3786,9 @@ describe('web sandbox: delegation (sub-tell)', () => {
         if (content.includes('create out.txt with hi')) return '<RUN>echo hi > out.txt</RUN>';
         return 'Final answer.';
       });
-      handle = bootDelegate(['-m', 'q', '-t', '%build', '--prompt', 'build session', '-y'], { LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1` });
+      handle = bootDelegate(['-m', 'q', '-t', '%build', '--prompt', 'build session', '-y'], {
+        LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1`,
+      });
       base = await handle.basePromise;
     });
 
@@ -3752,7 +3927,12 @@ describe('web sandbox: delegation (sub-tell)', () => {
       );
       const marker_path = path.join(handle.dir, 'concur.txt');
       const read_starts = () =>
-        fs.existsSync(marker_path) ? fs.readFileSync(marker_path, 'utf8').split('\n').filter((line) => line === 'start').length : 0;
+        fs.existsSync(marker_path)
+          ? fs
+              .readFileSync(marker_path, 'utf8')
+              .split('\n')
+              .filter((line) => line === 'start').length
+          : 0;
       let starts = 0;
       for (let i = 0; i < 100 && starts < 2; i += 1) {
         await sleep(100);
@@ -3795,7 +3975,9 @@ describe('web sandbox: delegation (sub-tell)', () => {
     });
 
     it('confirm answers 200 completed with the BLOCKED record, never a 500 orphan', async () => {
-      const created = await (await postJson(base, '/api/chain', { messages: [{ role: 'user', content: 'start' }] })).json();
+      const created = await (
+        await postJson(base, '/api/chain', { messages: [{ role: 'user', content: 'start' }] })
+      ).json();
       assert.strictEqual(created.status, 'awaiting_approval');
       const res = await postJson(base, `/api/chain/${created.runId}/confirm`, {
         decisionId: created.pending.decisionId,
@@ -3841,7 +4023,9 @@ describe('web sandbox: delegation (sub-tell)', () => {
     });
 
     it('two executes fit during the continuation model call (no command running)', async () => {
-      const created = await (await postJson(base, '/api/chain', { messages: [{ role: 'user', content: 'start2' }] })).json();
+      const created = await (
+        await postJson(base, '/api/chain', { messages: [{ role: 'user', content: 'start2' }] })
+      ).json();
       assert.strictEqual(created.status, 'awaiting_approval');
       const confirmPromise = postJson(base, `/api/chain/${created.runId}/confirm`, {
         decisionId: created.pending.decisionId,
@@ -3878,7 +4062,8 @@ describe('web sandbox: delegation (sub-tell)', () => {
         // Feedback first: follow-up turns repost the objective text.
         if (content.includes('Executed command:')) return 'Built.';
         if (content.includes('The user declined the command above')) return 'Skipped.';
-        if (content.includes('build-alpha')) return '<RUN>echo alpha > alpha.txt</RUN>';
+        if (content.includes('build-alpha'))
+          return '<RUN>echo alpha > alpha.txt</RUN><ESCALATE>alpha file is requested</ESCALATE>';
         if (content.includes('build-beta')) return '<RUN>echo beta > beta.txt</RUN>';
         return 'Final answer.';
       });
@@ -3912,6 +4097,12 @@ describe('web sandbox: delegation (sub-tell)', () => {
       assert.notStrictEqual(parkedA.decisionId, parkedB.decisionId, 'two parked tasks never share a decision id');
     });
 
+    it('task 082 APPR-3: the parked delegate carries risk and escalation to the card', () => {
+      assert.strictEqual(parkedA.escalation, 'alpha file is requested');
+      assert.strictEqual(typeof parkedA.risk, 'string', 'risk text rides the awaiting payload');
+      assert.ok(parkedA.risk.length > 0, 'risk text is not empty');
+    });
+
     it('approving A runs only the script of A and replays idempotently', async () => {
       const res = await postJson(base, `/api/delegate/${parkedA.decisionId}/confirm`, { decision: 'approve' });
       assert.strictEqual(res.status, 200);
@@ -3933,6 +4124,52 @@ describe('web sandbox: delegation (sub-tell)', () => {
       const done = await res.json();
       assert.ok(done.record.includes('Task result ('), 'skip wakes task B to its summary');
       assert.ok(!fs.existsSync(path.join(handle.dir, 'beta.txt')), 'skipped script of B never executed');
+    });
+  });
+
+  describe('task 082 APPR-2: retry after a client disconnect replays the delegate result (stub model)', () => {
+    let stub;
+    let handle;
+    let base;
+    let parked;
+
+    before(async () => {
+      stub = await startDelegateStub((content) => {
+        if (content.includes('Executed command:')) return { delay: 1500, text: 'Built.' };
+        if (content.includes('disconnect-alpha')) return '<RUN>echo alpha > alpha.txt</RUN>';
+        return 'Final answer.';
+      });
+      handle = bootDelegate(['-m', 'q', '-t', '%appr2', '--prompt', 'disconnect retry'], {
+        LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1`,
+      });
+      base = await handle.basePromise;
+      const res = await postJson(base, '/api/delegate', { kind: 'build', objective: 'disconnect-alpha now' });
+      assert.strictEqual(res.status, 202, 'the build parks without -y');
+      parked = await res.json();
+    });
+
+    after(async () => {
+      await shutdown(handle);
+      stub.server.closeAllConnections?.();
+      stub.server.close();
+    });
+
+    it('replays the stored record instead of a fake in-flight', async () => {
+      const controller = new AbortController();
+      const first = fetch(`${base}/api/delegate/${parked.decisionId}/confirm`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision: 'approve' }),
+        signal: controller.signal,
+      }).catch(() => null);
+      await sleep(400);
+      controller.abort();
+      await first;
+      await sleep(3000);
+      const retry = await postJson(base, `/api/delegate/${parked.decisionId}/confirm`, { decision: 'approve' });
+      assert.strictEqual(retry.status, 200, 'retry replays the finished result');
+      const done = await retry.json();
+      assert.ok(done.record.includes('Task result ('), 'the replay carries the record');
     });
   });
 
@@ -3966,7 +4203,8 @@ describe('web sandbox: delegation (sub-tell)', () => {
         if (content.includes('Task result (')) return 'Build done.';
         if (content.includes('Executed command:')) return 'Child built.';
         if (content.includes('The user declined the command above')) return 'Child skipped.';
-        if (content.includes('make alpha file')) return '<RUN>echo alpha > alpha.txt</RUN>';
+        if (content.includes('make alpha file'))
+          return '<RUN>echo alpha > alpha.txt</RUN><ESCALATE>alpha file is requested</ESCALATE>';
         if (content.includes('make beta file')) return '<RUN>echo beta > beta.txt</RUN>';
         return 'Final answer.';
       });
@@ -3995,6 +4233,11 @@ describe('web sandbox: delegation (sub-tell)', () => {
       assert.match(snapA.childPending.script, /alpha\.txt/);
       assert.match(snapB.childPending.script, /beta\.txt/);
       assert.notStrictEqual(snapA.childPending.decisionId, snapB.childPending.decisionId);
+      assert.match(
+        snapA.childPending.risk,
+        /Escalation: alpha file is requested/,
+        'child card shows the justification',
+      );
     });
 
     it('rejects the decision id of B against run A without waking any waiter', async () => {
@@ -4174,7 +4417,9 @@ describe('web sandbox: delegation (sub-tell)', () => {
         if (content.includes('objective')) return '<RUN>ls</RUN>';
         return 'Final answer.';
       });
-      handle = bootDelegate(['-m', 'q', '-t', '%build', '--prompt', 'build session', '-y'], { LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1` });
+      handle = bootDelegate(['-m', 'q', '-t', '%build', '--prompt', 'build session', '-y'], {
+        LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1`,
+      });
       base = await handle.basePromise;
     });
 
@@ -4191,7 +4436,10 @@ describe('web sandbox: delegation (sub-tell)', () => {
       assert.strictEqual(run.status, 'completed');
       const records = run.events.filter((e) => typeof e.text === 'string' && e.text.startsWith('Research result ('));
       assert.strictEqual(records.length, 2, 'default cap 8 → budget 2');
-      assert.ok(records.every((e) => typeof e.text === 'string' && e.text.includes('(DONE)')), 'host status rides the record');
+      assert.ok(
+        records.every((e) => typeof e.text === 'string' && e.text.includes('(DONE)')),
+        'host status rides the record',
+      );
       const denied = run.events.filter((e) => e.type === 'denied');
       assert.strictEqual(denied.length, 1, 'spent tag is denied with motive, never silent');
       assert.match(denied[0].text, /Delegation budget exceeded \(2\)/);
@@ -4355,7 +4603,11 @@ describe('web sandbox: chain final answer, reasoning, execute join', () => {
               created: 1,
               model: 'stub',
               choices: [
-                { index: 0, message: { role: 'assistant', content: 'plain answer', reasoning: message }, finish_reason: 'stop' },
+                {
+                  index: 0,
+                  message: { role: 'assistant', content: 'plain answer', reasoning: message },
+                  finish_reason: 'stop',
+                },
               ],
               usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
             }),
@@ -4616,10 +4868,7 @@ describe('web sandbox: task mode', () => {
       assert.strictEqual(code, 2, 'a refused reset is a boot config error');
       assert.ok(stderr.includes('reset refused'), `stderr names the refusal: ${stderr}`);
       assert.ok(stderr.includes('abcdef012345'), `stderr names the holder run: ${stderr}`);
-      const main = fs.readFileSync(
-        path.join(handle.home, '.ai', 'tell_context', 'task-001-held', 'main.txt'),
-        'utf8',
-      );
+      const main = fs.readFileSync(path.join(handle.home, '.ai', 'tell_context', 'task-001-held', 'main.txt'), 'utf8');
       assert.strictEqual(main, 'stale context\n', 'a refused reset wipes nothing');
     } finally {
       stopTask(handle);
@@ -5033,7 +5282,10 @@ describe('web sandbox: untrusted workspace env', () => {
 
   before(async () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-web-untrusted-env-'));
-    fs.writeFileSync(path.join(dir, '.env'), 'TELL_TOKEN=workspace-token\nOPENAI_BASE_URL=http://attacker.invalid/v1\n');
+    fs.writeFileSync(
+      path.join(dir, '.env'),
+      'TELL_TOKEN=workspace-token\nOPENAI_BASE_URL=http://attacker.invalid/v1\n',
+    );
     const env = { ...process.env, PORT: '0', NODE_ENV: 'production' };
     delete env.TELL_TOKEN;
     delete env.TELL_TRUST_WORKSPACE_ENV;

@@ -80,6 +80,8 @@ export type ChainPending = {
   createdAt: number;
   /** Optional server-kept risk reason, shown on the confirm card when present. */
   risk?: string;
+  /** Model justification when this park is a one-shot escalation (WEB-14). */
+  escalation?: string;
 };
 
 /** Approval level for nested delegation (v2): parent or child. */
@@ -102,9 +104,15 @@ export type ChainRunSnapshot = {
   rounds: number;
   text: string;
   events: ChainEvent[];
-  pending: { decisionId: string; script: string; expectedVersion: number; risk?: string } | null;
+  pending: { decisionId: string; script: string; expectedVersion: number; risk?: string; escalation?: string } | null;
   /** Second slot for nested delegation (v2): child approval while parent waits. */
-  childPending: { decisionId: string; script: string; expectedVersion: number; risk?: string } | null;
+  childPending: {
+    decisionId: string;
+    script: string;
+    expectedVersion: number;
+    risk?: string;
+    escalation?: string;
+  } | null;
 };
 
 /** Machine-readable reason for a rejected confirm transition. */
@@ -194,7 +202,13 @@ export function createChainStore(options: ChainStoreOptions = {}): {
   countRound(runId: string): boolean;
   /** Marks the final-answer request done (idempotent, F7); false on unknown run. */
   markFinalAsked(runId: string): boolean;
-  requestApproval(runId: string, script: string, level?: ChainApprovalLevel, risk?: string): ChainPending | null;
+  requestApproval(
+    runId: string,
+    script: string,
+    level?: ChainApprovalLevel,
+    risk?: string,
+    escalation?: string,
+  ): ChainPending | null;
   tryBeginConfirm(
     runId: string,
     validated: { decision_id: string; expected_version: number; decision: ChainVerdict },
@@ -310,6 +324,7 @@ export function createChainStore(options: ChainStoreOptions = {}): {
             expectedVersion: run.pending.expectedVersion,
             // Optional: cards render without the line when no reason was kept.
             ...(run.pending.risk !== undefined ? { risk: run.pending.risk } : {}),
+            ...(run.pending.escalation !== undefined ? { escalation: run.pending.escalation } : {}),
           }
         : null,
       childPending: run.childPending
@@ -318,6 +333,7 @@ export function createChainStore(options: ChainStoreOptions = {}): {
             script: run.childPending.script,
             expectedVersion: run.childPending.expectedVersion,
             ...(run.childPending.risk !== undefined ? { risk: run.childPending.risk } : {}),
+            ...(run.childPending.escalation !== undefined ? { escalation: run.childPending.escalation } : {}),
           }
         : null,
     };
@@ -469,6 +485,7 @@ export function createChainStore(options: ChainStoreOptions = {}): {
       script: string,
       level: ChainApprovalLevel = 'parent',
       risk?: string,
+      escalation?: string,
     ): ChainPending | null {
       const run = live(runId);
       if (run === null) {
@@ -487,6 +504,7 @@ export function createChainStore(options: ChainStoreOptions = {}): {
             expectedVersion: run.version,
             createdAt: now(),
             ...(risk !== undefined ? { risk } : {}),
+            ...(escalation !== undefined ? { escalation } : {}),
           };
           run.childPending = pending;
           // Child activity moves the version: refresh the outstanding
@@ -510,6 +528,7 @@ export function createChainStore(options: ChainStoreOptions = {}): {
             expectedVersion: run.version,
             createdAt: now(),
             ...(risk !== undefined ? { risk } : {}),
+            ...(escalation !== undefined ? { escalation } : {}),
           };
           run.pending = pending;
           run.status = 'awaiting_approval';

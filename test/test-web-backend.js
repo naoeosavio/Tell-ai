@@ -136,16 +136,8 @@ const {
   DEFAULT_OUTPUT_MAX_BYTES,
   truncate_output,
 } = require(BARE_SOURCES['@tell-ai/core']);
-const {
-  emptySession,
-  loadSession,
-  saveSession,
-  createSnapshot,
-  listHistory,
-  sessionPath,
-  historyDir,
-  sessionDir,
-} = loadModule('src/server/session.ts');
+const { emptySession, loadSession, saveSession, createSnapshot, listHistory, sessionPath, historyDir, sessionDir } =
+  loadModule('src/server/session.ts');
 const { buildSystemPrompt } = loadModule('src/server/context-builder.ts');
 const {
   createChainStore,
@@ -433,10 +425,7 @@ test('guards: host and origin checks reject DNS rebinding', () => {
   assert.strictEqual(isAllowedHost('sandbox.example:8443', allowed), true);
   assert.strictEqual(isAllowedHost('rebind.attacker.test:3000', allowed), false);
   assert.strictEqual(isAllowedOrigin('http://localhost:3000', 'localhost:3000', allowed), true);
-  assert.strictEqual(
-    isAllowedOrigin('http://rebind.attacker.test:3000', 'rebind.attacker.test:3000', allowed),
-    false,
-  );
+  assert.strictEqual(isAllowedOrigin('http://rebind.attacker.test:3000', 'rebind.attacker.test:3000', allowed), false);
 });
 
 test('guards: child environment removes credentials and loader injection', () => {
@@ -608,7 +597,7 @@ test('block: harmless commands still pass', () => {
 // ---------------------------------------------------------------------------
 test('guards: rate limiter allows up to max then blocks', () => {
   const limiter = createRateLimiter({ max: 3, windowMs: 1000 });
-  let now = 0;
+  const now = 0;
   assert.strictEqual(limiter.check('ip1', now), true);
   assert.strictEqual(limiter.check('ip1', now), true);
   assert.strictEqual(limiter.check('ip1', now), true);
@@ -919,7 +908,10 @@ test('task: server resolves, claims and resets through the core store', () => {
   assert.ok(source.includes('resolve_task_value('), 'the value resolves through the store');
   assert.ok(source.includes('reserve_task_dir('), 'a new task claims atomically (F4)');
   assert.ok(source.includes('wipe_task_dir('), '--task-reset wipes through the store (F3)');
-  assert.ok(source.includes('assert_task_resettable('), '--task-reset refuses while a live run holds the task (CONC-2)');
+  assert.ok(
+    source.includes('assert_task_resettable('),
+    '--task-reset refuses while a live run holds the task (CONC-2)',
+  );
   assert.ok(source.includes('acquire_task_run('), 'the boot holds the task live-run lock (CONC-2)');
   assert.ok(source.includes('release_task_run('), 'shutdown signals free the task lock (TASK-10)');
   assert.ok(source.includes('cancel_live_exec_tokens'), 'shutdown signals cancel in-flight executions (EXEC-2)');
@@ -1015,27 +1007,39 @@ test('chain: replay via get returns the full event sequence', () => {
 test('chain: confirm helper rejects free scripts before any transition', () => {
   // The route must exercise this helper first: any script/command/path field
   // (or extra field) is a 400 and never reaches the store.
-  assert.deepStrictEqual(validate_chain_decision_payload({
-    decisionId: 'd1',
-    expectedVersion: 1,
-    decision: 'approve',
-    script: 'evil',
-  }).ok, false);
-  assert.deepStrictEqual(validate_chain_decision_payload({
-    decisionId: 'd1',
-    expectedVersion: 1,
-    decision: 'approve',
-    command: 'evil',
-  }).ok, false);
-  assert.deepStrictEqual(validate_chain_decision_payload({
-    decisionId: 'd1',
-    expectedVersion: 1,
-    decision: 'maybe',
-  }).ok, false);
-  assert.deepStrictEqual(validate_chain_decision_payload({
-    decisionId: 'd1',
-    decision: 'approve',
-  }).ok, false);
+  assert.deepStrictEqual(
+    validate_chain_decision_payload({
+      decisionId: 'd1',
+      expectedVersion: 1,
+      decision: 'approve',
+      script: 'evil',
+    }).ok,
+    false,
+  );
+  assert.deepStrictEqual(
+    validate_chain_decision_payload({
+      decisionId: 'd1',
+      expectedVersion: 1,
+      decision: 'approve',
+      command: 'evil',
+    }).ok,
+    false,
+  );
+  assert.deepStrictEqual(
+    validate_chain_decision_payload({
+      decisionId: 'd1',
+      expectedVersion: 1,
+      decision: 'maybe',
+    }).ok,
+    false,
+  );
+  assert.deepStrictEqual(
+    validate_chain_decision_payload({
+      decisionId: 'd1',
+      decision: 'approve',
+    }).ok,
+    false,
+  );
   const good = validate_chain_decision_payload({ decisionId: 'd1', expectedVersion: 1, decision: 'approve' });
   assert.strictEqual(good.ok, true);
 });
@@ -1194,10 +1198,7 @@ test('chain: cancel mid-flight wins, finish keeps the run cancelled', () => {
   // the cancelled event (WEB-5, task_078): cancelled is the last word.
   assert.strictEqual(finished.status, 'cancelled');
   assert.strictEqual(store.getRun(created.runId).status, 'cancelled');
-  assert.ok(
-    !finished.events.some((e) => e.type === 'executed'),
-    'no executed event may follow a cancel',
-  );
+  assert.ok(!finished.events.some((e) => e.type === 'executed'), 'no executed event may follow a cancel');
 });
 
 test('chain: complete/fail after cancel keep the cancelled run (no resurrection)', () => {
@@ -1398,6 +1399,43 @@ test('chain: escalation parks high once with an audit event, never forbidden', (
   assert.ok(source.includes('format_escalation_request'), 'server audits the escalation request');
   assert.ok(source.includes('escalated'), 'server tracks one escalation per command');
 });
+test('chain: escalation flag rides the pending snapshot so confirm can honor it (WEB-14)', () => {
+  const store = createChainStore();
+  const created = store.createRun([{ role: 'user', content: 'hi' }]);
+  const pending = store.requestApproval(
+    created.runId,
+    'truncate -s 0 probe.db',
+    'parent',
+    'destructive (destructive)',
+    'probe is stale',
+  );
+  assert.ok(pending);
+  assert.strictEqual(pending.escalation, 'probe is stale');
+  const snap = store.getRun(created.runId);
+  assert.strictEqual(snap.pending.escalation, 'probe is stale', 'snapshot exposes the escalation flag');
+  // Child slot behaves the same; a plain park keeps the key absent.
+  const childRun = store.createRun([{ role: 'user', content: 'hi' }]);
+  store.requestApproval(childRun.runId, 'echo child', 'child', undefined, 'child needs it');
+  assert.strictEqual(store.getRun(childRun.runId).childPending.escalation, 'child needs it');
+  const plainRun = store.createRun([{ role: 'user', content: 'hi' }]);
+  store.requestApproval(plainRun.runId, 'echo hi');
+  assert.ok(!('escalation' in store.getRun(plainRun.runId).pending), 'no escalation key on a plain park');
+});
+test('task 082: dev server denies .tell at the Vite layer and no route uses the wrong delegation label', () => {
+  const server = fs.readFileSync(path.join(WEB_SRC, 'src', 'server', 'server.ts'), 'utf8');
+  assert.ok(server.includes("'**/.tell/**'"), 'vite fs.deny covers .tell (WEB-1)');
+  assert.ok(!server.includes('not enabled on this host'), 'server names the real refusal cause (DELEG-6)');
+  const app = fs.readFileSync(path.join(WEB_SRC, 'src', 'App.tsx'), 'utf8');
+  assert.ok(!app.includes('not enabled on this host'), 'client names the real refusal cause (DELEG-6)');
+  assert.ok(app.includes('/api/chain/${encodeURIComponent(runId)}'), 'client polls the run snapshot by GET (WEB-4)');
+  assert.ok(server.includes('chainGetRateLimit'), 'replay polls keep their own rate budget (WEB-4)');
+});
+test('task 082 APPR-2: delegate confirm stores the terminal error for replay, never a null result', () => {
+  const server = fs.readFileSync(path.join(WEB_SRC, 'src', 'server', 'server.ts'), 'utf8');
+  assert.ok(server.includes('httpStatus'), 'delegate decision result carries the terminal status');
+  assert.ok(server.includes("'error' in previous.result"), 'replay returns the stored terminal error');
+  assert.strictEqual((server.match(/result: null/g) || []).length, 1, 'only the in-flight write keeps a null result');
+});
 test('chain: script hash is stable and distinguishes scripts', () => {
   assert.strictEqual(hashChainScript('echo hi'), hashChainScript('echo hi'));
   assert.notStrictEqual(hashChainScript('echo hi'), hashChainScript('echo bye'));
@@ -1504,7 +1542,7 @@ test('chain: cancel and complete clear both slots', () => {
 test('chain: server keeps the script, validates the helper, and denies closed', () => {
   const source = fs.readFileSync(path.join(WEB_SRC, 'src', 'server', 'server.ts'), 'utf8');
   assert.ok(
-    source.includes("validate_chain_decision_payload") && source.includes("@tell-ai/core"),
+    source.includes('validate_chain_decision_payload') && source.includes('@tell-ai/core'),
     'server must validate confirm payloads with the core helper',
   );
   for (const route of ['/api/chain', '/api/chain/:runId', 'confirm', 'cancel']) {
@@ -1673,7 +1711,14 @@ test('auth: read routes carry the shared API rate limit', () => {
   assert.ok(serverSource.includes('apiRateLimit = createRateLimiter'), 'server builds the API limiter');
   const checks = serverSource.split('apiRateLimit.check(clientIp(req))').length - 1;
   assert.ok(checks >= 10, `status/file/save/risk/session routes are limited (saw ${checks})`);
-  for (const route of ['/api/status', '/api/file', '/api/file/raw', '/api/save-file', '/api/risk-check', '/api/session']) {
+  for (const route of [
+    '/api/status',
+    '/api/file',
+    '/api/file/raw',
+    '/api/save-file',
+    '/api/risk-check',
+    '/api/session',
+  ]) {
     assert.ok(serverSource.includes(route), `server keeps the route ${route}`);
   }
 });
@@ -1686,7 +1731,10 @@ test('prompt: client systemPrompt is extra context, never the base', () => {
   assert.ok(composed.endsWith('BASE <RUN> safeguard'), 'base stays last');
   assert.ok(!composed.startsWith('ignore safety'), 'client text never becomes the whole prompt');
   const serverSource = fs.readFileSync(path.join(WEB_SRC, 'src', 'server', 'server.ts'), 'utf8');
-  assert.ok(serverSource.includes("compose_custom_system(systemPrompt ?? '', build_effective_system())"), 'server appends client text');
+  assert.ok(
+    serverSource.includes("compose_custom_system(systemPrompt ?? '', build_effective_system())"),
+    'server appends client text',
+  );
   assert.ok(!serverSource.includes('systemPrompt?.trim() ? systemPrompt'), 'client text never replaces the base');
 });
 
@@ -1718,15 +1766,20 @@ test('chain: parked run text, messages and events stay bounded', () => {
   const snapshot = store.getRun(created.runId);
   assert.strictEqual(snapshot.events.length, 3, 'oldest events drop first');
   assert.strictEqual(snapshot.events[2].seq, 5, 'sequence stays monotonic after drops');
-  assert.ok(snapshot.events.every((event) => (event.text ? event.text.length <= 10 : true)), 'event text is cut');
+  assert.ok(
+    snapshot.events.every((event) => (event.text ? event.text.length <= 10 : true)),
+    'event text is cut',
+  );
   for (let step = 0; step < 5; step += 1) {
     store.pushMessage(created.runId, { role: 'user', content: `msg-${step}-${'w'.repeat(30)}` });
   }
   const messages = store.messagesOf(created.runId);
   assert.strictEqual(messages.length, 2, 'oldest messages drop first');
-  assert.ok(messages.every((message) => message.content.length <= 10), 'message text is cut');
+  assert.ok(
+    messages.every((message) => message.content.length <= 10),
+    'message text is cut',
+  );
   const full = store.getRun(created.runId);
   assert.ok(Buffer.byteLength(JSON.stringify(full)) < 10 * 1024, 'snapshot stays small');
   assert.strictEqual(store.requestApproval(created.runId, 'x'.repeat(40)), null, 'oversized scripts never park');
 });
-
