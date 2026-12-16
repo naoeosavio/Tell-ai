@@ -180,8 +180,14 @@ interface ServerChainPending {
   escalation?: string;
 }
 
-/** Interval between snapshot polls while a server run advances in background. */
-const CHAIN_POLL_MS = 2_000;
+/**
+ * Long-poll hold per snapshot request while a server run advances (task_094).
+ * The server answers early on the next version bump; at the cap it answers
+ * with the unchanged snapshot and the loop simply asks again.
+ */
+const CHAIN_WAIT_SECONDS = 20;
+/** Pause before retrying a throttled snapshot request. */
+const CHAIN_WAIT_RETRY_MS = 2_000;
 
 export default function App({ onLogout }: { onLogout?: (() => void) | undefined }) {
   const {
@@ -790,23 +796,28 @@ export default function App({ onLogout }: { onLogout?: (() => void) | undefined 
     [appendAgentLine, setMessagesAndSync],
   );
 
-  // Polls one running server run until it parks or ends (WEB-4): a
+  // Long-polls one running server run until it parks or ends (WEB-4/094): a
   // background delegation parks the child after the POST already answered,
-  // so only the GET snapshot can surface that card. `applyChainSnapshot`
-  // dedupes events by seq, so replay is safe. A dropped generation stops.
+  // so only the GET snapshot can surface that card. The server holds each
+  // request until the next change, so the card lands the moment it parks.
+  // `applyChainSnapshot` dedupes events by seq, so replay is safe. A dropped
+  // generation stops.
   const pollServerChain = useCallback(
     async (runId: string): Promise<void> => {
       const generation = ++chainPollGenRef.current;
       for (;;) {
         if (chainPollGenRef.current !== generation) return;
-        await new Promise((resolve) => setTimeout(resolve, CHAIN_POLL_MS));
-        if (chainPollGenRef.current !== generation) return;
         let snapshot: ChainSnapshot;
         try {
-          const res = await apiFetch(`/api/chain/${encodeURIComponent(runId)}`);
-          if (res.status === 429) continue;
-          if (!res.ok) return;
-          snapshot = (await res.json()) as ChainSnapshot;
+          const res = await apiFetch(`/api/chain/${encodeURIComponent(runId)}?wait=${CHAIN_WAIT_SECONDS}`);
+          if (res.status === 429) {
+            await new Promise((resolve) => setTimeout(resolve, CHAIN_WAIT_RETRY_MS));
+            continue;
+          } else if (!res.ok) {
+            return;
+          } else {
+            snapshot = (await res.json()) as ChainSnapshot;
+          }
         } catch {
           return;
         }

@@ -536,9 +536,14 @@ the upgrade query string, so avoid exposing query strings in proxy logs.
   get the same deny. Legitimate files and the SPA index keep serving.
 - **A child approval waits in the run snapshot.** The snapshot field
   `childPending` shows the script, the risk reason, and the escalation
-  justification. The client polls `GET /api/chain/:runId` while the run
-  advances. The poll stops at a park or at a terminal status. One confirm
-  route answers the child card and the parent card.
+  justification. The client holds one `GET /api/chain/:runId` request
+  while the run advances. The server answers when the run changes. The
+  card shows at once. A request with no `wait` value gets the snapshot
+  at once. One confirm route answers the child card and the parent card.
+- **The model list shows the custom endpoint.** With `CUSTOM_BASE_URL`
+  and `CUSTOM_API_KEY` set, the list adds one entry per endpoint model.
+  Each entry selects `custom:<model>`. The same specs work in the CLI.
+  A down endpoint does not hide the built-in models.
 - **One approval authorizes an escalated script.** An escalation parks once,
   with or without `--require-approval`. Approve executes the server-kept
   script one time. Skip continues the run. A forbidden script never parks.

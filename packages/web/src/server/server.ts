@@ -68,6 +68,7 @@ import {
   create_ask_ai,
   extract_runs,
   get_model,
+  list_custom_models,
   MODELS,
   resolve_model_spec,
   strip_run_tags,
@@ -95,6 +96,7 @@ import {
   CHAIN_MAX_RUNS,
   CHAIN_MAX_TEXT_CHARS,
   CHAIN_TTL_MS,
+  CHAIN_WAIT_MAX_SECONDS,
   type ChainConfirmError,
   type ChainRunSnapshot,
   createChainStore,
@@ -1568,8 +1570,32 @@ app.post('/api/delegate/:decisionId/confirm', async (req, res) => {
   }
 });
 
+/**
+ * Custom-endpoint catalog for the model picker (task_094), fetched lazily
+ * on the first `/api/models` read and cached for the process lifetime (the
+ * config is fixed at boot). A down endpoint never hides the built-in
+ * aliases: the list retries on the next request instead.
+ */
+let custom_models_cache: Awaited<ReturnType<typeof list_custom_models>> | null = null;
+
+async function load_custom_models(): Promise<Awaited<ReturnType<typeof list_custom_models>>> {
+  if (custom_models_cache !== null) {
+    return custom_models_cache;
+  } else if (!SDK_CONFIG.urls.custom || !SDK_CONFIG.keys.custom) {
+    return [];
+  } else {
+    try {
+      custom_models_cache = await list_custom_models(SDK_CONFIG);
+      return custom_models_cache;
+    } catch {
+      // Endpoint unreachable or malformed — retry on the next request.
+      return [];
+    }
+  }
+}
+
 // API: List of supported models and aliases
-app.get('/api/models', (req, res) => {
+app.get('/api/models', async (req, res) => {
   if (!apiRateLimit.check(clientIp(req))) {
     return res.status(429).json({ error: 'Rate limit exceeded (120/min). Slow down.' });
   } else {
@@ -1590,6 +1616,18 @@ app.get('/api/models', (req, res) => {
       return { alias, spec, vendor: 'unknown', model: spec, thinking: 'none', fast: false };
     }
   });
+  // Custom endpoint catalog, same specs the CLI prints with `--models`
+  // (task_094): the picker selects `custom:<id>` and the server resolves it.
+  for (const entry of await load_custom_models()) {
+    formattedModels.push({
+      alias: `custom:${entry.id}`,
+      spec: `custom:${entry.id}`,
+      vendor: 'custom',
+      model: entry.id,
+      thinking: 'auto',
+      fast: false,
+    });
+  }
 
   // Check which API keys are active in the environment
   const keysStatus = {
@@ -2631,7 +2669,10 @@ app.post('/api/chain', async (req, res) => {
 });
 
 // API: Replay a chain run (event sequence for idempotent clients).
-app.get('/api/chain/:runId', (req, res) => {
+// `?wait=<seconds>` long-polls (task_094): a running run with no pending
+// holds the answer until the next version bump or the clamp, so a parked
+// child surfaces the moment it parks instead of at the next client poll.
+app.get('/api/chain/:runId', async (req, res) => {
   if (!chainGetRateLimit.check(clientIp(req))) {
     return res.status(429).json({ error: 'Rate limit exceeded (60/min). Slow down.' });
   }
@@ -2641,7 +2682,24 @@ app.get('/api/chain/:runId', (req, res) => {
     // restart drops every run, and nothing resumes blindly.
     return res.status(404).json({ error: 'Unknown or expired chain run' });
   } else {
-    return res.json(snapshot);
+    const wait_seconds = Number(req.query['wait']);
+    const wait_ms =
+      Number.isFinite(wait_seconds) && wait_seconds > 0 ? Math.min(wait_seconds, CHAIN_WAIT_MAX_SECONDS) * 1000 : 0;
+    if (wait_ms > 0 && snapshot.status === 'running' && snapshot.pending === null && snapshot.childPending === null) {
+      // shortcut: a client that leaves mid-wait keeps its store waiter
+      // until the next stamp or the timeout; nothing else needs the entry.
+      const waited = await chainStore.waitForChange(snapshot.runId, snapshot.version, wait_ms);
+      if (res.writableEnded || res.destroyed) {
+        // The client left during the wait — there is nobody to answer.
+        return;
+      } else if (waited === null) {
+        return res.status(404).json({ error: 'Unknown or expired chain run' });
+      } else {
+        return res.json(waited);
+      }
+    } else {
+      return res.json(snapshot);
+    }
   }
 });
 

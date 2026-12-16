@@ -1428,6 +1428,10 @@ test('task 082: dev server denies .tell at the Vite layer and no route uses the 
   const app = fs.readFileSync(path.join(WEB_SRC, 'src', 'App.tsx'), 'utf8');
   assert.ok(!app.includes('not enabled on this host'), 'client names the real refusal cause (DELEG-6)');
   assert.ok(app.includes('/api/chain/${encodeURIComponent(runId)}'), 'client polls the run snapshot by GET (WEB-4)');
+  assert.ok(app.includes('?wait=${CHAIN_WAIT_SECONDS}'), 'client long-polls the snapshot (task_094)');
+  assert.ok(server.includes('waitForChange'), 'server holds the GET until the next change (task_094)');
+  assert.ok(server.includes('load_custom_models'), 'server lists the custom catalog in /api/models (task_094)');
+  assert.ok(server.includes('list_custom_models'), 'server reuses the SDK catalog reader (task_094)');
   assert.ok(server.includes('chainGetRateLimit'), 'replay polls keep their own rate budget (WEB-4)');
 });
 test('task 082 APPR-2: delegate confirm stores the terminal error for replay, never a null result', () => {
@@ -1537,6 +1541,39 @@ test('chain: cancel and complete clear both slots', () => {
   const completed = second.completeRun(run.runId, 'done');
   assert.strictEqual(completed.pending, null);
   assert.strictEqual(completed.childPending, null);
+});
+
+test('chain: waitForChange wakes on the next stamp with the fresh snapshot (task_094)', async () => {
+  const store = createChainStore();
+  const created = store.createRun([{ role: 'user', content: 'hi' }]);
+  const waiting = store.waitForChange(created.runId, created.version, 5000);
+  store.appendEvent(created.runId, { type: 'message', text: 'next' });
+  const woken = await waiting;
+  assert.strictEqual(woken.version, created.version + 1);
+  assert.strictEqual(woken.events.length, 1);
+  assert.strictEqual(woken.events[0].text, 'next');
+});
+
+test('chain: waitForChange times out with the unchanged snapshot (task_094)', async () => {
+  const store = createChainStore();
+  const created = store.createRun([{ role: 'user', content: 'hi' }]);
+  const started = Date.now();
+  const timed_out = await store.waitForChange(created.runId, created.version, 30);
+  assert.ok(Date.now() - started >= 20, 'the wait held for the timeout');
+  assert.strictEqual(timed_out.version, created.version);
+  assert.strictEqual(timed_out.status, 'running');
+});
+
+test('chain: waitForChange answers immediately on version drift, terminal, and unknown runs (task_094)', async () => {
+  const store = createChainStore();
+  const created = store.createRun([{ role: 'user', content: 'hi' }]);
+  const drifted = await store.waitForChange(created.runId, created.version + 9, 5000);
+  assert.strictEqual(drifted.version, created.version);
+  store.completeRun(created.runId, 'done');
+  const terminal = await store.waitForChange(created.runId, store.getRun(created.runId).version, 5000);
+  assert.strictEqual(terminal.status, 'completed');
+  assert.strictEqual(await store.waitForChange('00000000-0000-0000-0000-000000000000', 0, 5000), null);
+  assert.strictEqual(await store.waitForChange('not-a-run', 0, 5000), null);
 });
 
 test('chain: server keeps the script, validates the helper, and denies closed', () => {

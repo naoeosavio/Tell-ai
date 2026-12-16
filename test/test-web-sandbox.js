@@ -4173,6 +4173,67 @@ describe('web sandbox: delegation (sub-tell)', () => {
     });
   });
 
+  describe('task 094: long-poll GET wakes the moment the child parks (stub model)', () => {
+    let stub;
+    let handle;
+    let base;
+
+    before(async () => {
+      stub = await startDelegateStub((content) => {
+        if (content === 'please build alpha') return '<SUBTASK>make alpha file</SUBTASK>';
+        if (content.includes('Task result (')) return 'Build done.';
+        if (content.includes('Executed command:')) return 'Child built.';
+        if (content.includes('make alpha file')) return '<RUN>echo alpha > alpha.txt</RUN>';
+        return 'Final answer.';
+      });
+      handle = bootDelegate(['-m', 'q', '-t', '%longpoll', '--prompt', 'long poll wake'], {
+        LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1`,
+      });
+      base = await handle.basePromise;
+    });
+
+    after(async () => {
+      await shutdown(handle);
+      stub.server.closeAllConnections?.();
+      stub.server.close();
+    });
+
+    it('returns the childPending snapshot from one held GET, then confirms it', async () => {
+      const created = await (
+        await postJson(base, '/api/chain', { messages: [{ role: 'user', content: 'please build alpha' }] })
+      ).json();
+      let parked = created.childPending !== null ? created : null;
+      if (parked === null) {
+        // One held request: the server answers when the child parks, with
+        // no client-side polling loop in between.
+        const res = await fetch(`${base}/api/chain/${created.runId}?wait=20`);
+        assert.strictEqual(res.status, 200);
+        parked = await res.json();
+      }
+      assert.strictEqual(parked.status, 'awaiting_approval');
+      assert.match(parked.childPending.script, /alpha\.txt/);
+      // A wait on an already-parked run answers immediately (no hold).
+      const started = Date.now();
+      const again = await (await fetch(`${base}/api/chain/${created.runId}?wait=10`)).json();
+      assert.ok(Date.now() - started < 5000, 'parked snapshots are never held');
+      assert.strictEqual(again.childPending.decisionId, parked.childPending.decisionId);
+      const confirm = await postJson(base, `/api/chain/${created.runId}/confirm`, {
+        decisionId: parked.childPending.decisionId,
+        expectedVersion: parked.childPending.expectedVersion,
+        decision: 'approve',
+      });
+      assert.strictEqual(confirm.status, 200);
+      await confirm.json().catch(() => ({}));
+      for (let i = 0; i < 30; i += 1) {
+        const snap = await (await fetch(`${base}/api/chain/${created.runId}?wait=20`)).json();
+        if (snap.status === 'completed') break;
+        assert.ok(i < 29, `run must complete, last status=${snap.status}`);
+        await sleep(500);
+      }
+      assert.ok(fs.existsSync(path.join(handle.dir, 'alpha.txt')), 'approved child script executed');
+    });
+  });
+
   describe('APPR-1: two chain runs park child approvals under namespaced keys (stub model)', () => {
     let stub;
     let handle;
@@ -5372,6 +5433,11 @@ describe('web sandbox: custom endpoint', () => {
       });
       req.on('end', () => {
         seen.push({ url: req.url, auth: req.headers.authorization, tenant: req.headers['x-tenant'] });
+        if (req.url === '/v1/models') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ data: [{ id: 'test-model-a' }, { id: 'test-model-b' }] }));
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -5419,6 +5485,55 @@ describe('web sandbox: custom endpoint', () => {
     assert.strictEqual(res.status, 200);
     const body = await res.json();
     assert.strictEqual(body.keysStatus.custom, true);
+  });
+
+  it('task 094: /api/models lists the endpoint catalog as selectable custom specs', async () => {
+    const res = await fetch(`${base}/api/models`);
+    assert.strictEqual(res.status, 200);
+    const body = await res.json();
+    for (const id of ['test-model-a', 'test-model-b']) {
+      const entry = body.models.find((m) => m.alias === `custom:${id}`);
+      assert.ok(entry, `custom:${id} is listed`);
+      assert.strictEqual(entry.spec, `custom:${id}`);
+      assert.strictEqual(entry.vendor, 'custom');
+      assert.strictEqual(entry.model, id);
+    }
+    assert.ok(
+      body.models.some((m) => m.alias === 'g'),
+      'built-in aliases stay listed',
+    );
+    const models_fetch = seen.find((entry) => entry.url === '/v1/models');
+    assert.ok(models_fetch, 'the catalog fetch hit GET /v1/models');
+    assert.strictEqual(models_fetch.auth, 'Bearer custom-web-key');
+    assert.strictEqual(models_fetch.tenant, 'acme');
+  });
+
+  it('task 094: a down custom endpoint never hides the built-in aliases', async () => {
+    const env = {
+      ...process.env,
+      PORT: '0',
+      NODE_ENV: 'production',
+      CUSTOM_BASE_URL: 'http://127.0.0.1:1/v1',
+      CUSTOM_API_KEY: 'custom-web-key',
+    };
+    delete env.TELL_TOKEN;
+    const broken = spawn(process.execPath, [DIST_SERVER, '--cwd', dir, '-m', 'custom'], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      const broken_base = await waitForServer(broken);
+      const res = await fetch(`${broken_base}/api/models`);
+      assert.strictEqual(res.status, 200);
+      const body = await res.json();
+      assert.ok(
+        body.models.some((m) => m.alias === 'g'),
+        'built-ins list despite the dead endpoint',
+      );
+      assert.ok(!body.models.some((m) => m.vendor === 'custom'), 'no custom entries from a dead endpoint');
+    } finally {
+      if (!broken.killed) broken.kill('SIGTERM');
+    }
   });
 
   it('/api/tell uses CUSTOM_MODEL, the bearer key and CUSTOM_HEADERS', async () => {

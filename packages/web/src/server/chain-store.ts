@@ -40,6 +40,9 @@ export const CHAIN_MAX_MESSAGES = 256;
 /** Max stored chars per run text, message or event field (same as the core context cap). */
 export const CHAIN_MAX_TEXT_CHARS = 64 * 1024;
 
+/** Longest a replay GET may hold for the next change (`?wait=`, task_094). */
+export const CHAIN_WAIT_MAX_SECONDS = 25;
+
 /** Run ids are server-generated UUIDs, never client-supplied paths. */
 export const CHAIN_RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -194,6 +197,12 @@ export function hashChainScript(script: string): string {
 export function createChainStore(options: ChainStoreOptions = {}): {
   createRun(messages: ChainMessage[]): ChainRunSnapshot;
   getRun(runId: string): ChainRunSnapshot | null;
+  /**
+   * Long-poll one run (task_094): resolves with the fresh snapshot at the
+   * next version bump, at terminal status, or when the timeout passes —
+   * whichever comes first. `null` only for an unknown/expired run.
+   */
+  waitForChange(runId: string, sinceVersion: number, timeoutMs: number): Promise<ChainRunSnapshot | null>;
   /** Internal turn context for the server loop (snapshots stay replay-only). */
   messagesOf(runId: string): Array<{ role: 'user' | 'assistant'; content: string }>;
   appendEvent(runId: string, event: Omit<ChainEvent, 'seq' | 'at'>): ChainEvent | null;
@@ -236,6 +245,23 @@ export function createChainStore(options: ChainStoreOptions = {}): {
   const maxMessages = options.maxMessages ?? CHAIN_MAX_MESSAGES;
   const maxTextChars = options.maxTextChars ?? CHAIN_MAX_TEXT_CHARS;
   const runs = new Map<string, ChainRun>();
+  /** Long-poll waiters per run (task_094); signalled on every stamp. */
+  const change_waiters = new Map<string, Set<() => void>>();
+
+  /**
+   * Wakes every long-poll waiter of one run (called from `stamp`).
+   *
+   * @param runId - Run whose version just moved.
+   */
+  function notify_change_waiters(runId: string): void {
+    const waiters = change_waiters.get(runId);
+    if (waiters === undefined) {
+      // Nobody is holding this run — nothing to wake.
+    } else {
+      change_waiters.delete(runId);
+      for (const signal of [...waiters]) signal();
+    }
+  }
 
   /**
    * Cuts one stored text field to its budget (fail-closed memory bound).
@@ -303,6 +329,7 @@ export function createChainStore(options: ChainStoreOptions = {}): {
     for (const [runId, run] of runs) {
       if (isExpired(run, at)) {
         runs.delete(runId);
+        notify_change_waiters(runId);
         reaped += 1;
       }
     }
@@ -348,6 +375,7 @@ export function createChainStore(options: ChainStoreOptions = {}): {
         return null;
       } else if (isExpired(run, now())) {
         runs.delete(runId);
+        notify_change_waiters(runId);
         return null;
       } else {
         return run;
@@ -370,6 +398,7 @@ export function createChainStore(options: ChainStoreOptions = {}): {
     run.events.push(stamped);
     run.version += 1;
     run.updatedAt = now();
+    notify_change_waiters(run.runId);
     return { ...stamped };
   }
 
@@ -408,6 +437,50 @@ export function createChainStore(options: ChainStoreOptions = {}): {
         return null;
       } else {
         return takeSnapshot(run);
+      }
+    },
+
+    async waitForChange(runId: string, sinceVersion: number, timeoutMs: number): Promise<ChainRunSnapshot | null> {
+      const run = live(runId);
+      if (run === null) {
+        return null;
+      } else if (
+        timeoutMs <= 0 ||
+        run.version !== sinceVersion ||
+        run.status === 'completed' ||
+        run.status === 'failed' ||
+        run.status === 'cancelled'
+      ) {
+        return takeSnapshot(run);
+      } else {
+        // Park until the next stamp (or the timeout). The snapshot is taken
+        // after the await, so it always reflects the finished mutation.
+        await new Promise<void>((resolve) => {
+          const waiters = change_waiters.get(runId) ?? new Set<() => void>();
+          function unregister(): void {
+            waiters.delete(done);
+            if (waiters.size === 0) {
+              change_waiters.delete(runId);
+            } else {
+              // Other waiters of this run are still parked.
+            }
+          }
+          function done(): void {
+            unregister();
+            resolve();
+          }
+          // No unref: a pending wait is a real operation and must hold the
+          // loop until it resolves (bounded by the caller's timeout).
+          setTimeout(done, timeoutMs);
+          waiters.add(done);
+          change_waiters.set(runId, waiters);
+        });
+        const fresh = live(runId);
+        if (fresh === null) {
+          return null;
+        } else {
+          return takeSnapshot(fresh);
+        }
       }
     },
 
