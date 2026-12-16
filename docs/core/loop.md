@@ -19,6 +19,10 @@ const result = await runtime.run('fix the failing test');
 * Feedback between rounds is built by `format_command_feedback` (see [loop-feedback.md](loop-feedback.md)): `Executed command:` header (or the `Command failed` variant with the `FAILED` self-healing preamble) plus the continuation instruction. History itself travels through the storage port, so only the new feedback becomes the next message. Raw output never reaches here — the redaction boundary already ran.
 * Executor failures self-heal through the `FAILED` feedback variant. No `PolicyDecision` is fabricated: without an explicit approval the single-turn wiring already fails closed (`awaiting_approval`) and the loop stops on that status.
 * Timeline merge: round timelines append; only round one keeps its `User:` line.
+* Model failure: the loop catches a throwing turn. The loop adds a `Model error:` line to the timeline. The loop returns status `failed`. The text, the timeline and the commands stay complete. A host prints the partial text. The loop does not retry. A host may add a retry policy later.
+* Empty answer: an empty answer with no commands and no delegations returns status `failed`. The timeline gets a `Model error: empty response` line. An empty answer after commands or delegations returns `completed`. The host final-answer rule then runs. See `needs_final_answer`.
+* Final-answer budget: the cap counts loop turns only. Loop turns include command turns, delegation turns and the loop delegation-refused final turn. The host final-answer ask is one extra turn past the cap. The CLI host and the Web host use this same rule. The host spends at most one extra turn.
+* Child failure: a `failed` child result maps to a `BLOCKED` delegation outcome. The runner reads the `Model error:` timeline line. The runner redacts the reason. The parent run continues.
 
 ## `create_core_runtime` (`src/runtime.ts`)
 

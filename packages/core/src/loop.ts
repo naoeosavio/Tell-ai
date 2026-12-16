@@ -56,6 +56,12 @@ export type FinalAnswerInput = {
  * end with nothing on screen otherwise. Delegations count like commands —
  * a tag-only parent answer strips to empty text with no commands.
  *
+ * Budget semantics (LOOP-2, one rule in both hosts): this host-side final
+ * ask is the documented `max_rounds + 1` turn — the cap bounds the command
+ * loop, and exactly one extra plain-text ask may follow it when this rule
+ * fires. Turns the loop itself spends (command, delegation and its own
+ * delegation-refused final ask) are always charged inside the cap.
+ *
  * @param input - What ran so far and the current visible text.
  * @returns True when the final-answer request is required.
  */
@@ -217,6 +223,15 @@ export function merge_tell_results(aggregated: TellResult, next: TellResult): Te
  * cancel that fires mid-turn still aborts before the command runs (the
  * runner owns the executor boundary, the loop owns the turn boundary).
  *
+ * A throwing turn (model/provider failure) never escapes: the loop records
+ * a `Model error:` timeline line and returns `failed` with the text,
+ * timeline and commands accumulated so far (LOOP-4 — the partial answer
+ * survives; retry policy belongs to a future task). An empty/think-only
+ * answer with no commands or delegations behind it is likewise `failed`
+ * (STR-6), never a silent `completed`; with work behind it the empty text
+ * stays `completed` so the host final-answer ask (`needs_final_answer`)
+ * can fetch the visible answer.
+ *
  * @param message - Initial user message.
  * @param options - Injected single-turn runner plus the round caps.
  * @returns The aggregated `TellResult` (contract type reused from the SDK).
@@ -252,10 +267,16 @@ export async function run_primitive_loop(message: string, options: CoreLoopOptio
     } else {
       // Still live — run the next single turn below.
     }
-    const round_result = await single_turn.run(
-      current_message,
-      token !== undefined ? { cancellation: token } : undefined,
-    );
+    let round_result: TellResult;
+    try {
+      round_result = await single_turn.run(current_message, token !== undefined ? { cancellation: token } : undefined);
+    } catch (error) {
+      // LOOP-4: a model failure mid-chain must not discard the rounds
+      // already accumulated — record it and fail with the partial answer.
+      const message_text = error instanceof Error ? error.message : String(error);
+      timeline.push(`Model error: ${message_text}`);
+      return { status: 'failed', text, timeline, commands };
+    }
     merge_timeline(timeline, round_result.timeline, first_round);
     first_round = false;
     text = round_result.text;
@@ -314,7 +335,14 @@ export async function run_primitive_loop(message: string, options: CoreLoopOptio
 
     const last = round_result.commands[round_result.commands.length - 1];
     if (last === undefined) {
-      return { status: 'completed', text, timeline, commands };
+      if (text === '' && commands.length === 0 && delegations_used === 0) {
+        // STR-6: nothing ran and nothing was said — fail explicitly
+        // instead of completing with an empty answer.
+        timeline.push('Model error: empty response (no visible answer).');
+        return { status: 'failed', text, timeline, commands };
+      } else {
+        return { status: 'completed', text, timeline, commands };
+      }
     } else if (last.status === 'executed' || last.status === 'failed') {
       if (rounds_used >= max_rounds) {
         timeline.push(chain_limit_notice(max_rounds));

@@ -84,7 +84,12 @@ function script_model(answers) {
     async ask(message) {
       calls += 1;
       prompts.push(message);
-      return answers[Math.min(calls - 1, answers.length - 1)];
+      const answer = answers[Math.min(calls - 1, answers.length - 1)];
+      if (answer instanceof Error) {
+        throw answer;
+      } else {
+        return answer;
+      }
     },
   };
 }
@@ -148,15 +153,15 @@ describe('core primitive loop', () => {
       `delivered output ${result.commands[0].output.length} bytes exceeds the cap`,
     );
     assert.ok(result.commands[0].output.includes(core.OUTPUT_TRUNCATE_MARKER_PREFIX), 'truncation is traced');
-    assert.ok(result.timeline.some((line) => line.includes(core.OUTPUT_TRUNCATE_MARKER_PREFIX)), 'timeline traces it');
+    assert.ok(
+      result.timeline.some((line) => line.includes(core.OUTPUT_TRUNCATE_MARKER_PREFIX)),
+      'timeline traces it',
+    );
     // The executor port still receives the internal buffer cap, not the delivered cap.
     assert.strictEqual(executor.seen()[0].max_output_bytes, 7777);
     // The next prompt (feedback round) carries only the capped output.
     assert.ok(model.prompts()[1].length < 4096, `feedback prompt grew to ${model.prompts()[1].length}`);
-    assert.ok(
-      !model.prompts()[1].includes('x'.repeat(4096)),
-      'prompt must not carry the uncapped command output',
-    );
+    assert.ok(!model.prompts()[1].includes('x'.repeat(4096)), 'prompt must not carry the uncapped command output');
   });
 
   it('task 076 CTX-1: the delivered cap defaults to the core owner value', async () => {
@@ -321,7 +326,12 @@ describe('core primitive loop', () => {
     assert.strictEqual(cancelled.commands.length, 0);
 
     let live = false;
-    const token = { get cancelled() { return live; }, on_cancel: () => () => {} };
+    const token = {
+      get cancelled() {
+        return live;
+      },
+      on_cancel: () => () => {},
+    };
     const model = script_model(['run it\n<RUN>\necho one\n</RUN>', 'again\n<RUN>\necho two\n</RUN>']);
     const runtime = core.create_core_runtime({
       config: core_config(),
@@ -343,7 +353,12 @@ describe('core primitive loop', () => {
     // The token fires while the model is still answering: the loop forwards
     // it to the single turn, so the executor is never reached (fail-closed).
     let live = false;
-    const token = { get cancelled() { return live; }, on_cancel: () => () => {} };
+    const token = {
+      get cancelled() {
+        return live;
+      },
+      on_cancel: () => () => {},
+    };
     let executor_calls = 0;
     const model = {
       calls: () => 1,
@@ -368,11 +383,7 @@ describe('core primitive loop', () => {
   });
 
   it('self-heals on non-zero exit with FAILED feedback', async () => {
-    const model = script_model([
-      'try\n<RUN>\nrun-first\n</RUN>',
-      'fix\n<RUN>\nrun-second\n</RUN>',
-      'all good.',
-    ]);
+    const model = script_model(['try\n<RUN>\nrun-first\n</RUN>', 'fix\n<RUN>\nrun-second\n</RUN>', 'all good.']);
     const executor = sequence_executor([
       { stdout: '', stderr: 'boom', exit_code: 1 },
       { stdout: 'fixed', stderr: '', exit_code: 0 },
@@ -438,6 +449,37 @@ describe('core primitive loop', () => {
     assert.ok(!single_result.timeline.some((line) => line.includes('Chain limit reached')));
   });
 
+  it('preserves the accumulated answer when the model throws on a later round (LOOP-4)', async () => {
+    const model = script_model(['Checking now.\n<RUN>\necho hi\n</RUN>', new Error('provider down')]);
+    const executor = sequence_executor([{ stdout: 'hi', stderr: '', exit_code: 0 }]);
+    const runtime = core.create_core_runtime({
+      config: core_config(),
+      model,
+      executor: (options) => executor.run(options),
+      approval: async () => 'approved',
+    });
+    const result = await runtime.run('hi');
+    assert.strictEqual(result.status, 'failed');
+    assert.strictEqual(result.text, 'Checking now.');
+    assert.strictEqual(result.commands.length, 1);
+    assert.strictEqual(result.commands[0].status, 'executed');
+    assert.ok(
+      result.timeline.some((line) => line.includes('Model error') && line.includes('provider down')),
+      'the failure is recorded in the timeline',
+    );
+  });
+
+  it('fails a run whose only answer is empty instead of completing silently (STR-6)', async () => {
+    const runtime = core.create_core_runtime({
+      config: core_config(),
+      model: script_model(['']),
+    });
+    const result = await runtime.run('hi');
+    assert.strictEqual(result.status, 'failed');
+    assert.strictEqual(result.text, '');
+    assert.ok(result.timeline.some((line) => line.includes('empty response')));
+  });
+
   it('emits request/start/output callbacks in order per round', async () => {
     const events = [];
     const runtime = core.create_core_runtime({
@@ -446,10 +488,18 @@ describe('core primitive loop', () => {
       executor: async () => ({ stdout: 'one', stderr: '', exit_code: 0 }),
       approval: async () => 'approved',
       callbacks: {
-        onCommandRequest: () => { events.push('request'); },
-        onCommandStart: () => { events.push('start'); },
-        onCommandOutput: () => { events.push('output'); },
-        onText: () => { events.push('text'); },
+        onCommandRequest: () => {
+          events.push('request');
+        },
+        onCommandStart: () => {
+          events.push('start');
+        },
+        onCommandOutput: () => {
+          events.push('output');
+        },
+        onText: () => {
+          events.push('text');
+        },
       },
     });
     await runtime.run('hi');

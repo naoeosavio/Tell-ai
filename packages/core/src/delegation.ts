@@ -954,20 +954,12 @@ export function create_delegation_runner(options: DelegationRunnerOptions): Dele
     // A pre-cancelled (or mid-flight aborted) token stops the child at round
     // boundaries — the model call itself carries no abort signal by design.
     const child_message = build_child_message(objective, context);
-    let result: Awaited<ReturnType<typeof runtime.run>>;
-    try {
-      result = await runtime.run(
-        child_message,
-        options.cancellation !== undefined ? { cancellation: options.cancellation } : undefined,
-      );
-    } catch (error: unknown) {
-      // Child model failure (DELEG-1): the runner resolves a BLOCKED outcome
-      // instead of crashing the parent run. The error crosses the same
-      // redaction + cap boundary as any child text.
-      const reason = redact(error instanceof Error ? error.message : String(error)).slice(
-        0,
-        DELEGATION_SUMMARY_MAX_CHARS,
-      );
+    // Child model failure (DELEG-1): one BLOCKED outcome for both shapes —
+    // a throw escaping the run, and a `failed` result whose timeline carries
+    // the loop's `Model error:` line (LOOP-4 catch). The reason crosses the
+    // same redaction + cap boundary as any child text before it is recorded.
+    function blocked_outcome(reason_text: string): DelegationOutcome {
+      const reason = redact(reason_text).slice(0, DELEGATION_SUMMARY_MAX_CHARS);
       const summary = `Child model failed: ${reason}`;
       const stats_line = 'no commands';
       const facts: DelegationFacts = {
@@ -994,7 +986,25 @@ export function create_delegation_runner(options: DelegationRunnerOptions): Dele
         text: '',
       };
       seen.set(dedup_key, outcome);
-      return { outcome };
+      return outcome;
+    }
+    let result: Awaited<ReturnType<typeof runtime.run>>;
+    try {
+      result = await runtime.run(
+        child_message,
+        options.cancellation !== undefined ? { cancellation: options.cancellation } : undefined,
+      );
+    } catch (error: unknown) {
+      return {
+        outcome: blocked_outcome(error instanceof Error ? error.message : String(error)),
+      };
+    }
+    if (result.status === 'failed') {
+      const failure_line = result.timeline.find((line) => line.startsWith('Model error: '));
+      const reason = failure_line !== undefined ? failure_line.slice('Model error: '.length) : 'empty child run';
+      return { outcome: blocked_outcome(reason) };
+    } else {
+      // Live child result — summarize and record it below.
     }
     // One summarize attempt when the redacted result misses the target; the
     // target is a goal (summary < target wins, else the original climbs).
