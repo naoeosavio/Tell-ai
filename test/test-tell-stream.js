@@ -41,9 +41,10 @@ function sanitizedFakeEnv(home, overrides) {
   for (const key of tellLimitKeys) {
     delete env[key];
   }
-  return { ...env, HOME: home, ...(overrides || {}) };
+  // `--quiet` erase needs a non-dumb TERM (TERM=dumb disables the erase
+  // path): pin a capable terminal for every sandbox run.
+  return { ...env, HOME: home, TERM: 'xterm-256color', ...(overrides || {}) };
 }
-
 
 const tell_source = ts.transpileModule(
   fs.readFileSync(path.join(__dirname, '..', 'packages', 'cli', 'src', 'Tell.ts'), 'utf8'),
@@ -177,7 +178,7 @@ async function run_tell(args, response, opts = {}) {
     env: sanitizedFakeEnv(home),
     stdin: fake_stdin(opts.stdin || '', opts),
     stdout: { isTTY: Boolean(opts.stdoutTty), write: write_stdout },
-    stderr: { isTTY: false, write: write_stderr, columns: opts.columns ?? 80 },
+    stderr: { isTTY: Boolean(opts.stderrTty), write: write_stderr, columns: opts.columns ?? 80 },
     cwd: () => work,
     platform: process.platform,
     exitCode: undefined,
@@ -258,17 +259,26 @@ async function run_tell(args, response, opts = {}) {
           ask: async (message, options = {}) => {
             tell_messages.push(message);
             tell_calls.push({ message, options });
-            return responses.length > 1 ? responses.shift() : responses[0];
+            const next = responses.length > 1 ? responses.shift() : responses[0];
+            if (next instanceof Error) {
+              throw next;
+            } else {
+              return next;
+            }
           },
           ask_stream: (message, options = {}) => {
             tell_messages.push(message);
             tell_calls.push({ message, options });
             stream_calls.push({ message, options });
             const scripted = opts.streamEvents?.[stream_calls.length - 1];
-            const events =
-              scripted ?? chunk_text(responses.length > 1 ? responses.shift() : responses[0]);
+            const chosen = scripted ?? (responses.length > 1 ? responses.shift() : responses[0]);
             return (async function* () {
-              for (const event of events) yield event;
+              if (chosen instanceof Error) {
+                throw chosen;
+              } else {
+                const events = Array.isArray(chosen) ? chosen : chunk_text(chosen);
+                for (const event of events) yield event;
+              }
             })();
           },
         }),
@@ -346,11 +356,7 @@ async function test_stream_prints_text_to_stdout_once() {
 async function test_stream_think_prints_reasoning_to_stderr() {
   const result = await run_tell(['d', '--stream', '--think', 'hello'], 'ignored', {
     streamEvents: [
-      [
-        { type: 'reasoning', text: 'because reasons' },
-        { type: 'reasoning_end' },
-        { type: 'text', text: 'Hello' },
-      ],
+      [{ type: 'reasoning', text: 'because reasons' }, { type: 'reasoning_end' }, { type: 'text', text: 'Hello' }],
     ],
   });
   assert.strictEqual(result.stdout, 'Hello\n');
@@ -387,11 +393,7 @@ async function test_stream_keeps_full_response_in_log_and_context() {
     const result = await run_tell(['d', '--stream', '-c', 'hello'], 'ignored', {
       dir,
       streamEvents: [
-        [
-          { type: 'reasoning', text: 'deep thought' },
-          { type: 'reasoning_end' },
-          { type: 'text', text: 'the answer' },
-        ],
+        [{ type: 'reasoning', text: 'deep thought' }, { type: 'reasoning_end' }, { type: 'text', text: 'the answer' }],
       ],
     });
     const log_text = latest_log(result.home);
@@ -429,10 +431,7 @@ async function test_stream_chain_streams_each_round() {
 
 async function test_stream_commands_still_detected_and_run() {
   const result = await run_tell(['d', '--stream', '-y', 'run it'], 'ignored', {
-    streamEvents: [
-      [{ type: 'text', text: run_block('echo hi') }],
-      [{ type: 'text', text: 'Done.' }],
-    ],
+    streamEvents: [[{ type: 'text', text: run_block('echo hi') }], [{ type: 'text', text: 'Done.' }]],
     execStdout: 'HIDDEN_OUT\n',
   });
   assert.deepStrictEqual(result.execCalls, ['echo hi']);
@@ -445,10 +444,11 @@ async function test_stream_commands_still_detected_and_run() {
 }
 
 async function test_stream_chain_routes_narration_to_stderr() {
-  const result = await run_tell(['d', '--stream', '--chain', '-y', 'run it'], [
-    'Checking the tree.\n<RUN>echo hi</RUN>',
-    'All good.',
-  ], { execStdout: 'HIDDEN_OUT\n' });
+  const result = await run_tell(
+    ['d', '--stream', '--chain', '-y', 'run it'],
+    ['Checking the tree.\n<RUN>echo hi</RUN>', 'All good.'],
+    { execStdout: 'HIDDEN_OUT\n' },
+  );
   // Redirected stdout: narration streams on stderr, stdout keeps the answer.
   assert_includes(result.stderr, 'Checking the tree.');
   assert_not_includes(result.stdout, 'Checking the tree.');
@@ -458,19 +458,21 @@ async function test_stream_chain_routes_narration_to_stderr() {
 }
 
 async function test_stream_chain_same_round_answer_keeps_stdout() {
-  const result = await run_tell(['d', '--stream', '--chain', '-y', 'run it'], [
-    '<RUN>echo hi</RUN>Clean answer',
-    'Done.',
-  ], { execStdout: 'OK\n' });
+  const result = await run_tell(
+    ['d', '--stream', '--chain', '-y', 'run it'],
+    ['<RUN>echo hi</RUN>Clean answer', 'Done.'],
+    { execStdout: 'OK\n' },
+  );
   // Text after the last block is the answer of that round, not narration.
   assert_includes(result.stdout, 'Clean answer');
 }
 
 async function test_stream_chain_splits_on_a_terminal() {
-  const result = await run_tell(['d', '--stream', '--chain', '-y', 'run it'], [
-    'Checking the tree.\n<RUN>echo hi</RUN>',
-    'All good.',
-  ], { stdoutTty: true });
+  const result = await run_tell(
+    ['d', '--stream', '--chain', '-y', 'run it'],
+    ['Checking the tree.\n<RUN>echo hi</RUN>', 'All good.'],
+    { stdoutTty: true },
+  );
   // A terminal shows the same layout: narration on stderr, answer on stdout.
   assert_includes(result.stderr, 'Checking the tree.');
   assert_not_includes(result.stdout, 'Checking the tree.');
@@ -478,10 +480,14 @@ async function test_stream_chain_splits_on_a_terminal() {
 }
 
 async function test_stream_chain_prints_one_line_per_paragraph() {
-  const result = await run_tell(['d', '--stream', '--chain', '-y', 'run it'], [
-    'First paragraph that is far too long for a narrow terminal and keeps going.\nSecond paragraph.\n<RUN>echo hi</RUN>',
-    'Done.',
-  ], { columns: 40 });
+  const result = await run_tell(
+    ['d', '--stream', '--chain', '-y', 'run it'],
+    [
+      'First paragraph that is far too long for a narrow terminal and keeps going.\nSecond paragraph.\n<RUN>echo hi</RUN>',
+      'Done.',
+    ],
+    { columns: 40 },
+  );
   const clean = result.stderr.replace(/\x1b\[[0-9;]*m/g, '');
   // One line per paragraph, each cut at the terminal width.
   const first = clean.match(/First paragraph[^\r\n]*/);
@@ -495,10 +501,11 @@ async function test_stream_chain_prints_one_line_per_paragraph() {
 
 async function test_stream_repairs_tool_call_closer() {
   const closer = `</｜DSML｜ parameter>`;
-  const result = await run_tell(['d', '--stream', '--chain', '-y', 'run it'], [
-    ['<RUN>', 'echo hi', closer, `</｜DSML｜ invoke>`].join('\n'),
-    'done',
-  ], { execStdout: 'OK\n' });
+  const result = await run_tell(
+    ['d', '--stream', '--chain', '-y', 'run it'],
+    [['<RUN>', 'echo hi', closer, `</｜DSML｜ invoke>`].join('\n'), 'done'],
+    { execStdout: 'OK\n' },
+  );
   // The native closer ends the block: the command runs and the noise is gone.
   assert.deepStrictEqual(result.execCalls, ['echo hi']);
   assert_not_includes(result.stderr, 'DSML');
@@ -513,10 +520,10 @@ async function test_stream_chain_keeps_unclosed_mention_on_stdout() {
 }
 
 async function test_chain_tty_decline_skips_and_resumes() {
-  const result = await run_tell(['d', '--stream', '--chain', 'run it'], [
-    '<RUN>\necho hi\n</RUN>',
-    'All good.',
-  ], { tty: true, answers: ['n'] });
+  const result = await run_tell(['d', '--stream', '--chain', 'run it'], ['<RUN>\necho hi\n</RUN>', 'All good.'], {
+    tty: true,
+    answers: ['n'],
+  });
   // Base flags ask a low command; the TTY decline records `skipped`
   // (not `denied`) and chain mode resumes with the repeat ban.
   assert_includes(result.stderr, '? Command requested: echo hi');
@@ -529,10 +536,11 @@ async function test_chain_tty_decline_skips_and_resumes() {
 }
 
 async function test_chain_tty_accept_runs_high_with_approval() {
-  const result = await run_tell(['d', '--stream', '--chain', '-y', '--require-approval', 'run it'], [
-    '<RUN>\nsudo ls /\n</RUN>',
-    'Done.',
-  ], { tty: true, answers: ['y'], execStdout: 'OK\n' });
+  const result = await run_tell(
+    ['d', '--stream', '--chain', '-y', '--require-approval', 'run it'],
+    ['<RUN>\nsudo ls /\n</RUN>', 'Done.'],
+    { tty: true, answers: ['y'], execStdout: 'OK\n' },
+  );
   // Supervised mode asks a high command; the TTY accept approves and runs it.
   // The label and the one-line script share the prompt header.
   assert_includes(result.stderr, '? High-risk command requested: sudo ls /');
@@ -541,10 +549,10 @@ async function test_chain_tty_accept_runs_high_with_approval() {
   assert_includes(result.stdout, 'Done.');
 }
 async function test_chain_denial_ends_attempt_without_resume() {
-  const result = await run_tell(['d', '--stream', '--chain', 'run it'], [
-    '<RUN>\nrm -rf /\n</RUN>',
-    'Cannot run that.',
-  ]);
+  const result = await run_tell(
+    ['d', '--stream', '--chain', 'run it'],
+    ['<RUN>\nrm -rf /\n</RUN>', 'Cannot run that.'],
+  );
   assert_includes(result.stderr, 'Command skipped by user.');
   assert.strictEqual(result.tellCalls.length, 2, 'one run plus the plain-text final answer');
   assert_includes(result.tellMessages[1], 'Skipped by user:');
@@ -556,7 +564,10 @@ async function test_chain_denial_ends_attempt_without_resume() {
 async function test_tags_flag_shows_raw_markup() {
   const result = await run_tell(['d', '--stream', '--tags', '-y', 'run it'], 'ignored', {
     streamEvents: [
-      [{ type: 'text', text: '<RU' }, { type: 'text', text: 'N>\necho hi\n</RUN>Done.' }],
+      [
+        { type: 'text', text: '<RU' },
+        { type: 'text', text: 'N>\necho hi\n</RUN>Done.' },
+      ],
     ],
   });
   assert.deepStrictEqual(result.execCalls, ['echo hi']);
@@ -580,7 +591,12 @@ async function test_default_tag_hider_handles_split_deltas() {
 
 async function test_output_flag_shows_command_output() {
   const result = await run_tell(['d', '--stream', '--output', '-y', 'run it'], 'ignored', {
-    streamEvents: [[{ type: 'text', text: run_block('echo hi') }, { type: 'text', text: 'Done.' }]],
+    streamEvents: [
+      [
+        { type: 'text', text: run_block('echo hi') },
+        { type: 'text', text: 'Done.' },
+      ],
+    ],
     execStdout: 'SHOWN_OUT\n',
   });
   assert.deepStrictEqual(result.execCalls, ['echo hi']);
@@ -644,6 +660,87 @@ async function test_default_hides_tags_from_live_stream() {
 }
 
 // ---------------------------------------------------------------------
+// Loop correctness (task 083: LOOP-1..4, STR-6)
+// ---------------------------------------------------------------------
+
+async function test_loop_model_error_preserves_partial_and_fails() {
+  const result = await run_tell(
+    ['d', '--chain', '-y', 'run it'],
+    ['Checking now.\n<RUN>echo hi</RUN>', new Error('provider down')],
+    { execStdout: 'hi\n' },
+  );
+  // The round-1 visible text survives the round-2 failure instead of the
+  // run dying with a bare "Model error" (LOOP-4).
+  assert_includes(result.stdout, 'Checking now.');
+  assert_includes(result.stderr, 'provider down');
+  assert.strictEqual(result.exitCode, 1, 'a model failure exits with EXIT_MODEL_ERROR');
+  assert.deepStrictEqual(result.execCalls, ['echo hi']);
+}
+
+async function test_resume_after_decline_sends_only_the_new_feedback() {
+  const result = await run_tell(['d', '--stream', '--chain', 'run it'], ['<RUN>\necho hi\n</RUN>', 'All good.'], {
+    tty: true,
+    answers: ['n'],
+  });
+  assert.strictEqual(result.tellCalls.length, 2, 'one run plus one resume');
+  // LOOP-1: the resume prompt carries the stored history once (prompt
+  // wrapper) plus only the new skipped record — never the whole
+  // conversation re-sent as the new message on top of the storage.
+  const resume_prompt = result.tellMessages[1];
+  assert.strictEqual(resume_prompt.split('echo hi').length - 1, 1, 'the declined script appears once');
+  assert.strictEqual(resume_prompt.split('run it').length - 1, 1, 'the original prompt appears once');
+  assert_includes(resume_prompt, 'Skipped by user:');
+  assert_includes(resume_prompt, 'Do not request the command above again.');
+}
+
+async function test_quiet_stream_prints_the_final_answer_once() {
+  const result = await run_tell(
+    ['d', '--chain', '-y', '--max-chain', '1', '-q', '--stream', 'run it'],
+    ['<RUN>echo hi</RUN>', 'Final answer.'],
+    { stdoutTty: true, stderrTty: true, execStdout: 'hi\n' },
+  );
+  // LOOP-3: the streamed final ask already printed live on the clean line;
+  // the erase branch must not print it a second time.
+  const occurrences = result.stdout.split('Final answer.').length - 1;
+  assert.strictEqual(occurrences, 1, 'the final answer must appear exactly once');
+  assert.deepStrictEqual(result.execCalls, ['echo hi']);
+}
+
+async function test_final_answer_ask_is_one_documented_extra_turn() {
+  const result = await run_tell(
+    ['d', '--chain', '-y', '--max-chain', '2', 'run it'],
+    ['<RUN>echo a</RUN>', '<RUN>echo b</RUN>', 'final answer'],
+    { execStdout: 'OK\n' },
+  );
+  // LOOP-2 (documented cap+1): two command rounds fill the cap, then the
+  // host spends exactly one extra final-answer turn — never more.
+  assert.deepStrictEqual(result.execCalls, ['echo a', 'echo b']);
+  assert.strictEqual(result.tellCalls.length, 3, 'cap rounds plus one final-answer ask');
+  assert.strictEqual(result.stdout, 'final answer\n');
+  assert_includes(result.stderr, 'Chain limit reached (2); asking for final answer.');
+}
+
+async function test_empty_answer_without_commands_fails() {
+  const result = await run_tell(['d', 'hello'], '');
+  // STR-6: an empty/think-only reply with nothing run is an explicit
+  // failure, never a silent exit 0.
+  assert.strictEqual(result.exitCode, 1, 'an empty answer exits with EXIT_MODEL_ERROR');
+  assert_includes(result.stderr, 'No visible answer');
+}
+
+async function test_empty_answer_after_a_command_asks_for_the_final() {
+  const result = await run_tell(['d', '--chain', '-y', 'run it'], ['<RUN>echo hi</RUN>', '', 'recovered'], {
+    execStdout: 'hi\n',
+  });
+  // STR-6: commands ran and the follow-up came back empty — the final ask
+  // fetches a visible answer instead of ending blank.
+  assert.deepStrictEqual(result.execCalls, ['echo hi']);
+  assert.strictEqual(result.tellCalls.length, 3, 'command, empty reply, final-answer ask');
+  assert.strictEqual(result.stdout, 'recovered\n');
+  assert.strictEqual(result.exitCode, undefined);
+}
+
+// ---------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------
 
@@ -667,6 +764,15 @@ describe('tell stream output', () => {
   it('repairs a native tool-call closer', test_stream_repairs_tool_call_closer);
   it('splits the streams on a terminal too', test_stream_chain_splits_on_a_terminal);
   it('prints one narration line per paragraph', test_stream_chain_prints_one_line_per_paragraph);
+  it('preserves the partial answer when the model throws mid-chain', test_loop_model_error_preserves_partial_and_fails);
+  it('resumes after a decline with only the new feedback', test_resume_after_decline_sends_only_the_new_feedback);
+  it('prints the final answer once with --quiet --stream', test_quiet_stream_prints_the_final_answer_once);
+  it('spends exactly one extra final-answer turn past the cap', test_final_answer_ask_is_one_documented_extra_turn);
+  it('fails an empty answer with no commands', test_empty_answer_without_commands_fails);
+  it(
+    'asks for the final answer after an empty post-command reply',
+    test_empty_answer_after_a_command_asks_for_the_final,
+  );
 });
 
 describe('tell think without streaming', () => {

@@ -1749,11 +1749,32 @@ async function run_response_loop_inner(
   // stop even when an earlier round declined.
   let latest = result;
   while (state.autoContinue && parent_turns < chain_budget && should_resume_after_decline(latest)) {
-    const feedback = `${strip_think_tags(conversation_text(state))}\n\n${RESUME_INSTRUCTION}`;
+    // LOOP-1: the shared storage already carries the whole history, so the
+    // resume message is only what storage never kept — the skipped record
+    // the decline callback just appended (the timeline's last entry) —
+    // plus the repeat ban. Re-sending `conversation_text(state)` would
+    // duplicate every turn on top of the stored context.
+    const skipped_record = state.timeline[state.timeline.length - 1] ?? '';
+    const feedback = `${skipped_record}\n\n${RESUME_INSTRUCTION}`;
     runtime = create_runtime(chain_budget - parent_turns);
     latest = await runtime.run(feedback);
     warn_delegation_budget_once(latest.timeline);
     result = merge_tell_results(result, latest);
+  }
+  // LOOP-4: a failed run keeps its partial answer (printed below); surface
+  // the recorded model error here and fail the exit code at the end, so the
+  // partial text reaches stdout instead of dying in the caller's catch.
+  let run_failed = result.status === 'failed';
+  if (run_failed) {
+    const failure = result.timeline.find((line) => line.startsWith('Model error'));
+    if (failure !== undefined && !state.silent) {
+      process.stderr.write(`\x1b[31m${failure}\x1b[0m\n`);
+      append_log(log, failure);
+    } else {
+      // Pipe fallback: the exit code below is the failure signal.
+    }
+  } else {
+    // Completed run — nothing to report.
   }
   const budget_ended = state.autoContinue && parent_turns >= chain_budget;
   if (budget_ended && !state.silent) {
@@ -1767,6 +1788,9 @@ async function run_response_loop_inner(
   // commands: a tag-only parent answer strips to empty text with no
   // commands. The "asking for final answer" line accompanies the actual
   // final call at the round cap, never a budget end without one (F9).
+  // LOOP-2 semantics (both hosts): this ask is the one documented extra
+  // turn past `--max-chain` (cap+1); the resumed/loop turns above are
+  // charged inside the cap via `parent_turns`.
   let visible_answer = result.text;
   if (needs_final_answer({ commands_ran: result.commands.length > 0, delegated: did_delegate, text: result.text })) {
     if (budget_ended && !state.silent) {
@@ -1775,13 +1799,28 @@ async function run_response_loop_inner(
       // Mid-budget runs ask silently (legacy behavior, no extra line).
     }
     const final_prompt = `${strip_think_tags(conversation_text(state))}\n\n${FINAL_ANSWER_INSTRUCTION}`;
-    const final_response = await model.ask(final_prompt, { system, stream: false });
+    let final_response = '';
+    try {
+      final_response = await model.ask(final_prompt, { system, stream: false });
+    } catch (error) {
+      // LOOP-4: the final ask fails like any round — record it and keep
+      // the partial answer instead of losing it to the caller's catch.
+      run_failed = true;
+      const failure = format_model_error(error);
+      if (!state.silent) {
+        process.stderr.write(`\x1b[31m${failure}\x1b[0m\n`);
+      } else {
+        // Pipe fallback: the exit code below is the failure signal.
+      }
+      append_log(log, failure);
+    }
     const final_text = strip_delegation_tags(strip_run_tags(strip_think_tags(final_response)));
     visible_answer = final_text;
     if (final_text) {
-      if (state.erase) {
+      if (state.erase && !state.stream) {
         // The round printed no visible text: erase the block, then print the
-        // follow-up answer on the clean line.
+        // follow-up answer on the clean line. A streamed final ask already
+        // printed live on that clean line (LOOP-3) — never print it twice.
         erase_progress_region();
         console.log(final_text);
       } else if (!state.stream) {
@@ -1809,6 +1848,11 @@ async function run_response_loop_inner(
     }
   } else {
     // No visible text: the caller warns about it.
+  }
+  if (run_failed) {
+    process.exitCode = EXIT_MODEL_ERROR;
+  } else {
+    // Completed run: the caller's empty-answer warning owns the message.
   }
   // The caller warns when the answer is empty; the loop owns the print so it
   // always lands on the clean line.
@@ -2402,8 +2446,10 @@ async function run_tell(
   }
   if (final_answer.trim() === '') {
     // The model can stay silent after the final-answer ask; say so, or the run
-    // ends with a blank terminal and looks broken.
+    // ends with a blank terminal and looks broken. STR-6: never exit 0 on an
+    // empty answer (a model failure above already set the same code).
     process.stderr.write('\x1b[33mNo visible answer — the model returned no text.\x1b[0m\n');
+    process.exitCode = EXIT_MODEL_ERROR;
   } else {
     // The loop already printed it (stream, or console.log after the erase).
   }
