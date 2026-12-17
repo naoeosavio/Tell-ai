@@ -1282,6 +1282,28 @@ test('chain: complete/fail are terminal-idempotent with one completed event (WEB
   assert.ok(!failed_snap.events.some((e) => e.type === 'completed'), 'no completed event after error');
 });
 
+test('chain: a silently empty completion converts to failed (STR-6)', () => {
+  const store = createChainStore();
+  const created = store.createRun([{ role: 'user', content: 'hi' }]);
+  store.appendEvent(created.runId, { type: 'message', text: '' });
+  const snap = store.completeRun(created.runId, '');
+  assert.strictEqual(snap.status, 'failed', 'empty text with no visible content never completes');
+  assert.ok(snap.text.includes('empty response'), 'the failure names the empty response');
+  assert.ok(!snap.events.some((e) => e.type === 'completed'), 'no completed event on the empty run');
+  assert.strictEqual(snap.events.filter((e) => e.type === 'error').length, 1, 'exactly one error event');
+  // Terminal stays terminal: a later complete cannot resurrect it.
+  assert.strictEqual(store.completeRun(created.runId, 'late').status, 'failed');
+});
+
+test('chain: an empty completion with visible event content stays completed (STR-6)', () => {
+  const store = createChainStore();
+  const created = store.createRun([{ role: 'user', content: 'hi' }]);
+  store.appendEvent(created.runId, { type: 'denied', text: 'high-risk: blocked without execution' });
+  const snap = store.completeRun(created.runId, '');
+  assert.strictEqual(snap.status, 'completed', 'the denial explanation is visible content');
+  assert.ok(snap.events.some((e) => e.type === 'completed'), 'completed event stamped');
+});
+
 test('chain: TTL does not expire a run with a confirm in flight (WEB-10)', () => {
   let at = 1_000_000;
   const store = createChainStore({ now: () => at });

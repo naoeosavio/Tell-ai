@@ -2591,19 +2591,10 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
     } else {
       // Nothing ran, an answer already exists, or the ask already happened.
     }
-    // STR-6 parity with the CLI: nothing ran and the visible text is still
-    // empty — fail the run explicitly instead of completing it silently.
-    const current = chainStore.getRun(runId);
-    const visible_text = current !== null ? strip_run_tags(current.text) : strip_run_tags(capped.text);
-    if (visible_text.trim() === '' && !commands_ran && !delegated) {
-      return chainStore.failRun(runId, 'Model error: empty response (no visible answer)');
-    } else if (current === null || current.status !== 'running') {
-      return current;
-    } else {
-      // One `completed` event per run (WEB-11): the notice rides the event
-      // the store stamps, instead of a second append before it.
-      return chainStore.completeRun(runId, undefined, chain_limit_notice(CHAIN_ROUND_CAP));
-    }
+    // One `completed` event per run (WEB-11): the notice rides the event
+    // the store stamps, instead of a second append before it. A silently
+    // empty completion converts to `failed` inside the store (STR-6).
+    return chainStore.completeRun(runId, undefined, chain_limit_notice(CHAIN_ROUND_CAP));
   }
 }
 

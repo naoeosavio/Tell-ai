@@ -43,6 +43,9 @@ export const CHAIN_MAX_TEXT_CHARS = 64 * 1024;
 /** Longest a replay GET may hold for the next change (`?wait=`, task_094). */
 export const CHAIN_WAIT_MAX_SECONDS = 25;
 
+/** Failure text for a silently empty completion (STR-6 choke point). */
+export const EMPTY_RESPONSE_MESSAGE = 'Model error: empty response (no visible answer)';
+
 /** Run ids are server-generated UUIDs, never client-supplied paths. */
 export const CHAIN_RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -233,6 +236,10 @@ export function createChainStore(options: ChainStoreOptions = {}): {
    * the first confirm answered, never a stale prefix and never a re-run).
    */
   settleDecision(runId: string, decisionId: string): ChainRunSnapshot | null;
+  /**
+   * Completes a run. A silently empty completion (empty text and no
+   * visible event content) converts to `failed` instead (STR-6).
+   */
   completeRun(runId: string, text?: string, eventText?: string): ChainRunSnapshot | null;
   failRun(runId: string, text: string): ChainRunSnapshot | null;
   cancelRun(runId: string): ChainRunSnapshot | null;
@@ -400,6 +407,39 @@ export function createChainStore(options: ChainStoreOptions = {}): {
     run.updatedAt = now();
     notify_change_waiters(run.runId);
     return { ...stamped };
+  }
+
+  /**
+   * Whether anything visible ever landed on the run.
+   *
+   * Executed/failed commands count, and so does any event carrying text
+   * (a denial explanation, a research record). An empty `message` event
+   * does not.
+   *
+   * @param run - The run to inspect.
+   * @returns True when the run has visible content.
+   */
+  function has_visible_content(run: ChainRun): boolean {
+    return run.events.some(
+      (event) => event.type === 'executed' || event.type === 'failed' || (event.text?.trim() ?? '') !== '',
+    );
+  }
+
+  /**
+   * Marks a live run failed: terminal error event, pending cards dropped.
+   *
+   * @param run - The live run to fail.
+   * @param text - Failure text kept as the run text and the error event.
+   * @returns The failed snapshot.
+   */
+  function mark_failed(run: ChainRun, text: string): ChainRunSnapshot {
+    run.text = clampText(text);
+    stamp(run, { type: 'error', text: clampText(text) });
+    run.status = 'failed';
+    run.pending = null;
+    run.childPending = null;
+    run.updatedAt = now();
+    return takeSnapshot(run);
   }
 
   return {
@@ -750,20 +790,29 @@ export function createChainStore(options: ChainStoreOptions = {}): {
         // never stamps a second `completed` event (WEB-11).
         return takeSnapshot(run);
       } else {
-        if (text !== undefined) {
-          run.text = clampText(text);
+        const effective_text = text !== undefined ? text : run.text;
+        if (effective_text.trim() === '' && !has_visible_content(run)) {
+          // STR-6 choke point: every completion path funnels through here,
+          // so a silently empty run can never complete — it fails with the
+          // consultable snapshot instead. Runs with any visible content
+          // (a denial explanation, an executed command) complete normally.
+          return mark_failed(run, EMPTY_RESPONSE_MESSAGE);
         } else {
-          // Keep the last assistant text.
+          if (text !== undefined) {
+            run.text = clampText(text);
+          } else {
+            // Keep the last assistant text.
+          }
+          stamp(run, {
+            type: 'completed',
+            ...(eventText !== undefined ? { text: clampText(eventText) } : {}),
+          });
+          run.status = 'completed';
+          run.pending = null;
+          run.childPending = null;
+          run.updatedAt = now();
+          return takeSnapshot(run);
         }
-        stamp(run, {
-          type: 'completed',
-          ...(eventText !== undefined ? { text: clampText(eventText) } : {}),
-        });
-        run.status = 'completed';
-        run.pending = null;
-        run.childPending = null;
-        run.updatedAt = now();
-        return takeSnapshot(run);
       }
     },
 
@@ -776,13 +825,7 @@ export function createChainStore(options: ChainStoreOptions = {}): {
         // failed or cancelled run with a second terminal event.
         return takeSnapshot(run);
       } else {
-        run.text = clampText(text);
-        stamp(run, { type: 'error', text: clampText(text) });
-        run.status = 'failed';
-        run.pending = null;
-        run.childPending = null;
-        run.updatedAt = now();
-        return takeSnapshot(run);
+        return mark_failed(run, text);
       }
     },
 

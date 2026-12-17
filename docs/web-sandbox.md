@@ -360,6 +360,11 @@ answers approvals by decision id; the local loop remains as the offline
 fallback, and `/api/tell`, `/api/execute` and `/api/risk-check` stay stable
 beside the chain routes.
 
+A completion with empty visible text and no visible event content fails
+the run (`Model error: empty response`). The store enforces this rule in
+`completeRun`. Every completion path funnels through that one method.
+A run with a denial explanation or an executed command completes normally.
+
 The local fallback is not a second implementation: it runs on the core's
 primitive loop (`run_primitive_loop`, browser entry of `@tell-ai/core`) with
 an injected turn that talks to this server — the round cap, the feedback
