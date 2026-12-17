@@ -82,6 +82,12 @@ export type TellResult = {
   text: string;
   timeline: string[];
   commands: RuntimeCommand[];
+  /**
+   * Model/provider failure message when `status` is `'failed'` (LOOP-4).
+   * Hosts read this field instead of scraping the timeline. The timeline
+   * keeps a human-readable `Model error:` line beside it.
+   */
+  error?: string;
   delegation?: DelegationRecord;
   /**
    * True when the runtime stripped a delegation tag because the budget is
@@ -717,8 +723,13 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
       } else {
         // No skip observer — the status is still recorded below.
       }
-      timeline.push(format_command_status(status, script, reason));
+      const record = format_command_status(status, script, reason);
+      timeline.push(record);
       await save_turn(message, text);
+      // Persist the skip record beside the turn: a resumed round reloads
+      // history from storage, so the decline must be there (LOOP-1) — the
+      // follow-up message then carries only the new instruction.
+      await storage.appendLog(DEFAULT_STORAGE_KEY, `\n${record}`);
       return { status: 'completed', text, timeline, commands: [command] };
     }
 
@@ -732,8 +743,12 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
       } else {
         // No skip observer.
       }
-      timeline.push(format_command_status('denied', script));
+      const record = format_command_status('denied', script);
+      timeline.push(record);
       await save_turn(message, text);
+      // Same storage mirror as `skip_command`: the denial record reloads
+      // with the history on any resumed round.
+      await storage.appendLog(DEFAULT_STORAGE_KEY, `\n${record}`);
       return { status: 'completed', text, timeline, commands: [denied] };
     } else if (options.executor === undefined) {
       return skip_command('requested', 'no-executor');

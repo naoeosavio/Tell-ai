@@ -192,6 +192,7 @@ export function merge_tell_results(aggregated: TellResult, next: TellResult): Te
     text: next.text,
     timeline,
     commands: [...aggregated.commands, ...next.commands],
+    ...(next.error !== undefined ? { error: next.error } : {}),
   };
 }
 
@@ -224,13 +225,14 @@ export function merge_tell_results(aggregated: TellResult, next: TellResult): Te
  * runner owns the executor boundary, the loop owns the turn boundary).
  *
  * A throwing turn (model/provider failure) never escapes: the loop records
- * a `Model error:` timeline line and returns `failed` with the text,
- * timeline and commands accumulated so far (LOOP-4 — the partial answer
- * survives; retry policy belongs to a future task). An empty/think-only
- * answer with no commands or delegations behind it is likewise `failed`
- * (STR-6), never a silent `completed`; with work behind it the empty text
- * stays `completed` so the host final-answer ask (`needs_final_answer`)
- * can fetch the visible answer.
+ * a `Model error:` timeline line, sets the typed `error` field, and returns
+ * `failed` with the text, timeline and commands accumulated so far (LOOP-4
+ * — the partial answer survives; provider retry policy belongs to a future
+ * task). An empty/think-only answer with no commands or delegations behind
+ * it spends one charged plain-text retry (`FINAL_ANSWER_INSTRUCTION`) and
+ * is `failed` only if that also comes back empty (STR-6), never a silent
+ * `completed`; with work behind it the empty text stays `completed` so the
+ * host final-answer ask (`needs_final_answer`) can fetch the visible answer.
  *
  * @param message - Initial user message.
  * @param options - Injected single-turn runner plus the round caps.
@@ -273,9 +275,11 @@ export async function run_primitive_loop(message: string, options: CoreLoopOptio
     } catch (error) {
       // LOOP-4: a model failure mid-chain must not discard the rounds
       // already accumulated — record it and fail with the partial answer.
+      // The typed `error` field is the contract; the timeline line is the
+      // human-readable mirror.
       const message_text = error instanceof Error ? error.message : String(error);
       timeline.push(`Model error: ${message_text}`);
-      return { status: 'failed', text, timeline, commands };
+      return { status: 'failed', text, timeline, commands, error: message_text };
     }
     merge_timeline(timeline, round_result.timeline, first_round);
     first_round = false;
@@ -290,7 +294,13 @@ export async function run_primitive_loop(message: string, options: CoreLoopOptio
     } else if (round_result.status === 'awaiting_approval') {
       return { status: 'awaiting_approval', text, timeline, commands };
     } else if (round_result.status === 'failed' && round_result.commands.length === 0) {
-      return { status: 'failed', text, timeline, commands };
+      return {
+        status: 'failed',
+        text,
+        timeline,
+        commands,
+        ...(round_result.error !== undefined ? { error: round_result.error } : {}),
+      };
     } else {
       // Completed or failed-with-command — inspect the command below.
     }
@@ -336,10 +346,17 @@ export async function run_primitive_loop(message: string, options: CoreLoopOptio
     const last = round_result.commands[round_result.commands.length - 1];
     if (last === undefined) {
       if (text === '' && commands.length === 0 && delegations_used === 0) {
-        // STR-6: nothing ran and nothing was said — fail explicitly
-        // instead of completing with an empty answer.
-        timeline.push('Model error: empty response (no visible answer).');
-        return { status: 'failed', text, timeline, commands };
+        if (asked_final_answer || rounds_used >= max_rounds) {
+          // STR-6: nothing ran and nothing was said, even after the one
+          // retry — fail explicitly instead of completing silently.
+          timeline.push('Model error: empty response (no visible answer).');
+          return { status: 'failed', text, timeline, commands, error: 'empty response (no visible answer).' };
+        } else {
+          // One charged retry: an empty/think-only first reply is often
+          // transient — ask once in plain text before failing the run.
+          asked_final_answer = true;
+          current_message = FINAL_ANSWER_INSTRUCTION;
+        }
       } else {
         return { status: 'completed', text, timeline, commands };
       }

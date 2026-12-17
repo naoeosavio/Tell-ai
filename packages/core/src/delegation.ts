@@ -1000,8 +1000,11 @@ export function create_delegation_runner(options: DelegationRunnerOptions): Dele
       };
     }
     if (result.status === 'failed') {
+      // Typed `error` first (LOOP-4); the timeline scrape remains the
+      // fallback for a custom single turn that fails without the field.
       const failure_line = result.timeline.find((line) => line.startsWith('Model error: '));
-      const reason = failure_line !== undefined ? failure_line.slice('Model error: '.length) : 'empty child run';
+      const reason =
+        result.error ?? (failure_line !== undefined ? failure_line.slice('Model error: '.length) : 'empty child run');
       return { outcome: blocked_outcome(reason) };
     } else {
       // Live child result — summarize and record it below.

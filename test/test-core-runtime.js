@@ -460,6 +460,7 @@ describe('core primitive loop', () => {
     });
     const result = await runtime.run('hi');
     assert.strictEqual(result.status, 'failed');
+    assert.strictEqual(result.error, 'provider down');
     assert.strictEqual(result.text, 'Checking now.');
     assert.strictEqual(result.commands.length, 1);
     assert.strictEqual(result.commands[0].status, 'executed');
@@ -470,14 +471,31 @@ describe('core primitive loop', () => {
   });
 
   it('fails a run whose only answer is empty instead of completing silently (STR-6)', async () => {
+    const model = script_model(['']);
     const runtime = core.create_core_runtime({
       config: core_config(),
-      model: script_model(['']),
+      model,
     });
     const result = await runtime.run('hi');
     assert.strictEqual(result.status, 'failed');
     assert.strictEqual(result.text, '');
+    assert.strictEqual(result.error, 'empty response (no visible answer).');
     assert.ok(result.timeline.some((line) => line.includes('empty response')));
+    // One charged plain-text retry before failing (elegant follow-up).
+    assert.strictEqual(model.calls(), 2, 'first empty reply plus one final-answer retry');
+    assert.ok(model.prompts()[1].includes('final visible answer'));
+  });
+
+  it('recovers from an empty first reply on the plain-text retry (STR-6)', async () => {
+    const model = script_model(['', 'recovered']);
+    const runtime = core.create_core_runtime({
+      config: core_config(),
+      model,
+    });
+    const result = await runtime.run('hi');
+    assert.strictEqual(result.status, 'completed');
+    assert.strictEqual(result.text, 'recovered');
+    assert.strictEqual(model.calls(), 2);
   });
 
   it('emits request/start/output callbacks in order per round', async () => {
