@@ -84,7 +84,12 @@ function script_model(answers) {
     async ask(message) {
       calls += 1;
       prompts.push(message);
-      return answers[Math.min(calls - 1, answers.length - 1)];
+      const answer = answers[Math.min(calls - 1, answers.length - 1)];
+      if (answer instanceof Error) {
+        throw answer;
+      } else {
+        return answer;
+      }
     },
   };
 }
@@ -130,6 +135,133 @@ describe('core primitive loop', () => {
     assert.ok(result.timeline.some((line) => line.includes(core.EXECUTED_HEADER)));
   });
 
+  it('task 076 CTX-1: delivered output is capped at the runtime boundary, buffer still reaches the executor', async () => {
+    const model = script_model(['<RUN>\nbig\n</RUN>', 'done']);
+    const executor = sequence_executor([{ stdout: 'x'.repeat(50_000), stderr: '', exit_code: 0 }]);
+    const runtime = core.create_core_runtime({
+      config: core_config(),
+      model,
+      executor: (options) => executor.run(options),
+      approval: async () => 'approved',
+      max_output_bytes: 1024,
+      max_buffer_bytes: 7777,
+    });
+    const result = await runtime.run('hi');
+    assert.strictEqual(result.commands.length, 1);
+    assert.ok(
+      Buffer.byteLength(result.commands[0].output, 'utf8') <= 1024,
+      `delivered output ${result.commands[0].output.length} bytes exceeds the cap`,
+    );
+    assert.ok(result.commands[0].output.includes(core.OUTPUT_TRUNCATE_MARKER_PREFIX), 'truncation is traced');
+    assert.ok(
+      result.timeline.some((line) => line.includes(core.OUTPUT_TRUNCATE_MARKER_PREFIX)),
+      'timeline traces it',
+    );
+    // The executor port still receives the internal buffer cap, not the delivered cap.
+    assert.strictEqual(executor.seen()[0].max_output_bytes, 7777);
+    // The next prompt (feedback round) carries only the capped output.
+    assert.ok(model.prompts()[1].length < 4096, `feedback prompt grew to ${model.prompts()[1].length}`);
+    assert.ok(!model.prompts()[1].includes('x'.repeat(4096)), 'prompt must not carry the uncapped command output');
+  });
+
+  it('task 076 CTX-1: the delivered cap defaults to the core owner value', async () => {
+    const model = script_model(['<RUN>\nbig\n</RUN>', 'done']);
+    const executor = sequence_executor([
+      { stdout: 'y'.repeat(core.DEFAULT_OUTPUT_MAX_BYTES + 5000), stderr: '', exit_code: 0 },
+    ]);
+    const runtime = core.create_core_runtime({
+      config: core_config(),
+      model,
+      executor: (options) => executor.run(options),
+      approval: async () => 'approved',
+    });
+    const result = await runtime.run('hi');
+    assert.ok(Buffer.byteLength(result.commands[0].output, 'utf8') <= core.DEFAULT_OUTPUT_MAX_BYTES);
+    assert.ok(result.commands[0].output.includes(core.OUTPUT_TRUNCATE_MARKER_PREFIX));
+    assert.strictEqual(executor.seen()[0].max_output_bytes, core.DEFAULT_MAX_BUFFER_BYTES);
+  });
+
+  it('task 076 CTX-1: repeated big outputs keep every later prompt inside the context and output caps', async () => {
+    const answers = ['<RUN>\nbig\n</RUN>', '<RUN>\nbig\n</RUN>', '<RUN>\nbig\n</RUN>', 'done'];
+    const model = script_model(answers);
+    const executor = sequence_executor([{ stdout: 'x'.repeat(50_000), stderr: '', exit_code: 0 }]);
+    const runtime = core.create_core_runtime({
+      config: core_config(),
+      model,
+      storage: new core.MemoryStorageAdapter(),
+      executor: (options) => executor.run(options),
+      approval: async () => 'approved',
+      max_output_bytes: 1024,
+      context_max_chars: 2048,
+    });
+    const result = await runtime.run('go');
+    assert.strictEqual(result.status, 'completed');
+    for (const prompt of model.prompts()) {
+      assert.ok(!prompt.includes('x'.repeat(4096)), 'no prompt carries the uncapped output');
+    }
+    const last = model.prompts()[model.prompts().length - 1];
+    // Previous context (<= 2048 after truncate_context) + one capped feedback (<= ~1536).
+    assert.ok(last.length < 2048 + 2048, `last prompt grew to ${last.length}`);
+    assert.ok(last.includes(core.CONTEXT_TRUNCATE_MARKER), 'stored-context truncation is traced in the prompt');
+    for (const command of result.commands) {
+      assert.ok(Buffer.byteLength(command.output, 'utf8') <= 1024);
+    }
+  });
+
+  it('task 076 compat: a legacy caller with only max_output_bytes keeps its collection cap', async () => {
+    const model = script_model(['<RUN>\nbig\n</RUN>', 'done']);
+    const executor = sequence_executor([{ stdout: 'x'.repeat(5000), stderr: '', exit_code: 0 }]);
+    const runtime = core.create_core_runtime({
+      config: core_config(),
+      model,
+      executor: (options) => executor.run(options),
+      approval: async () => 'approved',
+      // Pre-task_076 single-field contract: this value meant the buffer cap.
+      max_output_bytes: 777,
+    });
+    const result = await runtime.run('hi');
+    assert.strictEqual(executor.seen()[0].max_output_bytes, 777, 'legacy collection cap preserved');
+    assert.ok(Buffer.byteLength(result.commands[0].output, 'utf8') <= 777, 'delivered output capped too');
+    assert.ok(result.commands[0].output.includes(core.OUTPUT_TRUNCATE_MARKER_PREFIX));
+
+    const seen = [];
+    const direct = core.createTellRuntime({
+      model: script_model(['<RUN>\nbig\n</RUN>', 'done']),
+      exec: true,
+      executor: async (options) => {
+        seen.push(options);
+        return { stdout: 'y'.repeat(5000), stderr: '', exit_code: 0 };
+      },
+      approval: async () => 'approved',
+      max_output_bytes: 555,
+    });
+    const direct_result = await direct.run('hi');
+    assert.strictEqual(seen[0].max_output_bytes, 555, 'direct runtime keeps the legacy collection cap');
+    assert.ok(Buffer.byteLength(direct_result.commands[0].output, 'utf8') <= 555);
+  });
+
+  it('task 076 CTX-1: an executor error is delivered capped like returned output', async () => {
+    const events = [];
+    const runtime = core.create_core_runtime({
+      config: core_config(),
+      model: script_model(['<RUN>\nboom\n</RUN>', 'done']),
+      executor: async () => {
+        throw new Error('E'.repeat(50_000));
+      },
+      approval: async () => 'approved',
+      max_output_bytes: 1024,
+      callbacks: {
+        onExecutorError: async (event) => events.push(event),
+      },
+    });
+    const result = await runtime.run('hi');
+    assert.strictEqual(result.commands[0].status, 'failed');
+    assert.ok(Buffer.byteLength(result.commands[0].output, 'utf8') <= 1024);
+    assert.ok(result.commands[0].output.includes(core.OUTPUT_TRUNCATE_MARKER_PREFIX));
+    assert.ok(Buffer.byteLength(events[0].error, 'utf8') <= 1024, 'callback sees the capped error');
+    assert.ok(!result.timeline.join('\n').includes('E'.repeat(4096)), 'timeline keeps no uncapped error');
+  });
+
   it('stops on pending approval without executing', async () => {
     const model = script_model(['run it\n<RUN>\necho one\n</RUN>']);
     const executor = sequence_executor([{ stdout: 'one', stderr: '', exit_code: 0 }]);
@@ -158,6 +290,31 @@ describe('core primitive loop', () => {
     assert.strictEqual(model.calls(), 1);
   });
 
+  it('records a declined approval as skipped without executing', async () => {
+    const model = script_model(['run it\n<RUN>\necho one\n</RUN>']);
+    const executor = sequence_executor([{ stdout: 'one', stderr: '', exit_code: 0 }]);
+    let skipped = null;
+    const runtime = core.create_core_runtime({
+      config: core_config(),
+      model,
+      executor: (options) => executor.run(options),
+      approval: async () => 'skipped',
+      callbacks: {
+        onCommandSkip: async (event) => {
+          skipped = event;
+        },
+      },
+    });
+    const result = await runtime.run('hi');
+    assert.strictEqual(result.status, 'completed');
+    assert.strictEqual(result.commands.length, 1);
+    assert.strictEqual(result.commands[0].status, 'skipped');
+    assert.strictEqual(result.commands[0].script, 'echo one');
+    assert.strictEqual(executor.calls(), 0);
+    assert.strictEqual(model.calls(), 1);
+    assert.deepStrictEqual(skipped, { script: 'echo one', status: 'skipped' });
+  });
+
   it('cancels before the first round and during the loop', async () => {
     const before = core.create_core_runtime({
       config: core_config(),
@@ -169,7 +326,12 @@ describe('core primitive loop', () => {
     assert.strictEqual(cancelled.commands.length, 0);
 
     let live = false;
-    const token = { get cancelled() { return live; }, on_cancel: () => () => {} };
+    const token = {
+      get cancelled() {
+        return live;
+      },
+      on_cancel: () => () => {},
+    };
     const model = script_model(['run it\n<RUN>\necho one\n</RUN>', 'again\n<RUN>\necho two\n</RUN>']);
     const runtime = core.create_core_runtime({
       config: core_config(),
@@ -191,7 +353,12 @@ describe('core primitive loop', () => {
     // The token fires while the model is still answering: the loop forwards
     // it to the single turn, so the executor is never reached (fail-closed).
     let live = false;
-    const token = { get cancelled() { return live; }, on_cancel: () => () => {} };
+    const token = {
+      get cancelled() {
+        return live;
+      },
+      on_cancel: () => () => {},
+    };
     let executor_calls = 0;
     const model = {
       calls: () => 1,
@@ -216,11 +383,7 @@ describe('core primitive loop', () => {
   });
 
   it('self-heals on non-zero exit with FAILED feedback', async () => {
-    const model = script_model([
-      'try\n<RUN>\nrun-first\n</RUN>',
-      'fix\n<RUN>\nrun-second\n</RUN>',
-      'all good.',
-    ]);
+    const model = script_model(['try\n<RUN>\nrun-first\n</RUN>', 'fix\n<RUN>\nrun-second\n</RUN>', 'all good.']);
     const executor = sequence_executor([
       { stdout: '', stderr: 'boom', exit_code: 1 },
       { stdout: 'fixed', stderr: '', exit_code: 0 },
@@ -257,6 +420,84 @@ describe('core primitive loop', () => {
     assert.ok(result.timeline.some((line) => line.includes('Chain limit reached (8)')));
   });
 
+  it('counts the final answer turn without a limit notice', async () => {
+    // Command + closing answer fill a 2-turn budget: the final answer spends
+    // its own turn but completes normally instead of recording a limit.
+    const capped_model = script_model(['run it\n<RUN>\necho one\n</RUN>', 'done.']);
+    const capped_executor = sequence_executor([{ stdout: 'one', stderr: '', exit_code: 0 }]);
+    const capped = core.create_core_runtime({
+      config: core_config(),
+      model: capped_model,
+      executor: (options) => capped_executor.run(options),
+      approval: async () => 'approved',
+      max_rounds: 2,
+    });
+    const capped_result = await capped.run('hi');
+    assert.strictEqual(capped_model.calls(), 2, 'command turn + final-answer turn');
+    assert.strictEqual(capped_result.commands.length, 1);
+    assert.strictEqual(capped_result.status, 'completed');
+    assert.ok(!capped_result.timeline.some((line) => line.includes('Chain limit reached')));
+    // A pure answer with a 1-turn budget is one turn, still no notice.
+    const single_model = script_model(['plain answer']);
+    const single = core.create_core_runtime({
+      config: core_config(),
+      model: single_model,
+      max_rounds: 1,
+    });
+    const single_result = await single.run('hi');
+    assert.strictEqual(single_model.calls(), 1);
+    assert.ok(!single_result.timeline.some((line) => line.includes('Chain limit reached')));
+  });
+
+  it('preserves the accumulated answer when the model throws on a later round (LOOP-4)', async () => {
+    const model = script_model(['Checking now.\n<RUN>\necho hi\n</RUN>', new Error('provider down')]);
+    const executor = sequence_executor([{ stdout: 'hi', stderr: '', exit_code: 0 }]);
+    const runtime = core.create_core_runtime({
+      config: core_config(),
+      model,
+      executor: (options) => executor.run(options),
+      approval: async () => 'approved',
+    });
+    const result = await runtime.run('hi');
+    assert.strictEqual(result.status, 'failed');
+    assert.strictEqual(result.error, 'provider down');
+    assert.strictEqual(result.text, 'Checking now.');
+    assert.strictEqual(result.commands.length, 1);
+    assert.strictEqual(result.commands[0].status, 'executed');
+    assert.ok(
+      result.timeline.some((line) => line.includes('Model error') && line.includes('provider down')),
+      'the failure is recorded in the timeline',
+    );
+  });
+
+  it('fails a run whose only answer is empty instead of completing silently (STR-6)', async () => {
+    const model = script_model(['']);
+    const runtime = core.create_core_runtime({
+      config: core_config(),
+      model,
+    });
+    const result = await runtime.run('hi');
+    assert.strictEqual(result.status, 'failed');
+    assert.strictEqual(result.text, '');
+    assert.strictEqual(result.error, 'empty response (no visible answer).');
+    assert.ok(result.timeline.some((line) => line.includes('empty response')));
+    // One charged plain-text retry before failing (elegant follow-up).
+    assert.strictEqual(model.calls(), 2, 'first empty reply plus one final-answer retry');
+    assert.ok(model.prompts()[1].includes('final visible answer'));
+  });
+
+  it('recovers from an empty first reply on the plain-text retry (STR-6)', async () => {
+    const model = script_model(['', 'recovered']);
+    const runtime = core.create_core_runtime({
+      config: core_config(),
+      model,
+    });
+    const result = await runtime.run('hi');
+    assert.strictEqual(result.status, 'completed');
+    assert.strictEqual(result.text, 'recovered');
+    assert.strictEqual(model.calls(), 2);
+  });
+
   it('emits request/start/output callbacks in order per round', async () => {
     const events = [];
     const runtime = core.create_core_runtime({
@@ -265,10 +506,18 @@ describe('core primitive loop', () => {
       executor: async () => ({ stdout: 'one', stderr: '', exit_code: 0 }),
       approval: async () => 'approved',
       callbacks: {
-        onCommandRequest: () => { events.push('request'); },
-        onCommandStart: () => { events.push('start'); },
-        onCommandOutput: () => { events.push('output'); },
-        onText: () => { events.push('text'); },
+        onCommandRequest: () => {
+          events.push('request');
+        },
+        onCommandStart: () => {
+          events.push('start');
+        },
+        onCommandOutput: () => {
+          events.push('output');
+        },
+        onText: () => {
+          events.push('text');
+        },
       },
     });
     await runtime.run('hi');

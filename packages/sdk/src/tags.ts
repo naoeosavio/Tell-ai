@@ -9,16 +9,18 @@ type RunBlock = {
 };
 
 /** Opening tag matcher (case-insensitive, keeps the original indices). */
-const RUN_OPENER = /<RUN>/gi;
+const RUN_OPENER = /<[\s]*RUN[\s]*>/gi;
 /** Closing tag matcher (case-insensitive, keeps the original indices). */
-const RUN_CLOSER = /<\/RUN>/gi;
+const RUN_CLOSER = /<\/[\s]*RUN[\s]*>/gi;
 
 /**
  * Finds every `<RUN>` block in a text.
  *
- * A block ends at the **last** closing tag before the next opening tag, so a
- * command whose body contains the literal `</RUN>` (e.g. `echo "</RUN>"`) is
- * not truncated mid-script. An unterminated block is ignored.
+ * The matcher accepts spaces inside the tag (`< RUN >`, `</ RUN >`): real
+ * models emit them, and the command must not become invisible text. A block
+ * ends at the **last** closing tag before the next opening tag, so a command
+ * whose body contains the literal `</RUN>` (e.g. `echo "</RUN>"`) is not
+ * truncated mid-script. An unterminated block is ignored.
  *
  * @param text - Text to scan.
  * @returns The blocks in order.
@@ -62,11 +64,14 @@ function find_run_blocks(text: string): RunBlock[] {
 /**
  * Removes every markdown code fence from a text.
  *
+ * A fence starts with three backticks. Text after an unclosed fence
+ * also gets removed. The rest of the text does not change.
+ *
  * @param text - Text to clean.
  * @returns The text without fenced blocks.
  */
 export function strip_markdown_code_blocks(text: string): string {
-  return text.replace(/```[\s\S]*?```/g, '');
+  return text.replace(/```[\s\S]*?(?:```|$)/g, '');
 }
 
 /**
@@ -108,9 +113,11 @@ export function sanitize_reasoning(text: string): string {
 /**
  * Extracts every command a model asked to run.
  *
- * Fenced code blocks are ignored (a command inside a fence is documentation,
- * not an instruction). Every `<RUN>` block yields one script — the array is
- * empty only when the answer asked for no command at all.
+ * Fenced code blocks are ignored. A command inside a fence is
+ * documentation, not an instruction. Both outputs use the same clean
+ * text. Scripts come from text without fences. Visible text also
+ * comes from text without fences and without command blocks.
+ * The array is empty only when the answer asks for no command.
  *
  * @param text - Model answer.
  * @returns The requested scripts and the answer without them.
@@ -120,5 +127,5 @@ export function extract_runs(text: string): { scripts: string[]; visible: string
   const scripts = find_run_blocks(sanitized)
     .map((block) => block.body.trim())
     .filter((body) => body.length > 0);
-  return { scripts, visible: strip_run_tags(text) };
+  return { scripts, visible: strip_run_tags(sanitized) };
 }

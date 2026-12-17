@@ -123,3 +123,144 @@ describe('is_path_inside_base', () => {
     assert.strictEqual(core.canonical_path(base, 'linkdir/passwd'), null);
   });
 });
+
+describe('find_repo_root', () => {
+  function make_repo(marker) {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'core-root-'));
+    if (marker === 'dir') {
+      fs.mkdirSync(path.join(base, '.git'));
+    } else {
+      fs.writeFileSync(path.join(base, '.git'), 'gitdir: /elsewhere\n');
+    }
+    fs.mkdirSync(path.join(base, 'packages', 'cli'), { recursive: true });
+    return base;
+  }
+
+  it('climbs to the directory that holds .git', () => {
+    const base = make_repo('dir');
+    const deep = path.join(base, 'packages', 'cli');
+    assert.strictEqual(core.find_repo_root(deep), base);
+    assert.strictEqual(core.find_repo_root(base), base);
+  });
+
+  it('accepts a .git file (worktree)', () => {
+    const base = make_repo('file');
+    assert.strictEqual(core.find_repo_root(path.join(base, 'packages', 'cli')), base);
+  });
+
+  it('stops at the nearest .git', () => {
+    const base = make_repo('dir');
+    const inner = path.join(base, 'inner');
+    fs.mkdirSync(path.join(inner, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(inner, 'deep'));
+    assert.strictEqual(core.find_repo_root(path.join(inner, 'deep')), inner);
+  });
+
+  // os.tmpdir() is not hermetic for the fallback case: find_repo_root
+  // legitimately climbs to a stray ancestor .git (e.g. /tmp/.git on some
+  // hosts), so the fixture needs a base with no .git at or above it.
+  function make_norepo_base() {
+    const candidates = [os.tmpdir(), '/dev/shm', os.homedir()];
+    for (const candidate of candidates) {
+      let root = '';
+      try {
+        if (fs.statSync(candidate).isDirectory()) {
+          root = fs.realpathSync(candidate);
+        } else {
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      let current = root;
+      let has_git_ancestor = false;
+      for (;;) {
+        if (fs.existsSync(path.join(current, '.git'))) {
+          has_git_ancestor = true;
+          break;
+        } else {
+          const parent = path.dirname(current);
+          if (parent === current) {
+            break;
+          } else {
+            current = parent;
+          }
+        }
+      }
+      if (has_git_ancestor) {
+        continue;
+      } else {
+        return fs.mkdtempSync(path.join(root, 'core-norepo-'));
+      }
+    }
+    return null;
+  }
+
+  it('falls back to the resolved workspace without .git', (t) => {
+    const base = make_norepo_base();
+    if (base === null) {
+      t.skip('no .git-free ancestor directory available');
+    } else {
+      t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+      const deep = path.join(base, 'a', 'b');
+      fs.mkdirSync(deep, { recursive: true });
+      assert.strictEqual(core.find_repo_root(deep), path.resolve(deep));
+    }
+  });
+
+  it('uses process.cwd() for an empty path', () => {
+    assert.strictEqual(core.find_repo_root(''), core.find_repo_root(process.cwd()));
+    assert.ok(path.isAbsolute(core.find_repo_root('')));
+  });
+});
+
+describe('resolve_path_token', () => {
+  it('resolves existing paths and missing finals through the real parent', () => {
+    const base = make_base();
+    assert.strictEqual(core.resolve_path_token(base, 'inside.txt'), fs.realpathSync(path.join(base, 'inside.txt')));
+    assert.strictEqual(core.resolve_path_token(base, 'new.txt'), path.join(fs.realpathSync(base), 'new.txt'));
+    assert.strictEqual(
+      core.resolve_path_token(base, path.join('sub', 'deep', 'new.txt')),
+      path.join(fs.realpathSync(base), 'sub', 'deep', 'new.txt'),
+    );
+  });
+
+  it('follows symlinks instead of rejecting them', () => {
+    const base = make_base();
+    const outside = make_base();
+    fs.symlinkSync(outside, path.join(base, 'x'), 'dir');
+    fs.symlinkSync(path.join(base, 'sub'), path.join(base, 'yin'), 'dir');
+    assert.strictEqual(
+      core.resolve_path_token(base, path.join('x', 'victim')),
+      path.join(fs.realpathSync(outside), 'victim'),
+    );
+    assert.strictEqual(
+      core.resolve_path_token(base, path.join('yin', 'new.txt')),
+      path.join(fs.realpathSync(base), 'sub', 'new.txt'),
+    );
+  });
+
+  it('fails closed on broken links and loops', () => {
+    const base = make_base();
+    const outside = make_base();
+    fs.symlinkSync(path.join(outside, 'nope'), path.join(base, 'broken'), 'dir');
+    fs.symlinkSync(path.join(base, 'loop'), path.join(base, 'loop'));
+    assert.strictEqual(core.resolve_path_token(base, 'broken'), null);
+    assert.strictEqual(core.resolve_path_token(base, path.join('broken', 'victim')), null);
+    assert.strictEqual(core.resolve_path_token(base, 'loop'), null);
+    // A missing base anchors at the deepest existing ancestor: the result
+    // is deterministic, and hosts always pass an existing cwd.
+    assert.strictEqual(
+      core.resolve_path_token(path.join(base, 'missing-base'), 'inside.txt'),
+      path.join(fs.realpathSync(base), 'missing-base', 'inside.txt'),
+    );
+  });
+
+  it('resolves through a symlinked base', () => {
+    const base = make_base();
+    const linked = path.join(path.dirname(base), `${path.basename(base)}-link`);
+    fs.symlinkSync(base, linked, 'dir');
+    assert.strictEqual(core.resolve_path_token(linked, 'new.txt'), path.join(fs.realpathSync(base), 'new.txt'));
+    fs.rmSync(linked, { force: true });
+  });
+});

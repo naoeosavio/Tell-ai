@@ -6,7 +6,14 @@ import { sanitize_exec_env } from '@tell-ai/core';
 import { type IPty, spawn } from 'node-pty';
 import type { WebSocket } from 'ws';
 import { WebSocketServer } from 'ws';
-import { clampTerminalSize, isAllowedHost, isAllowedOrigin, isValidPaneId } from './guards';
+import {
+  clampTerminalSize,
+  isAllowedHost,
+  isAllowedOrigin,
+  isTerminalExecBlocked,
+  isValidPaneId,
+  type RateLimiter,
+} from './guards';
 import { getMaxScrollbackChars, safeForeground, shouldKeepPane } from './pty-policy';
 
 /** Constant-time WS token check (sha256 both sides so lengths don't leak). */
@@ -28,6 +35,10 @@ export interface TerminalServerOptions {
   /** When set, WS upgrades must carry ?token=<value> (mirrors TELL_TOKEN auth). */
   token?: string | undefined;
   allowedHosts?: ReadonlySet<string> | undefined;
+  /** When true, terminal spawn and input are refused (--no-exec). */
+  noExec?: boolean | undefined;
+  /** Shared auth-failure limiter (WS failures count with Bearer failures). */
+  authRateLimit?: RateLimiter | undefined;
 }
 
 interface PaneSession {
@@ -229,9 +240,19 @@ export function attachTerminalServer(server: http.Server, opts: TerminalServerOp
     if (opts.token) {
       const provided = searchParams.get('token') || '';
       if (!provided || !wsTokensEqual(provided, opts.token)) {
+        const ip = req.socket?.remoteAddress || 'unknown';
+        if (opts.authRateLimit !== undefined && !opts.authRateLimit.check(ip)) {
+          socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
+        } else {
+          // Failure under the limit — the socket still closes below.
+        }
         socket.destroy();
         return;
+      } else {
+        // Token matches — success never consumes the failure limiter.
       }
+    } else {
+      // No token configured — the upgrade continues.
     }
 
     wss.handleUpgrade(req, socket, head, (ws) => {
@@ -241,6 +262,13 @@ export function attachTerminalServer(server: http.Server, opts: TerminalServerOp
 
   wss.on('connection', (ws, req) => {
     const { searchParams } = new URL(req.url || '/', `http://${req.headers.host}`);
+
+    if (isTerminalExecBlocked(opts.noExec)) {
+      ws.close(4403, 'command execution is disabled by --no-exec');
+      return;
+    } else {
+      // Execution allowed — the pane may spawn below.
+    }
 
     const rawPaneId = searchParams.get('paneId') || `pane-${Math.random().toString(36).slice(2)}`;
     if (!isValidPaneId(rawPaneId)) {
@@ -289,8 +317,13 @@ export function attachTerminalServer(server: http.Server, opts: TerminalServerOp
       }
       if (!session || !session.pty) return;
       if (msg.type === 'input' && typeof msg.data === 'string') {
-        if (msg.data.length > 4096) return;
-        session.pty.write(msg.data);
+        if (isTerminalExecBlocked(opts.noExec)) {
+          return;
+        } else if (msg.data.length > 4096) {
+          return;
+        } else {
+          session.pty.write(msg.data);
+        }
       } else if (msg.type === 'resize' && Number.isFinite(msg.cols) && Number.isFinite(msg.rows)) {
         const clamped = clampTerminalSize(msg.cols, msg.rows);
         try {

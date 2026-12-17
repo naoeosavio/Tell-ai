@@ -72,12 +72,16 @@ export function custom_headers(config: SDKConfig): Record<string, string> {
   return { ...(config.headers?.[CUSTOM_VENDOR] ?? {}) };
 }
 
+/** Timeout for the model list request, in milliseconds. */
+export const CUSTOM_LIST_MODELS_TIMEOUT_MS = 10_000;
+
 /**
  * Lists the model ids an OpenAI-compatible endpoint exposes (`GET /models`),
  * annotated with the wire each one would be called with.
  *
  * A malformed payload is reported as a clear error (never a raw `TypeError`),
- * and duplicate ids are collapsed.
+ * and duplicate ids are collapsed. The pin in `wires.custom` fixes the wire
+ * for all ids, the same as for a call. The request has a timeout.
  *
  * @param config - Injected keys/urls; the custom key and URL must be present.
  * @returns Model ids sorted alphabetically.
@@ -91,9 +95,21 @@ export async function list_custom_models(config: SDKConfig): Promise<CustomModel
   if (!api_key) {
     throw new Error(`vendor "${CUSTOM_VENDOR}" requires keys.${CUSTOM_VENDOR} (CLI env: CUSTOM_API_KEY)`);
   }
-  const response = await fetch(`${base_url.replace(/\/+$/, '')}/models`, {
-    headers: { Authorization: `Bearer ${api_key}`, 'User-Agent': CUSTOM_USER_AGENT, ...custom_headers(config) },
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${base_url.replace(/\/+$/, '')}/models`, {
+      headers: { Authorization: `Bearer ${api_key}`, 'User-Agent': CUSTOM_USER_AGENT, ...custom_headers(config) },
+      signal: AbortSignal.timeout(CUSTOM_LIST_MODELS_TIMEOUT_MS),
+    });
+  } catch (error) {
+    if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+      throw new Error(
+        `vendor "${CUSTOM_VENDOR}" model list failed: timed out after ${CUSTOM_LIST_MODELS_TIMEOUT_MS}ms`,
+      );
+    } else {
+      throw error;
+    }
+  }
   if (!response.ok) {
     throw new Error(`vendor "${CUSTOM_VENDOR}" model list failed: HTTP ${response.status}`);
   }
@@ -112,5 +128,5 @@ export async function list_custom_models(config: SDKConfig): Promise<CustomModel
       ids.add(id);
     }
   }
-  return [...ids].sort().map((id) => ({ id, wire: resolve_wire(id) }));
+  return [...ids].sort().map((id) => ({ id, wire: config.wires?.[CUSTOM_VENDOR] ?? resolve_wire(id) }));
 }

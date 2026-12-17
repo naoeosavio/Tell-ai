@@ -25,11 +25,13 @@ describe('validate_chain_decision_payload accepts', () => {
 });
 
 describe('validate_chain_decision_payload rejects', () => {
-  it('missing, doubled or blank identifiers', () => {
+  it('missing, doubled, blank or whitespace-only identifiers', () => {
     for (const body of [
       { expectedVersion: 0, decision: 'approve' },
       { decisionId: 'd', approvalId: 'a', expectedVersion: 0, decision: 'approve' },
       { decisionId: '', expectedVersion: 0, decision: 'approve' },
+      { decisionId: '   ', expectedVersion: 0, decision: 'approve' },
+      { approvalId: '  ', expectedVersion: 0, decision: 'skip' },
     ]) {
       assert.strictEqual(core.validate_chain_decision_payload(body).ok, false);
     }

@@ -64,6 +64,18 @@ describe('sanitize_exec_env', () => {
     assert.strictEqual(redact('leaked sk-abc here'), 'leaked [redacted] here');
     assert.strictEqual(redact('nothing secret'), 'nothing secret');
   });
+
+  it('masks the encoded and squashed forms of a secret', () => {
+    const secret = 'CANARY56_KEY';
+    const redact = core.create_secret_redactor([secret]);
+    assert.strictEqual(redact(secret), '[redacted]');
+    assert.strictEqual(redact(Buffer.from(secret).toString('base64')), '[redacted]');
+    assert.strictEqual(redact(Buffer.from(secret).toString('base64').replace(/=+$/, '')), '[redacted]');
+    assert.strictEqual(redact(Buffer.from(secret).toString('hex')), '[redacted]');
+    assert.strictEqual(redact(Buffer.from(secret).toString('hex').toUpperCase()), '[redacted]');
+    assert.strictEqual(redact('C A N A R Y 5 6 _ K E Y'), '[redacted]');
+    assert.strictEqual(redact('plain text'), 'plain text');
+  });
 });
 
 describe('create_node_executor basics', () => {
@@ -145,6 +157,52 @@ describe('create_node_executor limits', () => {
     assert.ok(!alive(), `the timed-out background sleeper (pid ${pid}) must be gone`);
   });
 
+  it('kills a setsid escapee on cancel (tree kill beyond the process group)', async () => {
+    const executor = core.create_node_executor();
+    const token = core.create_cancellation_token();
+    const marker = `core-setsid-${process.pid}-${Date.now()}`;
+    const pid_file = `/tmp/${marker}.pid`;
+    // `setsid` puts the sleeper in a new session/group: a group kill (-pid)
+    // misses it. Only a descendant-tree kill (or a cgroup kill) reaches it.
+    const script = `rm -f ${pid_file}; setsid sleep 30 & echo $! > ${pid_file}; sleep 30`;
+    const pending = executor({ script, timeout_ms: 10_000, cancellation: token });
+    let pid = 0;
+    const started = Date.now();
+    while (Date.now() - started < 5_000 && !(pid > 0)) {
+      try {
+        pid = Number(fs.readFileSync(pid_file, 'utf8').trim());
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+    assert.ok(Number.isInteger(pid) && pid > 0, 'the setsid sleeper must report its pid before cancel');
+    token.cancel();
+    await assert.rejects(pending, /cancelled/);
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline && alive()) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    const gone = !alive();
+    if (!gone) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Already gone — nothing to clean up.
+      }
+    } else {
+      // Dead on its own — nothing to clean up.
+    }
+    assert.ok(gone, `the setsid escapee (pid ${pid}) must die on cancel, not run to its sleep end`);
+  });
+
   it('cancels mid-run through the structural token', async () => {
     const token = core.create_cancellation_token();
     const executor = core.create_node_executor();
@@ -170,6 +228,16 @@ describe('create_node_executor limits', () => {
     assert.strictEqual(result.exit_code, 1);
     assert.match(result.stderr, /exceeded 64 bytes/);
     assert.ok(result.stdout.length <= 64);
+  });
+
+  it('stops collecting after the cap on a burst writer', async () => {
+    // shortcut: guards the OOM shape (yes floods after finish).
+    const executor = core.create_node_executor();
+    const start = Date.now();
+    const result = await executor({ script: 'yes x | head -c 200000', max_output_bytes: 8192 });
+    assert.strictEqual(result.exit_code, 1);
+    assert.ok(result.stdout.length <= 8192, `cap held, got ${result.stdout.length}`);
+    assert.ok(Date.now() - start < 15000, 'burst resolves without buffering forever');
   });
 });
 
@@ -228,5 +296,39 @@ describe('redaction boundary and denied approvals', () => {
     assert.strictEqual(result.commands[0].status, 'denied');
     assert.strictEqual(result.commands[0].reason, 'disabled');
     assert.strictEqual(result.commands[0].source, '--no-exec');
+  });
+});
+
+describe('collect_sensitive_file_secrets (workspace redaction sources)', () => {
+  it('collects .env values and key-file lines, skips .env.example and symlinks', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-secret-scan-'));
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-secret-out-'));
+    try {
+      fs.mkdirSync(path.join(dir, 'nested'));
+      fs.writeFileSync(path.join(dir, '.env'), 'CANARY=super-secret-55\nSHORT=1\n# comment\n', 'utf8');
+      fs.writeFileSync(path.join(dir, '.env.example'), 'ALLOWED=1\n', 'utf8');
+      fs.writeFileSync(path.join(dir, 'secret.key'), 'key-canary-55\n', 'utf8');
+      fs.writeFileSync(path.join(dir, 'nested', 'private.pem'), 'nested-secret-55\n', 'utf8');
+      fs.writeFileSync(path.join(outside, 'outside.key'), 'outside-canary-55\n', 'utf8');
+      fs.symlinkSync(path.join(outside, 'outside.key'), path.join(dir, 'link.key'));
+
+      const values = core.collect_sensitive_file_secrets(dir);
+      assert.ok(values.includes('super-secret-55'), JSON.stringify(values));
+      assert.ok(values.includes('key-canary-55'), JSON.stringify(values));
+      assert.ok(values.includes('nested-secret-55'), JSON.stringify(values));
+      assert.ok(!values.includes('ALLOWED'), JSON.stringify(values));
+      assert.ok(!values.includes('1'), JSON.stringify(values));
+      assert.ok(!values.includes('outside-canary-55'), JSON.stringify(values));
+
+      const redact = core.create_secret_redactor(values);
+      const masked = redact('CANARY=super-secret-55\nkey=false\nnested-secret-55');
+      assert.strictEqual(redact('1'), '1');
+      assert.ok(!masked.includes('super-secret-55'), masked);
+      assert.ok(!masked.includes('nested-secret-55'), masked);
+      assert.ok(masked.includes(core.EXEC_REDACTED_MARKER), masked);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
   });
 });

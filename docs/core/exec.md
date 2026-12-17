@@ -4,7 +4,7 @@
 
 ## Execution
 
-* Shell: `EXEC_SHELL` (`/bin/bash`), spawned as `bash -c <script>` with `detached: true` so the whole process group can be killed (`SIGTERM`, then `SIGKILL` after `EXEC_KILL_GRACE_MS` = 2 s).
+* Shell: `EXEC_SHELL` (`/bin/bash`), spawned as `bash -c <script>` with `detached: true` so the whole process group can be killed (`SIGTERM`, then `SIGKILL` after `EXEC_KILL_GRACE_MS` = 2 s). The kill walks layers: a probed cgroup v2 `cgroup.kill` when the host allows it, then every descendant from `/proc` (deepest first — this reaches a `setsid` escapee, which keeps its `ppid`), then the process group. A double-fork daemon without a cgroup still escapes; that residual is documented, not hidden.
 * cwd: `resolve_exec_cwd` (defaults to `process.cwd()`), resolved to its realpath, fail-closed when missing or not a directory.
 * Timeout: per-call `timeout_ms`, else the host default, else `EXEC_DEFAULT_TIMEOUT_MS` (120 s, alias of the limits owner). Expiry reports exit `EXEC_TIMEOUT_EXIT_CODE` (124) with `format_timeout_message(script, timeout_ms)` — the script travels with the message because it becomes model context. See [runtime-limits.md](runtime-limits.md).
 * Buffer: per-call `max_output_bytes`, else the host default, else `EXEC_MAX_OUTPUT_BYTES` (32 Mi, the internal accumulation cap — not the delivered-output cap). Overflow kills the group and finishes with exit 1 plus an `output exceeded N bytes` note.
