@@ -728,8 +728,11 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
       await save_turn(message, text);
       // Persist the skip record beside the turn: a resumed round reloads
       // history from storage, so the decline must be there (LOOP-1) — the
-      // follow-up message then carries only the new instruction.
-      await storage.appendLog(DEFAULT_STORAGE_KEY, `\n${record}`);
+      // follow-up message then carries only the new instruction. A user
+      // skip stores the hosts' `Skipped by user:` wording (one vocabulary
+      // in prompt, log and stderr); other statuses keep the status record.
+      const stored_record = status === 'skipped' ? format_command_skipped(script) : record;
+      await storage.appendLog(DEFAULT_STORAGE_KEY, `\n${stored_record}`);
       return { status: 'completed', text, timeline, commands: [command] };
     }
 
