@@ -1366,7 +1366,8 @@ function should_resume_after_decline(result: TellResult): boolean {
  * @param contextPath - The context file saves land in.
  * @param previousContext - The seeded context text of this run.
  * @param redact - Optional secret redactor for records and logs.
- * @returns The final visible answer text.
+ * @returns The final visible answer text and whether the run failed
+ *   (the caller owns the exit-code mapping).
  */
 async function run_response_loop(
   ai: AskInstance,
@@ -1375,7 +1376,7 @@ async function run_response_loop(
   contextPath: string,
   previousContext: string,
   redact?: Redactor,
-): Promise<string> {
+): Promise<{ text: string; failed: boolean }> {
   const token = create_cancellation_token();
   active_run_token = token;
   try {
@@ -1396,7 +1397,7 @@ async function run_response_loop_inner(
   contextPath: string,
   previousContext: string,
   redact?: Redactor,
-): Promise<string> {
+): Promise<{ text: string; failed: boolean }> {
   // The execution contract is built once from the resolved limits (single
   // owner in `@tell-ai/core`): timeout/buffer flow to the injected
   // executor, the output cap to delivered text, rounds to the loop budget.
@@ -1742,31 +1743,29 @@ async function run_response_loop_inner(
   // Surface the runtime-owned budget warning once (the runner-owned path
   // already warned inside the wrapper above; this covers the runtime block).
   warn_delegation_budget_once(result.timeline);
-  // Chain mode resumes after declined commands with the legacy feedback
-  // (conversation plus instruction); executed/failed rounds already iterate
-  // inside the core loop. The total stays capped on turns, not commands:
-  // the resume check reads the latest run only, so a clean follow-up must
-  // stop even when an earlier round declined.
+  // Chain mode resumes after declined commands; executed/failed rounds
+  // already iterate inside the core loop. The total stays capped on turns,
+  // not commands: the resume check reads the latest run only, so a clean
+  // follow-up must stop even when an earlier round declined.
   let latest = result;
   while (state.autoContinue && parent_turns < chain_budget && should_resume_after_decline(latest)) {
-    // LOOP-1: the shared storage already carries the whole history, so the
-    // resume message is only what storage never kept — the skipped record
-    // the decline callback just appended (the timeline's last entry) —
-    // plus the repeat ban. Re-sending `conversation_text(state)` would
-    // duplicate every turn on top of the stored context.
-    const skipped_record = state.timeline[state.timeline.length - 1] ?? '';
-    const feedback = `${skipped_record}\n\n${RESUME_INSTRUCTION}`;
+    // LOOP-1: the shared storage carries the whole history including the
+    // skipped record (the runtime persists it beside the turn), so the
+    // resume message is only the new instruction.
+    const feedback = RESUME_INSTRUCTION;
     runtime = create_runtime(chain_budget - parent_turns);
     latest = await runtime.run(feedback);
     warn_delegation_budget_once(latest.timeline);
     result = merge_tell_results(result, latest);
   }
   // LOOP-4: a failed run keeps its partial answer (printed below); surface
-  // the recorded model error here and fail the exit code at the end, so the
-  // partial text reaches stdout instead of dying in the caller's catch.
+  // the typed model error here, so the partial text reaches stdout instead
+  // of dying in the caller's catch. The caller owns the exit code.
   let run_failed = result.status === 'failed';
   if (run_failed) {
-    const failure = result.timeline.find((line) => line.startsWith('Model error'));
+    const scraped = result.timeline.find((line) => line.startsWith('Model error'));
+    const failure =
+      result.error !== undefined ? `Model error: ${result.error}` : scraped !== undefined ? scraped : undefined;
     if (failure !== undefined && !state.silent) {
       process.stderr.write(`\x1b[31m${failure}\x1b[0m\n`);
       append_log(log, failure);
@@ -1849,14 +1848,9 @@ async function run_response_loop_inner(
   } else {
     // No visible text: the caller warns about it.
   }
-  if (run_failed) {
-    process.exitCode = EXIT_MODEL_ERROR;
-  } else {
-    // Completed run: the caller's empty-answer warning owns the message.
-  }
-  // The caller warns when the answer is empty; the loop owns the print so it
-  // always lands on the clean line.
-  return visible_answer;
+  // The caller warns when the answer is empty and owns the exit code; the
+  // loop owns the print so it always lands on the clean line.
+  return { text: visible_answer, failed: run_failed };
 }
 
 async function maybe_summarize_context(
@@ -2382,6 +2376,7 @@ async function run_tell(
 
   let ai: AskInstance | null = null;
   let final_answer = '';
+  let run_failed = false;
   if (is_erase) {
     mark_progress_region();
   } else {
@@ -2426,7 +2421,9 @@ async function run_tell(
       // The pipe fallback prints no progress line.
     }
     lock_process_environment();
-    final_answer = await run_response_loop(ai, state, log, context_path, previous_context, redact);
+    const loop_result = await run_response_loop(ai, state, log, context_path, previous_context, redact);
+    final_answer = loop_result.text;
+    run_failed = loop_result.failed;
   } catch (error) {
     // Erase the progress before the error, then drop a task that never ran.
     erase_progress_region();
@@ -2444,12 +2441,17 @@ async function run_tell(
   if (save_context) {
     await maybe_summarize_context(ai, state, previous_context, context_path);
   }
-  if (final_answer.trim() === '') {
-    // The model can stay silent after the final-answer ask; say so, or the run
-    // ends with a blank terminal and looks broken. STR-6: never exit 0 on an
-    // empty answer (a model failure above already set the same code).
-    process.stderr.write('\x1b[33mNo visible answer — the model returned no text.\x1b[0m\n');
+  // Single exit-code owner: a failed run or an empty answer exits 1
+  // (STR-6 — never a silent exit 0). A failed run already printed its
+  // `Model error:` line inside the loop; the warning below is only for a
+  // completed run that still has nothing visible.
+  if (run_failed || final_answer.trim() === '') {
     process.exitCode = EXIT_MODEL_ERROR;
+    if (!run_failed) {
+      process.stderr.write('\x1b[33mNo visible answer — the model returned no text.\x1b[0m\n');
+    } else {
+      // The loop already reported the failure (or the pipe exit code is the signal).
+    }
   } else {
     // The loop already printed it (stream, or console.log after the erase).
   }

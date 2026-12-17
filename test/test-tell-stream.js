@@ -529,7 +529,9 @@ async function test_chain_tty_decline_skips_and_resumes() {
   assert_includes(result.stderr, '? Command requested: echo hi');
   assert_includes(result.stderr, 'Command skipped by user.');
   assert.strictEqual(result.tellCalls.length, 2, 'one run plus one resume');
-  assert_includes(result.tellMessages[1], 'Skipped by user:');
+  // The skip record now travels in storage (Previous context), not in the
+  // resume message itself — only the instruction is new.
+  assert_includes(result.tellMessages[1], 'Command skipped:');
   assert_includes(result.tellMessages[1], 'Do not request the command above again.');
   assert.deepStrictEqual(result.execCalls, []);
   assert_includes(result.stdout, 'All good.');
@@ -689,7 +691,7 @@ async function test_resume_after_decline_sends_only_the_new_feedback() {
   const resume_prompt = result.tellMessages[1];
   assert.strictEqual(resume_prompt.split('echo hi').length - 1, 1, 'the declined script appears once');
   assert.strictEqual(resume_prompt.split('run it').length - 1, 1, 'the original prompt appears once');
-  assert_includes(resume_prompt, 'Skipped by user:');
+  assert_includes(resume_prompt, 'Command skipped:');
   assert_includes(resume_prompt, 'Do not request the command above again.');
 }
 
@@ -723,9 +725,10 @@ async function test_final_answer_ask_is_one_documented_extra_turn() {
 async function test_empty_answer_without_commands_fails() {
   const result = await run_tell(['d', 'hello'], '');
   // STR-6: an empty/think-only reply with nothing run is an explicit
-  // failure, never a silent exit 0.
+  // failure, never a silent exit 0. Single-turn cap leaves no room for
+  // the loop retry, so the typed error is the one reported line.
   assert.strictEqual(result.exitCode, 1, 'an empty answer exits with EXIT_MODEL_ERROR');
-  assert_includes(result.stderr, 'No visible answer');
+  assert_includes(result.stderr, 'Model error: empty response');
 }
 
 async function test_empty_answer_after_a_command_asks_for_the_final() {

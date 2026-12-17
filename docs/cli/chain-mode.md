@@ -28,14 +28,14 @@ The first call uses `{ chain: autoContinue }` so the system prompt advertises mu
 ## Feedback and termination
 
 * `conversation_text` = `timeline.join('\n')` (mirrored from callbacks for logs, context saves and resume prompts).
-* Chain feedback is owned by `packages/core/src/loop-feedback.ts` (`format_command_result`, re-exported by `loop.ts` as `build_loop_feedback`): `Executed command:\n<script>\nOutput:\n<output>` (or the `Command failed (exit code N)` variant with the `FAILED` self-healing prefix) plus `Request another command with <RUN> tags if needed; otherwise answer without <RUN> tags.` Cancelled and skipped rounds use `Command cancelled:` / `Skipped by user:` from the same owner, and `split_context_turns` (`runtime-limits.ts`) splits every one of those headers, so context truncation never cuts a record in half. History travels through the storage port. A decline resume sends only the new skipped record plus the repeat ban (LOOP-1). The resume does not re-send the full conversation. The storage already holds the history.
+* Chain feedback is owned by `packages/core/src/loop-feedback.ts` (`format_command_result`, re-exported by `loop.ts` as `build_loop_feedback`): `Executed command:\n<script>\nOutput:\n<output>` (or the `Command failed (exit code N)` variant with the `FAILED` self-healing prefix) plus `Request another command with <RUN> tags if needed; otherwise answer without <RUN> tags.` Cancelled and skipped rounds use `Command cancelled:` / `Skipped by user:` from the same owner, and `split_context_turns` (`runtime-limits.ts`) splits every one of those headers, so context truncation never cuts a record in half. History travels through the storage port. The runtime persists the skip record beside the turn. A decline resume sends only the repeat ban (LOOP-1). The resume does not re-send the conversation or the record. The storage already holds both.
 * Stop when no scripts are requested, approval declines without chain resume, or the model-turn cap is hit (stderr warns `Chain limit reached (N); asking for final answer.` + `ignoring further requested commands.`, with the effective `--max-chain` cap, never the default).
 * Default (non-chain) mode runs at most one model turn (`max_rounds: 1`); when commands ran but the visible answer is empty, one extra model call without `<RUN>` guarantees a visible answer. Guarantees a visible answer even when the model only emitted commands.
 
 ## Model failure, empty answers and the final-answer budget
 
 * A model failure in any round fails the run. The partial answer stays on stdout. The exit code is `1` (LOOP-4).
-* An empty answer with no commands fails the run. The exit code is `1`. The CLI prints a `No visible answer` warning (STR-6).
+* An empty answer with no commands spends one plain-text retry in the loop. A second empty answer fails the run. The exit code is `1` (STR-6). The CLI prints one error line only.
 * An empty answer after commands triggers the final-answer ask. The ask has no `<RUN>` tags.
 * The cap counts loop turns. The host final-answer ask is one extra turn past `--max-chain` (LOOP-2). The CLI host and the Web host use this rule.
 * With `-q --stream` on a terminal, the final answer prints exactly once (LOOP-3).

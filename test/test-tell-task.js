@@ -1042,7 +1042,9 @@ async function test_chain_without_task_ignores_delegation_tag() {
   try {
     const result = await run_tell(['d', '--chain', 'hello'], '<DELEGATE>do something</DELEGATE>', { dir });
     // The tag is inert without task mode: no child model call, no file.
-    assert.strictEqual(result.tellCalls.length, 1);
+    // The stripped-empty reply spends the plain-text retry (STR-6
+    // follow-up) and fails empty — still no child, no task file.
+    assert.strictEqual(result.tellCalls.length, 2);
     assert.deepStrictEqual(list_task_ids(result.home), []);
     assert.strictEqual(result.execCalls.length, 0);
   } finally {

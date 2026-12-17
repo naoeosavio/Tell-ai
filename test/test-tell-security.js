@@ -744,14 +744,16 @@ describe('tell security chain', () => {
   it('keeps delegation tags inert without task mode', async () => {
   // Delegation is task-only (task_051): a plain `--chain` run never teaches
   // the tag, so a tag-only answer is inert — no child model call, no record.
-  // The task suite covers the delegation path itself.
+  // The task suite covers the delegation path itself. The stripped-empty
+  // text now spends the loop plain-text retry (STR-6 follow-up) instead of
+  // ending silently empty; the retry is a parent turn, never a child.
   const result = await runTell(['d', '--chain', 'investigate'], [
     '<DELEGATE>\nlist files\n</DELEGATE>',
     'child findings',
   ]);
   assert.deepStrictEqual(result.execCalls, []);
-  assert.strictEqual(result.tellMessages.length, 1);
-  assert.strictEqual(result.stdout, '');
+  assert.strictEqual(result.tellMessages.length, 2);
+  assert.strictEqual(result.stdout, 'child findings\n');
   });
 
   }); // chain
