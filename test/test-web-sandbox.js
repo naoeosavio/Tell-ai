@@ -4637,6 +4637,104 @@ describe('web sandbox: chain final answer, reasoning, execute join', () => {
     });
   });
 
+  describe('final answer on the no-script exit after commands (task_083 follow-up)', () => {
+    let stub;
+    let handle;
+    let base;
+
+    before(async () => {
+      // The stub sees only the last message, so the run marker cannot
+      // travel to the final ask: count final asks instead (the recovery
+      // test runs first and consumes ask #1).
+      let final_asks = 0;
+      stub = await startDelegateStub((content) => {
+        if (content.includes('Provide the final visible answer now')) {
+          final_asks += 1;
+          return final_asks === 1 ? 'final answer after empty reply' : '';
+        } else if (content.includes('Executed command:')) {
+          return '';
+        } else {
+          return '<RUN>echo STEP_0</RUN>';
+        }
+      });
+      handle = bootDelegate(['-m', 'q', '-y'], {
+        LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1`,
+      });
+      base = await handle.basePromise;
+    });
+
+    after(async () => {
+      await shutdown(handle);
+      stub.server.closeAllConnections?.();
+      stub.server.close();
+    });
+
+    it('asks for the final answer when the post-command reply is empty', async () => {
+      const res = await postJson(base, '/api/chain', { messages: [{ role: 'user', content: 'start FINALRECOVER' }] });
+      assert.strictEqual(res.status, 200);
+      const run = await res.json();
+      assert.strictEqual(run.status, 'completed');
+      assert.strictEqual(run.text, 'final answer after empty reply');
+      assert.ok(run.events.some((e) => e.type === 'executed'), 'the command ran first');
+      assert.ok(
+        run.events.some((e) => e.type === 'message' && e.text === 'final answer after empty reply'),
+        'the final ask reached the event log on the no-script exit',
+      );
+    });
+
+    it('fails honestly when the final ask also comes back empty', async () => {
+      const res = await postJson(base, '/api/chain', { messages: [{ role: 'user', content: 'start FINALEMPTY' }] });
+      assert.strictEqual(res.status, 200);
+      const run = await res.json();
+      assert.strictEqual(run.status, 'failed');
+      assert.ok(run.text.includes('empty response'), 'the failure names the empty response');
+      assert.ok(run.events.some((e) => e.type === 'error'), 'an error event lands on the snapshot');
+      assert.ok(!run.events.some((e) => e.type === 'completed'), 'no completed event after work with no answer');
+    });
+  });
+
+  describe('final answer on the denial exit after commands (task_083 unification)', () => {
+    let stub;
+    let handle;
+    let base;
+
+    before(async () => {
+      stub = await startDelegateStub((content) => {
+        if (content.includes('Provide the final visible answer now')) {
+          return 'final answer after denial';
+        } else if (content.includes('Executed command:')) {
+          return '<RUN>sudo ls /</RUN>';
+        } else {
+          return '<RUN>echo STEP_0</RUN>';
+        }
+      });
+      handle = bootDelegate(['-m', 'q', '-y'], {
+        LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1`,
+      });
+      base = await handle.basePromise;
+    });
+
+    after(async () => {
+      await shutdown(handle);
+      stub.server.closeAllConnections?.();
+      stub.server.close();
+    });
+
+    it('asks for the final answer when a denial ends the run empty', async () => {
+      const res = await postJson(base, '/api/chain', { messages: [{ role: 'user', content: 'start' }] });
+      assert.strictEqual(res.status, 200);
+      const run = await res.json();
+      assert.strictEqual(run.status, 'completed');
+      assert.strictEqual(run.text, 'final answer after denial');
+      assert.ok(run.events.some((e) => e.type === 'executed'), 'the safe command ran first');
+      assert.ok(run.events.some((e) => e.type === 'denied'), 'the high-risk denial is on the record');
+      assert.ok(
+        run.events.some((e) => e.type === 'message' && e.text === 'final answer after denial'),
+        'the unified finish asked on the denial exit',
+      );
+    });
+  });
+
   describe('final answer is idempotent per run (F7)', () => {
     // A direct chain-store probe: markFinalAsked refuses a second mark.
     it('marks the final ask once per run id (per-run flag)', () => {

@@ -22,8 +22,7 @@ import {
   extract_escalation_justification,
   needs_final_answer,
   new_task_run_id,
-  RESEARCH_HEADER,
-  SUBTASK_HEADER,
+  is_delegation_record_header,
   create_cancellation_token,
   create_delegation_runner,
   create_node_executor,
@@ -97,6 +96,7 @@ import {
   CHAIN_MAX_TEXT_CHARS,
   CHAIN_TTL_MS,
   CHAIN_WAIT_MAX_SECONDS,
+  EMPTY_RESPONSE_MESSAGE,
   type ChainConfirmError,
   type ChainRunSnapshot,
   createChainStore,
@@ -2316,6 +2316,70 @@ async function runChainScript(runId: string, script: string): Promise<void> {
  * @returns The fresh snapshot, or null when the run expired mid-flight.
  */
 async function advanceChainRun(runId: string, modelSpec: string, system: string): Promise<ChainRunSnapshot | null> {
+  /**
+   * The one finish path for every loop exit (no script, denial,
+   * delegation refused fg/bg, cap): asks once for the final visible
+   * answer when work ran but the text is empty (CLI parity, F7), then
+   * completes. A still-empty finish after work, with no denial
+   * explanation or delegation record visible, fails instead (CLI
+   * exit-1 parity) rather than completing empty after commands.
+   *
+   * @param visible - Visible text of the ending turn.
+   * @param notice - Optional completed-event text (cap notice at the cap).
+   * @returns The terminal snapshot (or the live one when the run died).
+   */
+  async function finish_chain_run(visible: string, notice?: string): Promise<ChainRunSnapshot | null> {
+    const current = chainStore.getRun(runId);
+    if (current === null || current.status !== 'running') {
+      return current;
+    } else {
+      const commands_ran = current.events.some((event) => event.type === 'executed' || event.type === 'failed');
+      const delegated = current.events.some(
+        (event) => event.type === 'message' && event.text !== undefined && is_delegation_record_header(event.text),
+      );
+      const informative =
+        delegated || current.events.some((event) => event.type === 'denied' && (event.text?.trim() ?? '') !== '');
+      let text = visible;
+      if (
+        // CLI `result.text` parity: a tag-only answer strips to empty, so a
+        // `<RUN>` at the cap still asks for the final visible answer.
+        needs_final_answer({ commands_ran, delegated, text: strip_run_tags(visible) }) &&
+        chainStore.markFinalAsked(runId) === true
+      ) {
+        chainStore.pushMessage(runId, { role: 'user', content: FINAL_ANSWER_INSTRUCTION });
+        let reply: { text: string; reasoning: string | null };
+        try {
+          reply = await generateOnce(modelSpec, chainStore.messagesOf(runId), system);
+        } catch (error: unknown) {
+          // Guarded final call (WEB-2): a provider failure fails the run with
+          // a consultable snapshot, never a raw 500 with the run left running.
+          return chainStore.failRun(runId, model_error_message(error) || 'AI generation failed');
+        }
+        // A cancel that landed during the final model call wins, like in the
+        // loop body above: never append to a run that is no longer live.
+        const live_run = chainStore.getRun(runId);
+        if (live_run === null || live_run.status !== 'running') {
+          return live_run;
+        } else {
+          // Still live — record the final answer below.
+        }
+        text = strip_delegation_tags(strip_think_tags(reply.text));
+        chainStore.pushMessage(runId, { role: 'assistant', content: text });
+        chainStore.setText(runId, text);
+        chainStore.appendEvent(runId, { type: 'message', text });
+      } else {
+        // Nothing ran, an answer already exists, or the ask already happened.
+      }
+      if (strip_run_tags(text).trim() === '' && (commands_ran || delegated) && !informative) {
+        return chainStore.failRun(runId, EMPTY_RESPONSE_MESSAGE);
+      } else {
+        // One `completed` event per run (WEB-11): the notice rides the event
+        // the store stamps. A silently empty completion with no work at
+        // all converts to `failed` inside the store (STR-6).
+        return chainStore.completeRun(runId, text, notice);
+      }
+    }
+  }
   for (;;) {
     const current = chainStore.getRun(runId);
     if (current === null || current.status !== 'running' || current.rounds >= CHAIN_ROUND_CAP) {
@@ -2396,14 +2460,14 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
                 type: 'denied',
                 text: `${bgKind} delegation refused: ${delegated.reason}`,
               });
-              dropContinuationIfTerminal(runId, chainStore.completeRun(runId, bgVisible));
+              dropContinuationIfTerminal(runId, await finish_chain_run(bgVisible));
               return;
             } else if ('refused' in delegated) {
               chainStore.appendEvent(runId, {
                 type: 'denied',
                 text: delegation_budget_notice(DELEGATION_BUDGET),
               });
-              dropContinuationIfTerminal(runId, chainStore.completeRun(runId, bgVisible));
+              dropContinuationIfTerminal(runId, await finish_chain_run(bgVisible));
               return;
             } else {
               chainStore.pushMessage(runId, { role: 'user', content: delegated.record });
@@ -2444,13 +2508,13 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
           type: 'denied',
           text: `${delegation.kind} delegation refused: ${delegated.reason}`,
         });
-        return chainStore.completeRun(runId, visible_text);
+        return finish_chain_run(visible_text);
       } else if ('refused' in delegated) {
         chainStore.appendEvent(runId, {
           type: 'denied',
           text: delegation_budget_notice(DELEGATION_BUDGET),
         });
-        return chainStore.completeRun(runId, visible_text);
+        return finish_chain_run(visible_text);
       }
       chainStore.pushMessage(runId, { role: 'user', content: delegated.record });
       chainStore.appendEvent(runId, { type: 'message', text: delegated.record });
@@ -2459,7 +2523,9 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
     const scripts = extract_run_scripts(scan);
     const script = scripts[0];
     if (script === undefined) {
-      return chainStore.completeRun(runId, visible_text);
+      // No script this turn: finish through the shared path (final ask
+      // when work ran but the text is empty — CLI parity, not only at cap).
+      return finish_chain_run(visible_text);
     } else if (script.length > CHAIN_MAX_TEXT_CHARS) {
       // Oversized <RUN> (WEB-15): never execute it or park it under an
       // opaque failure — record the cap, tell the model, and continue so
@@ -2505,7 +2571,7 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
       // Contract wording: denied/disabled with --no-exec source, never
       // reason 'no-exec', and nothing is executed.
       chainStore.appendEvent(runId, { type: 'denied', script, text: 'disabled (--no-exec)' });
-      return chainStore.completeRun(runId, generated.text);
+      return finish_chain_run(generated.text);
     } else if (gate.action === 'deny') {
       if (escalation !== null) {
         chainStore.appendEvent(runId, { type: 'message', text: format_escalation_request(script, escalation) });
@@ -2513,7 +2579,7 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
         // No escalation asked — the denial is the only decision event.
       }
       chainStore.appendEvent(runId, { type: 'denied', script, text: 'high-risk: blocked without execution' });
-      return chainStore.completeRun(runId, generated.text);
+      return finish_chain_run(generated.text);
     } else if (gate.action === 'execute') {
       // Auto-Run (`-y`): the server executes the safe command itself instead
       // of pausing for an approval the operator already granted. Failures
@@ -2551,50 +2617,9 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
   if (capped === null || capped.status !== 'running') {
     return capped;
   } else {
-    // CLI parity (F7): commands or delegations ran and the visible answer is
-    // empty — ask ONCE for the final answer before completing, never leave
-    // the chat on an empty reply. The per-run flag (`markFinalAsked`) keeps
-    // the request idempotent across re-entries.
-    const commands_ran = capped.events.some((event) => event.type === 'executed' || event.type === 'failed');
-    const delegated = capped.events.some(
-      (event) =>
-        event.type === 'message' &&
-        (event.text?.startsWith(RESEARCH_HEADER) === true || event.text?.startsWith(SUBTASK_HEADER) === true),
-    );
-    if (
-      // CLI `result.text` parity: a tag-only answer strips to empty, so a
-      // `<RUN>` at the cap still asks for the final visible answer.
-      needs_final_answer({ commands_ran, delegated, text: strip_run_tags(capped.text) }) &&
-      chainStore.markFinalAsked(runId) === true
-    ) {
-      chainStore.pushMessage(runId, { role: 'user', content: FINAL_ANSWER_INSTRUCTION });
-      let reply: { text: string; reasoning: string | null };
-      try {
-        reply = await generateOnce(modelSpec, chainStore.messagesOf(runId), system);
-      } catch (error: unknown) {
-        // Guarded final call (WEB-2): a provider failure fails the run with
-        // a consultable snapshot, never a raw 500 with the run left running.
-        return chainStore.failRun(runId, model_error_message(error) || 'AI generation failed');
-      }
-      // A cancel that landed during the final model call wins, like in the
-      // loop body above: never append to a run that is no longer live.
-      const live_run = chainStore.getRun(runId);
-      if (live_run === null || live_run.status !== 'running') {
-        return live_run;
-      } else {
-        // Still live — record the final answer below.
-      }
-      const final_text = strip_delegation_tags(strip_think_tags(reply.text));
-      chainStore.pushMessage(runId, { role: 'assistant', content: final_text });
-      chainStore.setText(runId, final_text);
-      chainStore.appendEvent(runId, { type: 'message', text: final_text });
-    } else {
-      // Nothing ran, an answer already exists, or the ask already happened.
-    }
-    // One `completed` event per run (WEB-11): the notice rides the event
-    // the store stamps, instead of a second append before it. A silently
-    // empty completion converts to `failed` inside the store (STR-6).
-    return chainStore.completeRun(runId, undefined, chain_limit_notice(CHAIN_ROUND_CAP));
+    // Cap reached: finish through the shared path (the final ask lives
+    // there now, F7) with the cap notice riding the completed event.
+    return finish_chain_run(capped.text, chain_limit_notice(CHAIN_ROUND_CAP));
   }
 }
 

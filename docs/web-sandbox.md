@@ -365,6 +365,14 @@ the run (`Model error: empty response`). The store enforces this rule in
 `completeRun`. Every completion path funnels through that one method.
 A run with a denial explanation or an executed command completes normally.
 
+When a turn ends after commands or delegations with empty visible
+text, the server asks once for the final visible answer before
+completing. Every completion exit uses this same finish path: no
+script, denial, delegation refused (foreground and background), and
+the cap. If that ask also comes back empty and no denial or
+delegation record is visible, the run fails instead of completing
+empty after work.
+
 The local fallback is not a second implementation: it runs on the core's
 primitive loop (`run_primitive_loop`, browser entry of `@tell-ai/core`) with
 an injected turn that talks to this server — the round cap, the feedback
