@@ -553,8 +553,9 @@ the upgrade query string, so avoid exposing query strings in proxy logs.
   while the run advances. The server answers when the run changes. The
   card shows at once. A request with no `wait` value gets the snapshot
   at once. A short proxy timeout can sever the held request. The client
-  asks again. Set the proxy timeout above 20 seconds when you can. One
-  confirm route answers the child card and the parent card.
+  asks again. Set the proxy timeout above 20 seconds when you can. After
+  15 minutes with no answer, the client stops asking. One confirm route
+  answers the child card and the parent card.
 - **The model list shows the custom endpoint.** With `CUSTOM_BASE_URL`
   and `CUSTOM_API_KEY` set, the list adds one entry per endpoint model.
   Each entry selects `custom:<model>`. The same specs work in the CLI.

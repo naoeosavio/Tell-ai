@@ -188,6 +188,12 @@ interface ServerChainPending {
 const CHAIN_WAIT_SECONDS = 20;
 /** Pause before retrying a throttled snapshot request. */
 const CHAIN_WAIT_RETRY_MS = 2_000;
+/**
+ * Stop long-polling after this long with no answer at all (task_096).
+ * Mirrors the server run TTL: a run the server already expired needs no
+ * more polls, and any answer resets the clock.
+ */
+const CHAIN_POLL_MAX_MS = 15 * 60_000;
 
 export default function App({ onLogout }: { onLogout?: (() => void) | undefined }) {
   const {
@@ -805,11 +811,14 @@ export default function App({ onLogout }: { onLogout?: (() => void) | undefined 
   const pollServerChain = useCallback(
     async (runId: string): Promise<void> => {
       const generation = ++chainPollGenRef.current;
+      let failureSince = 0;
       for (;;) {
         if (chainPollGenRef.current !== generation) return;
+        if (failureSince !== 0 && Date.now() - failureSince > CHAIN_POLL_MAX_MS) return;
         let snapshot: ChainSnapshot;
         try {
           const res = await apiFetch(`/api/chain/${encodeURIComponent(runId)}?wait=${CHAIN_WAIT_SECONDS}`);
+          failureSince = 0;
           if (res.status === 429) {
             await new Promise((resolve) => setTimeout(resolve, CHAIN_WAIT_RETRY_MS));
             continue;
@@ -822,7 +831,9 @@ export default function App({ onLogout }: { onLogout?: (() => void) | undefined 
           // Network error (e.g. a short-timeout proxy severed the held
           // request): the server answers parked snapshots at once, so
           // asking again recovers the card. The generation guard above
-          // still stops the loop when the run is dropped.
+          // still stops the loop when the run is dropped, and the failure
+          // clock above stops it after a long outage with no answer.
+          if (failureSince === 0) failureSince = Date.now();
           await new Promise((resolve) => setTimeout(resolve, CHAIN_WAIT_RETRY_MS));
           continue;
         }

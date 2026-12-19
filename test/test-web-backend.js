@@ -1462,6 +1462,12 @@ test('task 082: dev server denies .tell at the Vite layer and no route uses the 
     /catch \{[^}]*continue/s.test(poll_slice),
     'a network error retries the long-poll instead of stopping it (task_095)',
   );
+  assert.ok(app.includes('CHAIN_POLL_MAX_MS'), 'the poll has a no-answer deadline (task_096)');
+  assert.ok(
+    /Date\.now\(\) - failureSince > CHAIN_POLL_MAX_MS/.test(poll_slice),
+    'continuous failure past the deadline stops the loop (task_096)',
+  );
+  assert.ok(/failureSince = 0/.test(poll_slice), 'any answer resets the failure clock (task_096)');
   assert.ok(server.includes('chainGetRateLimit'), 'replay polls keep their own rate budget (WEB-4)');
 });
 test('task 082 APPR-2: delegate confirm stores the terminal error for replay, never a null result', () => {
