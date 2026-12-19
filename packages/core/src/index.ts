@@ -139,6 +139,7 @@ export {
   format_research_result,
   format_skipped_feedback,
   format_subtask_result,
+  is_delegation_record_header,
   OUTPUT_SEPARATOR,
   parse_command_feedback,
   RESEARCH_HEADER,

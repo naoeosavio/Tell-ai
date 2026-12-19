@@ -17,6 +17,8 @@
 
 `format_command_feedback(script, output, exit_code, { with_instruction: true })` wraps the record for the next model turn: the record, plus the `COMMAND_FEEDBACK_FAILED_PREAMBLE` (`The command above FAILED. Analyze the error output and try a corrected approach.`) when the exit code is non-zero, plus the `COMMAND_FEEDBACK_INSTRUCTION` (`Request another command with <RUN> tags if needed; otherwise answer without <RUN> tags.`). The loop (`loop.ts:45-47`) builds every follow-up prompt through this helper — no host assembles the wording itself.
 
+Delegation records (`Research result:` / `Task result:`, optionally with a status such as `Research result (DONE):`) are formatted by `format_research_result` / `format_subtask_result` in `delegation.ts`. `is_delegation_record_header(line)` recognizes both forms. Hosts use this predicate to detect records. Prose that starts with the same words does not match.
+
 ## Parser
 
 `parse_command_feedback(text)` parses any wording this module formats back into `{ kind, script, output, exit_code }` (`executed` / `failed` / `skipped` / `cancelled`; exit code `null` when the text states none). It strips the round preamble and continuation line first, so full round feedback parses the same as a bare record. Anything else returns `null`. `split_context_turns` ([runtime-limits.md](runtime-limits.md)) recognizes every header here, so context truncation never cuts a record in half.

@@ -491,6 +491,17 @@ describe('convergence guards: no host restates a core owner', () => {
     assert.strictEqual(core.split_context_turns(timeline).length, 4);
   });
 
+  it('splits delegation records carrying a status header (task_083 follow-up)', () => {
+    const timeline = [
+      core.format_research_result('findings', 'no commands', 'DONE'),
+      core.format_subtask_result('built', '1 command, exit 0', 'DONE'),
+    ].join('\n\n');
+    const turns = core.split_context_turns(timeline);
+    assert.strictEqual(turns.length, 2, 'each status record starts its own turn');
+    assert.ok(turns[0].startsWith('Research result (DONE):'), turns[0].slice(0, 40));
+    assert.ok(turns[1].startsWith('Task result (DONE):'), turns[1].slice(0, 40));
+  });
+
   it('keeps one producer for the custom-instructions wording', () => {
     for (const file of ['packages/cli/src/tellrc.ts', 'packages/web/src/server/server.ts']) {
       const text = source(file);

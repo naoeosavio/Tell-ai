@@ -65,6 +65,26 @@ export const CANCELLED_HEADER = 'Command cancelled:';
 export const RESEARCH_HEADER = 'Research result:';
 /** Header of the build delegation record. */
 export const SUBTASK_HEADER = 'Task result:';
+
+/**
+ * Tests whether a line (or record text) starts a delegation record.
+ *
+ * Records carry either the legacy header (`Research result:`) or the
+ * status form (`Research result (DONE):`); both are record starts.
+ * Prose that merely begins with the same words does not match.
+ *
+ * @param line - Line or record text to test.
+ * @returns True when the text starts a delegation record.
+ */
+export function is_delegation_record_header(line: string): boolean {
+  if (/^Research result(?::| \()/.test(line)) {
+    return true;
+  } else if (/^Task result(?::| \()/.test(line)) {
+    return true;
+  } else {
+    return false;
+  }
+}
 /** Header of the skipped-command record. */
 export const SKIPPED_HEADER = 'Skipped by user:';
 /** Separator between the script and the output inside a record. */

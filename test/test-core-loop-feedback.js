@@ -49,6 +49,23 @@ describe('format_command_result', () => {
   });
 });
 
+describe('is_delegation_record_header', () => {
+  it('matches the legacy and the status-carrying record headers', () => {
+    assert.strictEqual(core.is_delegation_record_header('Research result:'), true);
+    assert.strictEqual(core.is_delegation_record_header('Task result:'), true);
+    assert.strictEqual(core.is_delegation_record_header('Research result (DONE):\nFINDINGS: x'), true);
+    assert.strictEqual(core.is_delegation_record_header('Task result (BLOCKED):\nnope'), true);
+  });
+
+  it('rejects prose that merely starts with the same words', () => {
+    assert.strictEqual(core.is_delegation_record_header('Research results show growth'), false);
+    assert.strictEqual(core.is_delegation_record_header('Research result is pending'), false);
+    assert.strictEqual(core.is_delegation_record_header('Task results are in'), false);
+    assert.strictEqual(core.is_delegation_record_header(''), false);
+    assert.strictEqual(core.is_delegation_record_header('User:\nResearch result (DONE):'), false);
+  });
+});
+
 describe('format_denied_feedback', () => {
   it('names the denial reason and leaves skipped unchanged', () => {
     assert.strictEqual(

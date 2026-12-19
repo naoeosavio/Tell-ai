@@ -1,4 +1,4 @@
-import { RESEARCH_HEADER, SUBTASK_HEADER } from './loop-feedback';
+import { is_delegation_record_header } from './loop-feedback';
 
 /** Chars of accumulated conversation context (mirrors the CLI baseline). */
 export const DEFAULT_CONTEXT_MAX_CHARS = 64 * 1024;
@@ -541,9 +541,7 @@ export function split_context_turns(text: string): string[] {
   const is_turn_start = (line: string): boolean => {
     if (/^(User|Assistant):/.test(line)) {
       return true;
-    } else if (line === RESEARCH_HEADER || line.startsWith(`${RESEARCH_HEADER}\n`)) {
-      return true;
-    } else if (line === SUBTASK_HEADER || line.startsWith(`${SUBTASK_HEADER}\n`)) {
+    } else if (is_delegation_record_header(line)) {
       return true;
     } else if (/^Executed command:\s*$/.test(line)) {
       return true;
