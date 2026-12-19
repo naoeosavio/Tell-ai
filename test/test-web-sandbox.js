@@ -4234,6 +4234,78 @@ describe('web sandbox: delegation (sub-tell)', () => {
     });
   });
 
+  describe('task 095: a severed held GET recovers on retry when the child parks (stub model)', () => {
+    let stub;
+    let handle;
+    let base;
+
+    before(async () => {
+      stub = await startDelegateStub((content) => {
+        if (content === 'please build alpha') return '<SUBTASK>make alpha file</SUBTASK>';
+        if (content.includes('Task result (')) return 'Build done.';
+        if (content.includes('Executed command:')) return 'Child built.';
+        if (content.includes('make alpha file')) return { delay: 4000, text: '<RUN>echo alpha > alpha.txt</RUN>' };
+        return 'Final answer.';
+      });
+      handle = bootDelegate(['-m', 'q', '-t', '%retry095', '--prompt', 'severed poll retry'], {
+        LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${stub.port}/v1`,
+      });
+      base = await handle.basePromise;
+    });
+
+    after(async () => {
+      await shutdown(handle);
+      stub.server.closeAllConnections?.();
+      stub.server.close();
+    });
+
+    it('aborting the held GET (proxy-kill replica) then retrying still surfaces the card', async () => {
+      const created = await (
+        await postJson(base, '/api/chain', { messages: [{ role: 'user', content: 'please build alpha' }] })
+      ).json();
+      assert.strictEqual(created.childPending, null, 'the park is delayed by the stub');
+      const controller = new AbortController();
+      const severed = fetch(`${base}/api/chain/${created.runId}?wait=20`, { signal: controller.signal }).then(
+        () => ({ ok: true }),
+        (e) => ({ ok: false, error: e.name }),
+      );
+      await sleep(1000);
+      controller.abort();
+      const first = await severed;
+      assert.strictEqual(first.ok, false, `severed held GET must reject (got ${JSON.stringify(first)})`);
+      // Fixed client replica: a network error sleeps and asks again.
+      let snap = null;
+      for (let attempt = 0; attempt < 10 && snap === null; attempt += 1) {
+        try {
+          const res = await fetch(`${base}/api/chain/${created.runId}?wait=20`);
+          assert.strictEqual(res.status, 200);
+          snap = await res.json();
+        } catch {
+          await sleep(500);
+        }
+      }
+      assert.ok(snap !== null, 'the retry loop eventually gets an answer');
+      assert.strictEqual(snap.status, 'awaiting_approval');
+      assert.match(snap.childPending.script, /alpha\.txt/);
+      const confirm = await postJson(base, `/api/chain/${created.runId}/confirm`, {
+        decisionId: snap.childPending.decisionId,
+        expectedVersion: snap.childPending.expectedVersion,
+        decision: 'approve',
+      });
+      assert.strictEqual(confirm.status, 200);
+      await confirm.json().catch(() => ({}));
+      let done = null;
+      for (let i = 0; i < 40 && done === null; i += 1) {
+        const res = await fetch(`${base}/api/chain/${created.runId}?wait=20`);
+        const cur = await res.json();
+        if (cur.status === 'completed') done = cur;
+        else await sleep(500);
+      }
+      assert.ok(done !== null, 'the run completes after the recovered card');
+      assert.ok(fs.existsSync(path.join(handle.dir, 'alpha.txt')), 'approved child script executed');
+    });
+  });
+
   describe('APPR-1: two chain runs park child approvals under namespaced keys (stub model)', () => {
     let stub;
     let handle;

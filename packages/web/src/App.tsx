@@ -819,7 +819,12 @@ export default function App({ onLogout }: { onLogout?: (() => void) | undefined 
             snapshot = (await res.json()) as ChainSnapshot;
           }
         } catch {
-          return;
+          // Network error (e.g. a short-timeout proxy severed the held
+          // request): the server answers parked snapshots at once, so
+          // asking again recovers the card. The generation guard above
+          // still stops the loop when the run is dropped.
+          await new Promise((resolve) => setTimeout(resolve, CHAIN_WAIT_RETRY_MS));
+          continue;
         }
         if (chainPollGenRef.current !== generation) return;
         applyChainSnapshot(snapshot);

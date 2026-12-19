@@ -1454,6 +1454,14 @@ test('task 082: dev server denies .tell at the Vite layer and no route uses the 
   assert.ok(server.includes('waitForChange'), 'server holds the GET until the next change (task_094)');
   assert.ok(server.includes('load_custom_models'), 'server lists the custom catalog in /api/models (task_094)');
   assert.ok(server.includes('list_custom_models'), 'server reuses the SDK catalog reader (task_094)');
+  const poll_slice = app.slice(
+    app.indexOf('pollServerChain'),
+    app.indexOf('runServerChain', app.indexOf('pollServerChain')),
+  );
+  assert.ok(
+    /catch \{[^}]*continue/s.test(poll_slice),
+    'a network error retries the long-poll instead of stopping it (task_095)',
+  );
   assert.ok(server.includes('chainGetRateLimit'), 'replay polls keep their own rate budget (WEB-4)');
 });
 test('task 082 APPR-2: delegate confirm stores the terminal error for replay, never a null result', () => {

@@ -531,7 +531,7 @@ async function test_chain_tty_decline_skips_and_resumes() {
   assert.strictEqual(result.tellCalls.length, 2, 'one run plus one resume');
   // The skip record now travels in storage (Previous context), not in the
   // resume message itself — only the instruction is new.
-  assert_includes(result.tellMessages[1], 'Command skipped:');
+  assert_includes(result.tellMessages[1], 'Skipped by user:');
   assert_includes(result.tellMessages[1], 'Do not request the command above again.');
   assert.deepStrictEqual(result.execCalls, []);
   assert_includes(result.stdout, 'All good.');
@@ -691,7 +691,7 @@ async function test_resume_after_decline_sends_only_the_new_feedback() {
   const resume_prompt = result.tellMessages[1];
   assert.strictEqual(resume_prompt.split('echo hi').length - 1, 1, 'the declined script appears once');
   assert.strictEqual(resume_prompt.split('run it').length - 1, 1, 'the original prompt appears once');
-  assert_includes(resume_prompt, 'Command skipped:');
+  assert_includes(resume_prompt, 'Skipped by user:');
   assert_includes(resume_prompt, 'Do not request the command above again.');
 }
 
