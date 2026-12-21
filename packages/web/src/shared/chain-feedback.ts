@@ -55,7 +55,7 @@ export function parseFeedback(content: string): ParsedFeedback | null {
   const parsed = parse_command_feedback(content);
   if (parsed === null) return null;
   return {
-    kind: parsed.kind === 'skipped' ? 'skipped' : 'executed',
+    kind: parsed.kind === 'skipped' || parsed.kind === 'ignored' ? 'skipped' : 'executed',
     command: parsed.script,
     output: parsed.output,
   };

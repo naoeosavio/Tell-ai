@@ -41,6 +41,7 @@ import {
   DEFAULT_MAX_BUFFER_BYTES,
   DEFAULT_OUTPUT_MAX_BYTES,
   format_command_skipped,
+  format_ignored_command,
   has_lexical_target,
   is_path_inside_base,
   init_task_context,
@@ -2428,7 +2429,7 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
         .scripts.map((entry) => entry.trim())
         .filter((entry) => entry.length > 0);
       for (const skipped_script of scripts_in_delegation) {
-        chainStore.pushMessage(runId, { role: 'user', content: format_command_skipped(skipped_script) });
+        chainStore.pushMessage(runId, { role: 'user', content: format_ignored_command(skipped_script) });
         chainStore.appendEvent(runId, { type: 'skipped', script: skipped_script });
       }
       if (delegation.kind === 'build' && !AUTO_EXECUTE) {
