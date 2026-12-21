@@ -816,6 +816,23 @@ async function test_stream_hides_spaced_run_tags_and_still_executes() {
   assert_not_includes(result.stdout, 'echo hi');
 }
 
+async function test_stream_hides_wide_spaced_tags_split_across_deltas() {
+  const wide = ' '.repeat(80);
+  // A spaced closer with far more whitespace than the old 63-char tail:
+  // split into 4-char deltas, the block must stay hidden and still run.
+  const closer_case = await run_tell(['d', '--stream', '-y', 'run'], `<RUN>echo hi</${wide}RUN>Visible`, {
+    execStdout: 'hi\n',
+  });
+  assert.deepStrictEqual(closer_case.execCalls, ['echo hi']);
+  assert.strictEqual(closer_case.stdout, 'Visible\n');
+  // Same for a wide spaced opener.
+  const opener_case = await run_tell(['d', '--stream', '-y', 'run'], `<${wide}RUN>echo hi</RUN>Visible`, {
+    execStdout: 'hi\n',
+  });
+  assert.deepStrictEqual(opener_case.execCalls, ['echo hi']);
+  assert.strictEqual(opener_case.stdout, 'Visible\n');
+}
+
 async function test_stream_chain_mid_text_before_last_block_stays_on_stdout() {
   const result = await run_tell(
     ['d', '--stream', '--chain', '-y', 'run it'],
@@ -831,11 +848,10 @@ async function test_stream_chain_mid_text_before_last_block_stays_on_stdout() {
 async function test_stream_extra_run_blocks_are_ignored_not_user_skipped() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-stream-'));
   try {
-    const result = await run_tell(
-      ['d', '--stream', '-y', 'run it'],
-      ['<RUN>echo a</RUN><RUN>echo b</RUN>', 'Done.'],
-      { dir, execStdout: 'OK\n' },
-    );
+    const result = await run_tell(['d', '--stream', '-y', 'run it'], ['<RUN>echo a</RUN><RUN>echo b</RUN>', 'Done.'], {
+      dir,
+      execStdout: 'OK\n',
+    });
     // STR-5: only the first block runs; extras are reported as ignored,
     // never as skipped by the user.
     assert.deepStrictEqual(result.execCalls, ['echo a']);
@@ -888,11 +904,12 @@ describe('tell stream output', () => {
   it('strips escapes from non-streamed reasoning', test_non_stream_think_reasoning_escapes_are_stripped);
   it('hides an inline think block from the stream', test_stream_hides_inline_think_block);
   it('hides spaced run tags and still executes', test_stream_hides_spaced_run_tags_and_still_executes);
+  it('hides wide spaced tags split across deltas', test_stream_hides_wide_spaced_tags_split_across_deltas);
+  it('keeps mid text before the last block on stdout', test_stream_chain_mid_text_before_last_block_stays_on_stdout);
   it(
-    'keeps mid text before the last block on stdout',
-    test_stream_chain_mid_text_before_last_block_stays_on_stdout,
+    'reports extra run blocks as ignored, not user-skipped',
+    test_stream_extra_run_blocks_are_ignored_not_user_skipped,
   );
-  it('reports extra run blocks as ignored, not user-skipped', test_stream_extra_run_blocks_are_ignored_not_user_skipped);
 });
 
 describe('tell think without streaming', () => {

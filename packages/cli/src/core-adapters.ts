@@ -502,6 +502,28 @@ const TELL_TAG_PATTERN = /<(\/?)(RUN|DELEGATE|SUBTASK)>/gi;
 const STREAM_OPENER_PATTERN = new RegExp(`<\\s*(${HIDDEN_STREAM_TAGS.join('|')})\\s*>`, 'i');
 
 /**
+ * Start of a partial spaced tag at the buffer tail, or -1.
+ *
+ * A split tag can carry arbitrarily much whitespace (`<` + 80 spaces +
+ * `RUN`), so a fixed-size tail would drop its `<` and leak the block as
+ * prose. Only the partial shape qualifies: `<`, whitespace, an optional
+ * `/`, whitespace, a partial tag name, whitespace — nothing else yet.
+ * Decided prose (`a < b and ...`) never matches and emits normally.
+ *
+ * @param text - Buffer that ends mid-tag.
+ * @returns Index of the `<`, or -1 when the tail is not a partial tag.
+ */
+function partial_tag_start(text: string): number {
+  const at = text.lastIndexOf('<');
+  if (at === -1) {
+    return -1;
+  } else {
+    const tail = text.slice(at);
+    return /^<\s*\/?\s*[a-z]*\s*$/i.test(tail) ? at : -1;
+  }
+}
+
+/**
  * Repairs the native tool-call closers some models emit.
  *
  * DeepSeek-style models sometimes close a tell block with their own markup
@@ -573,13 +595,17 @@ function create_tag_hider(): TagHider {
             continue;
           }
           if (at === -1) {
-            // Withhold the body, keeping a possible partial closer or marker.
+            // Withhold the body. Keep a possible partial closer anchored at
+            // its `<` (spaced closers carry arbitrary whitespace); the fixed
+            // tail covers tool-call markers.
             const keep = Math.max(0, TOOL_CALL_TAIL - 1);
-            if (buffer.length > keep) {
-              hidden += buffer.slice(0, buffer.length - keep);
-              buffer = buffer.slice(buffer.length - keep);
+            const partial_at = partial_tag_start(buffer);
+            const keep_from = partial_at === -1 ? Math.max(0, buffer.length - keep) : partial_at;
+            if (buffer.length > keep_from) {
+              hidden += buffer.slice(0, keep_from);
+              buffer = buffer.slice(keep_from);
             }
-            if (hidden.length > MAX_HIDDEN_BLOCK_CHARS) {
+            if (hidden.length + buffer.length > MAX_HIDDEN_BLOCK_CHARS) {
               // The opener never closed: it is prose that names the tag.
               out += hidden + buffer;
               hidden = '';
@@ -601,9 +627,13 @@ function create_tag_hider(): TagHider {
           const opener = find_opener(buffer);
           if (opener === null) {
             // Emit text but keep a tail that could start a split opener/marker.
+            // A partial spaced opener stays anchored at its `<`, whatever
+            // the split point.
             const keep = Math.max(0, Math.max(MAX_STREAM_OPENER, TOOL_CALL_TAIL) - 1);
-            if (buffer.length > keep) {
-              const emitted = buffer.slice(0, buffer.length - keep);
+            const partial_at = partial_tag_start(buffer);
+            const keep_from = partial_at === -1 ? Math.max(0, buffer.length - keep) : partial_at;
+            if (buffer.length > keep_from) {
+              const emitted = buffer.slice(0, keep_from);
               out += emitted;
               if (saw_tag && emitted.trim() !== '') {
                 // Text after a block is the same-round answer, not narration.
@@ -611,7 +641,7 @@ function create_tag_hider(): TagHider {
               } else {
                 // Text before the first block is narration.
               }
-              buffer = buffer.slice(buffer.length - keep);
+              buffer = buffer.slice(keep_from);
             }
             return out;
           }
