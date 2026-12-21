@@ -255,7 +255,10 @@ it, a live `Thinking...` indicator shows until the first answer token.
 In chain/task mode, `--stream` shows each round when it ends: the narration
 prints on stderr, one line per paragraph cut to the terminal width, and the
 answer prints on stdout. `tell … > answer.txt` keeps only the answer, and
-`--tags` keeps the live raw stream.
+`--tags` keeps the live raw stream. The CLI removes model escape sequences
+and control characters before it writes text or reasoning. It keeps newline
+and tab. It drops a model carriage return. It hides an inline `<think>`
+block in the stream. Saved text keeps the raw model text.
 
 By default the live output is quiet: `<RUN>`/`<DELEGATE>`/`<SUBTASK>` blocks,
 executed-command output and the child's activity/result are hidden. A delegated

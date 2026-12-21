@@ -1097,4 +1097,28 @@ describe('sdk prompts and tags', () => {
     assert.ok(!mixed.visible.includes('ls -la'), 'visible must not keep the command');
     assert.ok(mixed.visible.includes('keep') && mixed.visible.includes('after'), 'visible keeps prose');
   });
+
+  it('keeps tag scanner semantics (task 084 LIM-1)', async () => {
+    // A block ends at the last closer before the next opener, so a body
+    // holding the literal closer is not truncated mid-script.
+    assert.deepStrictEqual(sdk.extract_runs('<RUN>echo "</RUN>" tail</RUN>after').scripts, ['echo "</RUN>" tail']);
+    assert.deepStrictEqual(sdk.extract_runs('<RUN>a</RUN></RUN><RUN>b</RUN>').scripts, ['a</RUN>', 'b']);
+    // An opener with no closer before the next opener is dead prose; the
+    // next block still counts. A stray closer outside a block is inert.
+    assert.deepStrictEqual(sdk.extract_runs('<RUN>junk<RUN>real</RUN>').scripts, ['real']);
+    assert.deepStrictEqual(sdk.extract_runs('x</RUN>y<RUN>ls</RUN>').scripts, ['ls']);
+    assert.deepStrictEqual(sdk.extract_runs('<RUN></RUN><RUN>ls</RUN>').scripts, ['ls']);
+    assert.strictEqual(sdk.strip_run_tags('x</RUN>y<RUN>ls</RUN>z').trim(), 'x</RUN>yz');
+  });
+
+  it('scans adversarial tag input in linear time (task 084 LIM-1)', async () => {
+    // 40k openers and no closer: the old rescan-per-opener scanner took
+    // over 2 s here (quadratic); a single pass stays far below the bound.
+    const adversarial = `<RUN>${'<RUN>a'.repeat(40000)}`;
+    const started = Date.now();
+    const runs = sdk.extract_runs(adversarial);
+    const elapsed_ms = Date.now() - started;
+    assert.deepStrictEqual(runs.scripts, []);
+    assert.ok(elapsed_ms < 1000, `adversarial scan took ${elapsed_ms} ms`);
+  });
 });

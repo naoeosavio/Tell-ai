@@ -20,43 +20,51 @@ const RUN_CLOSER = /<\/[\s]*RUN[\s]*>/gi;
  * models emit them, and the command must not become invisible text. A block
  * ends at the **last** closing tag before the next opening tag, so a command
  * whose body contains the literal `</RUN>` (e.g. `echo "</RUN>"`) is not
- * truncated mid-script. An unterminated block is ignored.
+ * truncated mid-script. An unterminated block is ignored. The scan is a
+ * single forward pass (task 084 LIM-1): no per-opener rescans.
  *
  * @param text - Text to scan.
  * @returns The blocks in order.
  */
+/** Combined opener-or-closer token scan (group 1 = opener, group 2 = closer). */
+const RUN_TOKEN = new RegExp(`(${RUN_OPENER.source})|(${RUN_CLOSER.source})`, 'gi');
+
 function find_run_blocks(text: string): RunBlock[] {
+  // Single pass over the token stream: an opener arms a pending block, a
+  // closer extends it, and the next opener (or EOF) settles it — emitted
+  // only when a closer was seen. The scan position only moves forward, so
+  // adversarial input (many openers, never a closer) stays linear.
   const blocks: RunBlock[] = [];
-  let cursor = 0;
-  while (cursor < text.length) {
-    RUN_OPENER.lastIndex = cursor;
-    const opener = RUN_OPENER.exec(text);
-    if (opener === null) {
-      break;
-    }
-    const body_start = opener.index + opener[0].length;
-    RUN_OPENER.lastIndex = body_start;
-    const next_opener = RUN_OPENER.exec(text);
-    const limit = next_opener === null ? text.length : next_opener.index;
-    RUN_CLOSER.lastIndex = body_start;
-    let last_closer: RegExpExecArray | null = null;
-    for (;;) {
-      const closer = RUN_CLOSER.exec(text);
-      if (closer === null || closer.index >= limit) {
-        break;
+  let pending: { start: number; body_start: number; closer_start: number; end: number } | null = null;
+  RUN_TOKEN.lastIndex = 0;
+  let match: RegExpExecArray | null = null;
+  while ((match = RUN_TOKEN.exec(text)) !== null) {
+    if (match[1] !== undefined) {
+      if (pending !== null && pending.end >= 0) {
+        blocks.push({
+          start: pending.start,
+          end: pending.end,
+          body: text.slice(pending.body_start, pending.closer_start),
+        });
+      } else {
+        // The previous opener never closed: dead prose, drop it.
       }
-      last_closer = closer;
-    }
-    if (last_closer === null) {
-      cursor = body_start;
+      pending = { start: match.index, body_start: match.index + match[0].length, closer_start: -1, end: -1 };
+    } else if (pending !== null) {
+      pending.closer_start = match.index;
+      pending.end = match.index + match[0].length;
     } else {
-      blocks.push({
-        start: opener.index,
-        end: last_closer.index + last_closer[0].length,
-        body: text.slice(body_start, last_closer.index),
-      });
-      cursor = last_closer.index + last_closer[0].length;
+      // Stray closer outside a block: inert.
     }
+  }
+  if (pending !== null && pending.end >= 0) {
+    blocks.push({
+      start: pending.start,
+      end: pending.end,
+      body: text.slice(pending.body_start, pending.closer_start),
+    });
+  } else {
+    // Unterminated trailing opener: ignored.
   }
   return blocks;
 }
