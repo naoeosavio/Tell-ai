@@ -305,6 +305,14 @@ describe('web sandbox: chain feedback', () => {
       assert.strictEqual(parsed.output, '');
     });
 
+    it('parses ignored commands with their own kind (task 084 follow-up)', () => {
+      const parsed = parseFeedback('Ignored command:\necho beta');
+      assert.strictEqual(parsed.kind, 'ignored');
+      assert.strictEqual(parsed.command, 'echo beta');
+      assert.strictEqual(parsed.output, '');
+      assert.ok(isChainFeedback('Ignored command:\necho beta'));
+    });
+
     it('returns null for non-feedback', () => {
       assert.strictEqual(parseFeedback('just a prompt'), null);
     });
@@ -4747,7 +4755,10 @@ describe('web sandbox: chain final answer, reasoning, execute join', () => {
       const run = await res.json();
       assert.strictEqual(run.status, 'completed');
       assert.strictEqual(run.text, 'final answer after empty reply');
-      assert.ok(run.events.some((e) => e.type === 'executed'), 'the command ran first');
+      assert.ok(
+        run.events.some((e) => e.type === 'executed'),
+        'the command ran first',
+      );
       assert.ok(
         run.events.some((e) => e.type === 'message' && e.text === 'final answer after empty reply'),
         'the final ask reached the event log on the no-script exit',
@@ -4760,7 +4771,10 @@ describe('web sandbox: chain final answer, reasoning, execute join', () => {
       const run = await res.json();
       assert.strictEqual(run.status, 'failed');
       assert.ok(run.text.includes('empty response'), 'the failure names the empty response');
-      assert.ok(run.events.some((e) => e.type === 'error'), 'an error event lands on the snapshot');
+      assert.ok(
+        run.events.some((e) => e.type === 'error'),
+        'an error event lands on the snapshot',
+      );
       assert.ok(!run.events.some((e) => e.type === 'completed'), 'no completed event after work with no answer');
     });
   });
@@ -4798,8 +4812,14 @@ describe('web sandbox: chain final answer, reasoning, execute join', () => {
       const run = await res.json();
       assert.strictEqual(run.status, 'completed');
       assert.strictEqual(run.text, 'final answer after denial');
-      assert.ok(run.events.some((e) => e.type === 'executed'), 'the safe command ran first');
-      assert.ok(run.events.some((e) => e.type === 'denied'), 'the high-risk denial is on the record');
+      assert.ok(
+        run.events.some((e) => e.type === 'executed'),
+        'the safe command ran first',
+      );
+      assert.ok(
+        run.events.some((e) => e.type === 'denied'),
+        'the high-risk denial is on the record',
+      );
       assert.ok(
         run.events.some((e) => e.type === 'message' && e.text === 'final answer after denial'),
         'the unified finish asked on the denial exit',

@@ -536,7 +536,12 @@ export default function ChatSection({
             // Feedback pipeline card (left/LLM side, never a user bubble)
             if (isFeedback) {
               const parsed = parseFeedback(m.content);
-              const header = parsed?.kind === 'skipped' ? 'SKIPPED BY USER' : 'EXECUTED COMMAND';
+              const header =
+                parsed?.kind === 'ignored'
+                  ? 'IGNORED COMMAND'
+                  : parsed?.kind === 'skipped'
+                    ? 'SKIPPED BY USER'
+                    : 'EXECUTED COMMAND';
               const open = isFeedbackOpen(m);
               return (
                 <div key={m.id} style={wrapStyle} className="group/msg flex gap-3 mx-auto relative z-10 justify-start">
@@ -789,6 +794,10 @@ export default function ChatSection({
                                     ) : (
                                       <p className="text-[10px] text-(--color-text-muted) font-sans">(no output)</p>
                                     )
+                                  ) : linkedFeedback?.kind === 'ignored' ? (
+                                    <p className="text-[10px] text-(--color-text-muted) font-sans">
+                                      Command ignored (not run).
+                                    </p>
                                   ) : linkedFeedback?.kind === 'skipped' ? (
                                     <p className="text-[10px] text-(--color-text-muted) font-sans">
                                       Command skipped by user.
