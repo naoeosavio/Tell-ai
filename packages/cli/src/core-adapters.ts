@@ -30,6 +30,7 @@ import {
   type TellResult,
 } from '@tell-ai/core';
 import { type AskInstance, sanitize_reasoning } from '@tell-ai/sdk';
+import { create_terminal_sanitizer, sanitize_terminal_text } from './history';
 
 /** Re-exported core runtime factory so the CLI consumes a single seam. */
 export { create_core_runtime, LOOP_MAX_ROUNDS };
@@ -352,7 +353,7 @@ export type CliModelIO = {
   stream: boolean;
   /** Dim reasoning on stderr (mirrors `--think`). */
   think: boolean;
-  /** Hide `<RUN>`/`<DELEGATE>`/`<SUBTASK>` blocks from the live stream (default off = show). */
+  /** Hide `<RUN>`/`<DELEGATE>`/`<SUBTASK>`/`<think>` blocks from the live stream (default off = show). */
   hide_tags?: boolean;
   /** True in chain/task mode: route a round's prose after the round decides. */
   is_chain?: boolean;
@@ -402,7 +403,7 @@ function print_reasoning(reasoning: string): void {
   if (!reasoning) {
     return;
   } else {
-    process.stderr.write(`\x1b[2m${reasoning}\x1b[0m\n`);
+    process.stderr.write(`\x1b[2m${sanitize_terminal_text(reasoning)}\x1b[0m\n`);
   }
 }
 
@@ -450,7 +451,7 @@ async function ask_silently(ai: AskInstance, message: string, system: string, io
 }
 
 /** Protocol tags whose live text is hidden by default (`--tags` shows them). */
-const HIDDEN_STREAM_TAGS = ['run', 'delegate', 'subtask'] as const;
+const HIDDEN_STREAM_TAGS = ['run', 'delegate', 'subtask', 'think'] as const;
 /** Longest opener (`<delegate>` / `<subtask>`), used for cross-chunk tails. */
 const MAX_STREAM_OPENER = Math.max(...HIDDEN_STREAM_TAGS.map((tag) => tag.length + 2));
 /** Withheld chars after which an opener is prose, not a block (`<RUN>` in a sentence). */
@@ -470,9 +471,11 @@ type TagHider = {
  * Builds a stateful filter for the live stream.
  *
  * The model emits `<RUN>`, `<DELEGATE>` and `<SUBTASK>` blocks as protocol, not
- * prose. Hiding them by default removes the duplicate command copy (the
- * approval prompt keeps the script) and the delegation objective noise. The
- * filter is deliberately simple: case-insensitive opener/closer pairs, a small
+ * prose, and an in-band `<think>` block as reasoning. Hiding them by default
+ * removes the duplicate command copy (the approval prompt keeps the script)
+ * and the delegation objective noise. The
+ * filter is deliberately simple: case-insensitive opener/closer pairs
+ * (spaced forms like `< RUN >` included, mirroring the extractor), a small
  * tail buffer for tags split across deltas, and no markdown-fence awareness —
  * a literal tag inside a fence is hidden too (use `--tags` to see it). Only a
  * closed pair is a block: an opener that never closes is prose (`use <RUN> to
@@ -494,6 +497,9 @@ const TOOL_CALL_CLOSE_LINE = /^\s*<\/[^\n<>]*(?:DSML|｜)[^\n<>]*>\s*$/im;
 
 /** A tell protocol tag (opener or closer). */
 const TELL_TAG_PATTERN = /<(\/?)(RUN|DELEGATE|SUBTASK)>/gi;
+
+/** Live-stream opener, spaced forms included (`< RUN >`), like the extractor. */
+const STREAM_OPENER_PATTERN = new RegExp(`<\\s*(${HIDDEN_STREAM_TAGS.join('|')})\\s*>`, 'i');
 
 /**
  * Repairs the native tool-call closers some models emit.
@@ -534,22 +540,18 @@ export function repair_tell_tags(text: string): string {
 
 function create_tag_hider(): TagHider {
   let buffer = '';
-  let closer: string | null = null;
+  let closer: RegExp | null = null;
   let hidden = '';
   let saw_tag = false;
   let has_tail = false;
 
-  const find_opener = (text: string): { at: number; length: number } | null => {
-    const lower = text.toLowerCase();
-    let best: { at: number; length: number } | null = null;
-    for (const tag of HIDDEN_STREAM_TAGS) {
-      const opener = `<${tag}>`;
-      const at = lower.indexOf(opener);
-      if (at !== -1 && (best === null || at < best.at)) {
-        best = { at, length: opener.length };
-      }
+  const find_opener = (text: string): { at: number; length: number; tag: string } | null => {
+    const match = STREAM_OPENER_PATTERN.exec(text);
+    if (match === null) {
+      return null;
+    } else {
+      return { at: match.index, length: match[0].length, tag: (match[1] ?? '').toLowerCase() };
     }
-    return best;
   };
 
   return {
@@ -558,7 +560,9 @@ function create_tag_hider(): TagHider {
       let out = '';
       for (;;) {
         if (closer !== null) {
-          const at = buffer.toLowerCase().indexOf(closer);
+          const closer_match = closer.exec(buffer);
+          const at = closer_match === null ? -1 : closer_match.index;
+          const closer_length = closer_match === null ? 0 : closer_match[0].length;
           const tool_call = TOOL_CALL_CLOSE_PATTERN.exec(buffer);
           if (tool_call !== null && (at === -1 || tool_call.index < at)) {
             // A native tool-call closer ends the block: drop the marker.
@@ -570,7 +574,7 @@ function create_tag_hider(): TagHider {
           }
           if (at === -1) {
             // Withhold the body, keeping a possible partial closer or marker.
-            const keep = Math.max(0, Math.max(closer.length, TOOL_CALL_TAIL) - 1);
+            const keep = Math.max(0, TOOL_CALL_TAIL - 1);
             if (buffer.length > keep) {
               hidden += buffer.slice(0, buffer.length - keep);
               buffer = buffer.slice(buffer.length - keep);
@@ -589,7 +593,7 @@ function create_tag_hider(): TagHider {
           // A closed pair is a block: drop it and resume after the closer.
           hidden = '';
           saw_tag = true;
-          buffer = buffer.slice(at + closer.length);
+          buffer = buffer.slice(at + closer_length);
           closer = null;
         } else {
           // Model tool-call markup outside a block is noise, never prose.
@@ -599,8 +603,9 @@ function create_tag_hider(): TagHider {
             // Emit text but keep a tail that could start a split opener/marker.
             const keep = Math.max(0, Math.max(MAX_STREAM_OPENER, TOOL_CALL_TAIL) - 1);
             if (buffer.length > keep) {
-              out += buffer.slice(0, buffer.length - keep);
-              if (saw_tag) {
+              const emitted = buffer.slice(0, buffer.length - keep);
+              out += emitted;
+              if (saw_tag && emitted.trim() !== '') {
                 // Text after a block is the same-round answer, not narration.
                 has_tail = true;
               } else {
@@ -610,19 +615,25 @@ function create_tag_hider(): TagHider {
             }
             return out;
           }
-          out += buffer.slice(0, opener.at);
-          has_tail = false;
-          const tag = buffer.slice(opener.at + 1, opener.at + opener.length - 1).toLowerCase();
+          const before = buffer.slice(0, opener.at);
+          out += before;
+          if (saw_tag && before.trim() !== '') {
+            // Text after a closed block and before this opener is the
+            // same-round answer, not narration (STR-4).
+            has_tail = true;
+          } else {
+            // Text before the first block is narration.
+          }
           hidden = buffer.slice(opener.at, opener.at + opener.length);
           buffer = buffer.slice(opener.at + opener.length);
-          closer = `</${tag}>`;
+          closer = new RegExp(`</\\s*${opener.tag}\\s*>`, 'i');
         }
       }
     },
     flush(): string {
       // An unclosed opener is prose: give the withheld text back.
       const out = closer === null ? buffer : hidden + buffer;
-      if (out !== '' && saw_tag) {
+      if (out.trim() !== '' && saw_tag) {
         // Text held after a closed block is the same-round answer.
         has_tail = true;
       } else {
@@ -705,6 +716,11 @@ async function ask_streaming(ai: AskInstance, message: string, system: string, i
     process.stdout.write(chunk);
   };
   const hider = io.hide_tags === true ? create_tag_hider() : null;
+  // Model escapes are stripped at this write edge (stateful, so a sequence
+  // split across deltas is still dropped whole); the raw text below keeps
+  // feeding log/context/extraction unchanged.
+  const terminal_text_sanitizer = create_terminal_sanitizer();
+  const terminal_reasoning_sanitizer = create_terminal_sanitizer();
   // Chain/task mode holds the round's prose until it ends: narration then
   // prints one line per paragraph on stderr (cut to the terminal width) and
   // the answer prints on stdout, so `tell … > answer.txt` keeps only the
@@ -769,7 +785,7 @@ async function ask_streaming(ai: AskInstance, message: string, system: string, i
     const stream_options = io.temperature !== undefined ? { system, temperature: io.temperature } : { system };
     for await (const event of ai.ask_stream(message, stream_options)) {
       if (event.type === 'reasoning') {
-        const safe_reasoning = sanitize_reasoning(event.text);
+        const safe_reasoning = sanitize_reasoning(terminal_reasoning_sanitizer.push(event.text));
         reasoning += safe_reasoning;
         if (io.think) {
           clear_indicator();
@@ -786,7 +802,8 @@ async function ask_streaming(ai: AskInstance, message: string, system: string, i
         }
         close_reasoning_line();
         text += event.text;
-        const chunk = hider === null ? event.text : hider.push(event.text);
+        const clean_text = terminal_text_sanitizer.push(event.text);
+        const chunk = hider === null ? clean_text : hider.push(clean_text);
         if (chunk !== '') {
           visible += chunk;
           if (holds_prose) {

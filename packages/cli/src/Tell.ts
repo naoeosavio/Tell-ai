@@ -47,6 +47,7 @@ import {
   format_command_result,
   HOST_DEFAULT_MODEL,
   format_command_skipped,
+  format_ignored_command,
   indent_record,
   is_task_id,
   needs_final_answer,
@@ -116,6 +117,7 @@ import {
   print_search_results,
   sanitize_approval_text,
   sanitize_label,
+  sanitize_terminal_text,
   search_contexts,
   search_sessions,
   short_id,
@@ -377,7 +379,7 @@ async function print_custom_models(): Promise<void> {
   console.log(`${'-'.repeat(wire_width)}  ${'-'.repeat(40)}`);
   for (const wire of WIRE_APIS) {
     for (const model of models.filter((entry) => entry.wire === wire)) {
-      console.log(`${wire.padEnd(wire_width)}  custom:${model.id}`);
+      console.log(`${wire.padEnd(wire_width)}  custom:${sanitize_terminal_text(model.id)}`);
     }
   }
   if (models.length === 0) console.log('(the endpoint returned no models)');
@@ -1666,7 +1668,7 @@ async function run_response_loop_inner(
         // Every tag was consumed.
       }
       if (!state.silent && state.showDelegation) {
-        process.stderr.write(`\x1b[2m${indent_record(event.record)}\x1b[0m`);
+        process.stderr.write(`\x1b[2m${indent_record(sanitize_terminal_text(event.record))}\x1b[0m`);
       }
       remember_delegation(state, log, event.record);
       if (state.saveContext) save_incremental_context(contextPath, previousContext, state);
@@ -1684,12 +1686,19 @@ async function run_response_loop_inner(
     },
     onCommandSkip: (event) => {
       const disabled = event.reason === 'disabled';
+      const is_ignored = event.reason === 'extra' || event.reason === 'delegation-precedence';
       const result_text = disabled
         ? `Command execution disabled — not run:\n${event.script}`
-        : format_command_skipped(event.script);
+        : is_ignored
+          ? format_ignored_command(event.script)
+          : format_command_skipped(event.script);
       const safe_script = sanitize_approval_text(event.script, redact);
       if (disabled) {
         process.stderr.write('\x1b[33mCommand execution disabled (--no-exec).\x1b[0m\n');
+      } else if (event.reason === 'extra') {
+        process.stderr.write('\x1b[33mExtra command ignored (only the first command in an answer runs).\x1b[0m\n');
+      } else if (event.reason === 'delegation-precedence') {
+        process.stderr.write('\x1b[33mCommand ignored (the delegation runs instead).\x1b[0m\n');
       } else {
         const risk = assess_base_risk(event.script, 'permissive');
         const detail = event.reason !== undefined ? event.reason : risk.risky ? risk.reason : undefined;
@@ -1821,9 +1830,9 @@ async function run_response_loop_inner(
         // follow-up answer on the clean line. A streamed final ask already
         // printed live on that clean line (LOOP-3) — never print it twice.
         erase_progress_region();
-        console.log(final_text);
+        console.log(sanitize_terminal_text(final_text));
       } else if (!state.stream) {
-        console.log(final_text);
+        console.log(sanitize_terminal_text(final_text));
       } else {
         // Streaming already printed live.
       }
@@ -1836,12 +1845,12 @@ async function run_response_loop_inner(
       // already printed the text (the block was erased when it started).
       if (!state.stream) {
         erase_progress_region();
-        console.log(result.text);
+        console.log(sanitize_terminal_text(result.text));
       } else {
         // Streaming already printed live.
       }
     } else if (!state.stream) {
-      console.log(result.text);
+      console.log(sanitize_terminal_text(result.text));
     } else {
       // Streaming already printed live.
     }

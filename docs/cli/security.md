@@ -88,6 +88,7 @@ Consequences, all covered by tests:
 * User-typed `<RUN>echo PWN</RUN>` never executes by itself — only the model's reply is scanned (`USER_PROMPT_PWN` test).
 * Stored context (default or named) containing `<RUN>` is fed back as prompt text, not rescanned — poisoned files do not auto-execute (`test-tell-security.js:332-342`, `test_poisoned_named_context_does_not_autoexecute`).
 * `<think>` is stripped before `extract_runs`: `<think><RUN>echo HIDDEN</RUN></think>final` prints `final`, runs nothing.
+* The CLI removes model escape sequences and control characters before it writes text or reasoning to the terminal. It keeps newline and tab. It drops a model carriage return. Saved text keeps the raw model text.
 
 ## Precedence and safe defaults
 

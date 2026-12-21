@@ -8,7 +8,7 @@ The model proposes commands by wrapping them in `<RUN>…</RUN>` tags. The core 
 2. `onText` → `remember_assistant` (raw response) + optional incremental context save.
 3. The wiring strips tags, extracts the first `<RUN>` script and classifies risk.
 4. No script → run completes; the visible text prints once (non-stream).
-5. `onCommandOutput`/`onCommandSkip` → legacy result lines (`Executed command:` / `Command failed:` / `Skipped by user:` / `Command execution disabled — not run:`) appended to the log, mirrored to the timeline, optional context save.
+5. `onCommandOutput`/`onCommandSkip` → legacy result lines (`Executed command:` / `Command failed:` / `Skipped by user:` / `Ignored command:` / `Command execution disabled — not run:`) appended to the log, mirrored to the timeline, optional context save.
 6. Non-chain (`max_rounds: 1`): commands ran but visible text is empty → one more model call with tags stripped, break. Chain (`max_rounds: 8`): declined commands resume with conversation-plus-instruction feedback until clean, skipped, or capped.
 
 `visible` is printed to stdout (protocol tag blocks are filtered by default; `--tags` shows them). Command output is embedded in the feedback string — never printed to stdout directly — and is echoed to stderr only with `--output` (dimmed when TTY); it stays in the log/context either way.
@@ -49,13 +49,13 @@ Deliberately allowed is only what no rule names: `echo` in `cwd`, `git status`, 
 
 ## Limits
 
-* One command per round (first `<RUN>` block only).
+* One command per round (first `<RUN>` block only). The host records each extra block as `Ignored command:`. It does not record a user skip. No prompt happened for an extra block.
 * Each command: 120s timeout, 32MiB output cap.
 * Chain mode: at most `--max-chain` model turns per invocation (default 8, max 128; see [chain-mode.md](chain-mode.md)).
 
 ## Delegation precedence (`<DELEGATE>` / `<SUBTASK>` win over `<RUN>`)
 
-Task-only (`-t`, `--task`): the parent prompt gains the core-owned delegation section (appended after the SDK prompt) only in task mode. Without `-t`, the prompt keeps the baseline of commit `09269bb` and an emitted tag is inert text. At most one delegation tag per answer: the first runs, and an extra tag prints a warning. Tags inside a literal `<think>` block are inert. When a delegation tag and `<RUN>` appear together, the delegation wins and the `<RUN>` is recorded `Skipped by user:`, never executed.
+Task-only (`-t`, `--task`): the parent prompt gains the core-owned delegation section (appended after the SDK prompt) only in task mode. Without `-t`, the prompt keeps the baseline of commit `09269bb` and an emitted tag is inert text. At most one delegation tag per answer: the first runs, and an extra tag prints a warning. Tags inside a literal `<think>` block are inert. When a delegation tag and `<RUN>` appear together, the delegation wins and the `<RUN>` is recorded `Ignored command:`, never executed.
 
 * `<DELEGATE>` (research) uses the child family table (`decide_child_command` in `packages/core/src/delegation.ts`): research allows `read` only. `cat`, `ls`, `git log`, `git status`, `docker ps` and `npm ls` pass. `npm install`, `git add`, `git commit`, `curl` GET, writes, `vcs-remote` (even read-form `git fetch`), secrets, broad targets, outside paths and opaque parses deny with or without `-y`. The full table lives in [security.md](security.md).
 * `<SUBTASK>` (build) uses the same table: build allows `read`, `write`, `destructive` (named path, inside) and `vcs-index` (`git add`, `git switch -c`). It denies install, history, remote, network, privilege (including `chown` without `-R`), exfil, broad, outside and unknown. `rm -rf dist` and `chmod -R src` pass inside. `rm -rf .`, `npm install`, `git commit`, `curl` GET and a write outside the workspace deny. The Web parks the allowed child script on a nested approval instead of denying: server chain `childPending` (confirm by decision id, same 409/403/cancel semantics as the parent slot) and the stateless `POST /api/delegate` parks on `202 awaiting_approval` (resume via `POST /api/delegate/:decisionId/confirm`, single summary at the end). Denied-with-motive (`denied`, never `skipped`) now only covers family denial, `--no-exec`, high-risk, concurrency/budget exhaustion and TTL/restart expiry.

@@ -29,9 +29,18 @@ new Function('require', 'module', 'exports', compile_cli_source('mentions.ts'))(
   mentions_module.exports,
 );
 
+const history_module = { exports: {} };
+new Function('require', 'module', 'exports', compile_cli_source('history.ts'))(
+  require,
+  history_module,
+  history_module.exports,
+);
+
 function test_require(name) {
   if (name === './mentions') {
     return mentions_module.exports;
+  } else if (name === './history') {
+    return history_module.exports;
   } else {
     return require(name);
   }

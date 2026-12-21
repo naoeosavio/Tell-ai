@@ -744,6 +744,112 @@ async function test_empty_answer_after_a_command_asks_for_the_final() {
 }
 
 // ---------------------------------------------------------------------
+// Streaming safety (task 084: STR-1..5, LIM-1)
+// ---------------------------------------------------------------------
+
+async function test_stream_strips_model_terminal_escapes() {
+  const result = await run_tell(['d', '--stream', 'hello'], 'ignored', {
+    streamEvents: [
+      [
+        { type: 'text', text: '\x1b[31mRed\x1b[0m ' },
+        { type: 'text', text: '\x1b]8;;https://evil.example\x07Link\x1b]8;;\x07 ' },
+        { type: 'text', text: '\x1b[' },
+        { type: 'text', text: '32mGreen ' },
+        { type: 'text', text: 'a\x07b\x00c\r\nkeep\ttab\x7f' },
+      ],
+    ],
+  });
+  // STR-2: no CSI/OSC/control from the model reaches stdout, even when an
+  // escape sequence is split across deltas; \n and \t survive, \r does not.
+  assert.strictEqual(result.stdout, 'Red Link Green abc\nkeep\ttab\n');
+  assert_not_includes(result.stdout, '\x1b');
+}
+
+async function test_stream_reasoning_escapes_are_stripped() {
+  const result = await run_tell(['d', '--stream', '--think', 'hello'], 'ignored', {
+    streamEvents: [
+      [
+        { type: 'reasoning', text: '\x1b[31mhot\x1b[0m ' },
+        { type: 'reasoning', text: '\x1b]52;c;evil\x07clip' },
+        { type: 'reasoning_end' },
+        { type: 'text', text: 'answer' },
+      ],
+    ],
+  });
+  assert.strictEqual(result.stdout, 'answer\n');
+  assert_includes(result.stderr, 'hot');
+  assert_includes(result.stderr, 'clip');
+  assert_not_includes(result.stderr, '\x1b[31m');
+  assert_not_includes(result.stderr, '52;c;evil');
+}
+
+async function test_non_stream_strips_model_terminal_escapes() {
+  const result = await run_tell(['d', 'hello'], '\x1b[31mRed\x1b[0m plain\x07 text');
+  assert.strictEqual(result.stdout, 'Red plain text\n');
+}
+
+async function test_non_stream_think_reasoning_escapes_are_stripped() {
+  const result = await run_tell(['d', '--think', 'hello'], '<think>\x1b[32mgreen thought\x1b[0m</think>\nanswer');
+  assert.strictEqual(result.stdout, 'answer\n');
+  assert_includes(result.stderr, 'green thought');
+  assert_not_includes(result.stderr, '\x1b[32m');
+}
+
+async function test_stream_hides_inline_think_block() {
+  const result = await run_tell(['d', '--stream', 'hello'], '<think>hidden thought</think>Visible answer');
+  // STR-1: an in-band <think> block is hidden from the live stream, at
+  // parity with the non-stream path (which strips it from the answer).
+  assert.strictEqual(result.stdout, 'Visible answer\n');
+  assert_not_includes(result.stdout, 'hidden thought');
+  assert_not_includes(result.stdout, '<think>');
+}
+
+async function test_stream_hides_spaced_run_tags_and_still_executes() {
+  const result = await run_tell(['d', '--stream', '-y', 'run'], '< RUN >echo hi</ RUN >Visible', {
+    execStdout: 'hi\n',
+  });
+  // STR-3: the extractor accepts spaced tags, so the hider must hide them
+  // while the command still runs.
+  assert.deepStrictEqual(result.execCalls, ['echo hi']);
+  assert.strictEqual(result.stdout, 'Visible\n');
+  assert_not_includes(result.stdout, 'RUN');
+  assert_not_includes(result.stdout, 'echo hi');
+}
+
+async function test_stream_chain_mid_text_before_last_block_stays_on_stdout() {
+  const result = await run_tell(
+    ['d', '--stream', '--chain', '-y', 'run it'],
+    ['<RUN>echo a</RUN>Mid answer<RUN>echo b</RUN>', 'Final.'],
+    { execStdout: 'OK\n' },
+  );
+  // STR-4: text between two blocks is same-round answer text, not
+  // narration: it must reach stdout, not be diverted to stderr.
+  assert_includes(result.stdout, 'Mid answer');
+  assert_not_includes(result.stderr, 'Mid answer');
+}
+
+async function test_stream_extra_run_blocks_are_ignored_not_user_skipped() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-stream-'));
+  try {
+    const result = await run_tell(
+      ['d', '--stream', '-y', 'run it'],
+      ['<RUN>echo a</RUN><RUN>echo b</RUN>', 'Done.'],
+      { dir, execStdout: 'OK\n' },
+    );
+    // STR-5: only the first block runs; extras are reported as ignored,
+    // never as skipped by the user.
+    assert.deepStrictEqual(result.execCalls, ['echo a']);
+    assert_not_includes(result.stderr, 'Command skipped by user');
+    assert_includes(result.stderr, 'Extra command ignored');
+    const log_text = latest_log(result.home);
+    assert_includes(log_text, 'Ignored command:\necho b');
+    assert_not_includes(log_text, 'Skipped by user:\necho b');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------
 
@@ -776,6 +882,17 @@ describe('tell stream output', () => {
     'asks for the final answer after an empty post-command reply',
     test_empty_answer_after_a_command_asks_for_the_final,
   );
+  it('strips model terminal escapes from the stream', test_stream_strips_model_terminal_escapes);
+  it('strips escapes from streamed reasoning', test_stream_reasoning_escapes_are_stripped);
+  it('strips model terminal escapes without streaming', test_non_stream_strips_model_terminal_escapes);
+  it('strips escapes from non-streamed reasoning', test_non_stream_think_reasoning_escapes_are_stripped);
+  it('hides an inline think block from the stream', test_stream_hides_inline_think_block);
+  it('hides spaced run tags and still executes', test_stream_hides_spaced_run_tags_and_still_executes);
+  it(
+    'keeps mid text before the last block on stdout',
+    test_stream_chain_mid_text_before_last_block_stays_on_stdout,
+  );
+  it('reports extra run blocks as ignored, not user-skipped', test_stream_extra_run_blocks_are_ignored_not_user_skipped);
 });
 
 describe('tell think without streaming', () => {
