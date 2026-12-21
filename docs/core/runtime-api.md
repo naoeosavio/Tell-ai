@@ -83,8 +83,11 @@ commands; it never invents a new status.
 skip and pending-approval events are always recorded — never hidden. A policy
 denial carries the risk rule that matched (`RiskAssessment.rules[0]`, e.g.
 `shell-process-substitution`) in `RuntimeCommand.reason` and in the timeline
-record (`Command denied:\n<script>\nReason: <rule>`); `skipped` stays
-`Skipped by user:` with no reason.
+record (`Command denied:\n<script>\nReason: <rule>`); a user decline stays
+`Skipped by user:` with no reason. A host-ignored script uses
+`Ignored command:` instead. Extra `<RUN>` blocks carry reason `extra`.
+Scripts displaced by a delegation carry reason `delegation-precedence`.
+Ignored scripts keep status `skipped` and stay out of `commands`.
 
 ## Redaction boundary
 

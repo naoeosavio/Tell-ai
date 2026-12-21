@@ -86,37 +86,40 @@ function tag_matcher(tag: string, is_tolerant: boolean): RegExp {
 export function find_blocks(text: string, open: string, close: string, is_tolerant = false): TagBlock[] {
   const opener_re = tag_matcher(open, is_tolerant);
   const closer_re = tag_matcher(close, is_tolerant);
+  // Single pass over the combined token stream (group 1 = opener, group 2 =
+  // closer): the scan position only moves forward, so adversarial input
+  // (many openers, never a closer) stays linear — task 084 LIM-1.
+  const token_re = new RegExp(`(${opener_re.source})|(${closer_re.source})`, 'gi');
   const blocks: TagBlock[] = [];
-  let cursor = 0;
-  while (cursor < text.length) {
-    opener_re.lastIndex = cursor;
-    const opener = opener_re.exec(text);
-    if (opener === null) {
-      break;
-    }
-    const body_start = opener.index + opener[0].length;
-    opener_re.lastIndex = body_start;
-    const next_opener = opener_re.exec(text);
-    const limit = next_opener === null ? text.length : next_opener.index;
-    closer_re.lastIndex = body_start;
-    let last_closer: RegExpExecArray | null = null;
-    for (;;) {
-      const closer = closer_re.exec(text);
-      if (closer === null || closer.index >= limit) {
-        break;
+  let pending: { start: number; body_start: number; closer_start: number; end: number } | null = null;
+  let match: RegExpExecArray | null = null;
+  while ((match = token_re.exec(text)) !== null) {
+    if (match[1] !== undefined) {
+      if (pending !== null && pending.end >= 0) {
+        blocks.push({
+          start: pending.start,
+          end: pending.end,
+          body: text.slice(pending.body_start, pending.closer_start),
+        });
+      } else {
+        // The previous opener never closed: dead prose, drop it.
       }
-      last_closer = closer;
-    }
-    if (last_closer === null) {
-      cursor = body_start;
+      pending = { start: match.index, body_start: match.index + match[0].length, closer_start: -1, end: -1 };
+    } else if (pending !== null) {
+      pending.closer_start = match.index;
+      pending.end = match.index + match[0].length;
     } else {
-      blocks.push({
-        start: opener.index,
-        end: last_closer.index + last_closer[0].length,
-        body: text.slice(body_start, last_closer.index),
-      });
-      cursor = last_closer.index + last_closer[0].length;
+      // Stray closer outside a block: inert.
     }
+  }
+  if (pending !== null && pending.end >= 0) {
+    blocks.push({
+      start: pending.start,
+      end: pending.end,
+      body: text.slice(pending.body_start, pending.closer_start),
+    });
+  } else {
+    // Unterminated trailing opener: ignored.
   }
   return blocks;
 }

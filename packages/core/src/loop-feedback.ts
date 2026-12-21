@@ -37,7 +37,7 @@ export const COMMAND_SKIPPED_PREAMBLE =
 export const COMMAND_DENIED_INSTRUCTION = 'Stop and report it in your final answer.';
 
 /** Kind of command outcome a feedback text describes. */
-export type CommandFeedbackKind = 'executed' | 'failed' | 'skipped' | 'cancelled';
+export type CommandFeedbackKind = 'executed' | 'failed' | 'skipped' | 'cancelled' | 'ignored';
 
 /** Parsed pieces of a command-feedback text. */
 export type ParsedCommandFeedback = {
@@ -87,6 +87,8 @@ export function is_delegation_record_header(line: string): boolean {
 }
 /** Header of the skipped-command record. */
 export const SKIPPED_HEADER = 'Skipped by user:';
+/** Header of the ignored-command record (host dropped it, user never saw a prompt). */
+export const IGNORED_HEADER = 'Ignored command:';
 /** Separator between the script and the output inside a record. */
 export const OUTPUT_SEPARATOR = '\nOutput:\n';
 /** Matches the failed-command header with its optional exit code. */
@@ -154,6 +156,20 @@ export function format_command_result(script: string, output: string, exit_code:
  */
 export function format_command_skipped(script: string): string {
   return `${SKIPPED_HEADER}\n${script}`;
+}
+
+/**
+ * Formats the record of one command the host ignored without asking.
+ *
+ * Extra `<RUN>` blocks past the first (and scripts displaced by a
+ * delegation) never reached a prompt, so the record must not claim the
+ * user skipped them.
+ *
+ * @param script - Script that was ignored.
+ * @returns The ignored record text.
+ */
+export function format_ignored_command(script: string): string {
+  return `${IGNORED_HEADER}\n${script}`;
 }
 
 /**
@@ -394,7 +410,9 @@ function split_record(record: string): { script: string; output: string } {
  */
 export function parse_command_feedback(text: string): ParsedCommandFeedback | null {
   const bare = strip_feedback_extras(text);
-  if (bare.startsWith(`${SKIPPED_HEADER}\n`)) {
+  if (bare.startsWith(`${IGNORED_HEADER}\n`)) {
+    return { kind: 'ignored', script: bare.slice(IGNORED_HEADER.length).trim(), output: '', exit_code: null };
+  } else if (bare.startsWith(`${SKIPPED_HEADER}\n`)) {
     return { kind: 'skipped', script: bare.slice(SKIPPED_HEADER.length).trim(), output: '', exit_code: null };
   } else if (bare.startsWith(`${CANCELLED_HEADER}\n`)) {
     return { kind: 'cancelled', script: bare.slice(CANCELLED_HEADER.length).trim(), output: '', exit_code: null };

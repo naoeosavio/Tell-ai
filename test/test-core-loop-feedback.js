@@ -83,6 +83,19 @@ describe('format_command_skipped', () => {
   });
 });
 
+describe('format_ignored_command', () => {
+  it('reports a host-ignored command without claiming a user skip (task 084 STR-5)', () => {
+    assert.strictEqual(core.format_ignored_command('echo b'), 'Ignored command:\necho b');
+    assert.strictEqual(core.IGNORED_HEADER, 'Ignored command:');
+    assert.deepStrictEqual(core.parse_command_feedback('Ignored command:\necho b'), {
+      kind: 'ignored',
+      script: 'echo b',
+      output: '',
+      exit_code: null,
+    });
+  });
+});
+
 describe('parse_command_feedback', () => {
   it('splits an executed record into script and raw output', () => {
     assert.deepStrictEqual(core.parse_command_feedback('Executed command:\nls\nOutput:\na\nb'), {

@@ -101,6 +101,29 @@ describe('core delegation parser', () => {
     assert.strictEqual(blocks.length, 1);
     assert.strictEqual(blocks[0].body, 'x');
   });
+
+  it('find_blocks keeps scanner semantics (task 084 LIM-1)', () => {
+    // Last closer before the next opener ends the block.
+    const multi = core.find_blocks('<RUN>a</RUN></RUN><RUN>b</RUN>', '<RUN>', '</RUN>');
+    assert.deepStrictEqual(multi.map((b) => b.body), ['a</RUN>', 'b']);
+    // A dead opener (no closer before the next opener) yields no block.
+    const dead = core.find_blocks('<RUN>junk<RUN>real</RUN>', '<RUN>', '</RUN>');
+    assert.deepStrictEqual(dead.map((b) => b.body), ['real']);
+    // Tolerant matching accepts spaces inside the tags, strict does not.
+    assert.strictEqual(core.find_blocks('< RUN >x</ RUN >', '<RUN>', '</RUN>', true).length, 1);
+    assert.strictEqual(core.find_blocks('< RUN >x</ RUN >', '<RUN>', '</RUN>').length, 0);
+    // Stray closers outside a block are inert.
+    assert.strictEqual(core.find_blocks('x</RUN>y', '<RUN>', '</RUN>').length, 0);
+  });
+
+  it('find_blocks scans adversarial input in linear time (task 084 LIM-1)', () => {
+    const adversarial = `<RUN>${'<RUN>a'.repeat(40000)}`;
+    const started = Date.now();
+    const blocks = core.find_blocks(adversarial, '<RUN>', '</RUN>', true);
+    const elapsed_ms = Date.now() - started;
+    assert.strictEqual(blocks.length, 0);
+    assert.ok(elapsed_ms < 1000, `adversarial scan took ${elapsed_ms} ms`);
+  });
 });
 
 describe('core delegation prompt section', () => {
@@ -1359,7 +1382,7 @@ describe('parent seam (runtime-api + loop)', () => {
     assert.strictEqual(executed, false);
   });
 
-  it('delegation wins over RUN (RUN is skipped visible, never executed)', async () => {
+  it('delegation wins over RUN (RUN is ignored visible, never executed)', async () => {
     let executed = false;
     const model = { ask: async () => '<RUN>\nls\n</RUN>\n<DELEGATE>\nlist\n</DELEGATE>' };
     const child = { ask: async () => 'findings' };
@@ -1375,7 +1398,10 @@ describe('parent seam (runtime-api + loop)', () => {
     });
     const result = await parent.run('goal');
     assert.strictEqual(executed, false, 'parent RUN never runs when delegation wins');
-    assert.ok(result.timeline.join('\n').includes('Skipped by user:'), 'RUN is skipped visible');
+    // Task 084 STR-5: displaced by delegation precedence is host-ignored,
+    // never labeled a user skip.
+    assert.ok(result.timeline.join('\n').includes('Ignored command:'), 'RUN is ignored visible');
+    assert.ok(!result.timeline.join('\n').includes('Skipped by user:'), 'RUN is not a user skip');
     assert.ok(result.delegation !== undefined);
   });
 
@@ -1402,6 +1428,7 @@ describe('parent seam (runtime-api + loop)', () => {
       'the dropped RUN reaches the host log via onCommandSkip',
     );
     assert.strictEqual(seen[0].status, 'skipped');
+    assert.strictEqual(seen[0].reason, 'delegation-precedence');
   });
 
   it('parent storage grows only by the record, never child stdout', async () => {

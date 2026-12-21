@@ -12,6 +12,7 @@ import {
   format_escalation_request,
   format_executed_command,
   format_failed_command,
+  format_ignored_command,
   strip_escalation_tags,
 } from './loop-feedback';
 import {
@@ -591,10 +592,16 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
         const scripts_in_delegation = extract_runs(scan)
           .scripts.map((entry) => entry.trim())
           .filter((entry) => entry.length > 0);
-        for (const skipped_script of scripts_in_delegation) {
-          timeline.push(format_command_skipped(skipped_script));
+        for (const ignored_script of scripts_in_delegation) {
+          // Displaced by the delegation, never declined by the user: the
+          // record says ignored, with the precedence named as the reason.
+          timeline.push(format_ignored_command(ignored_script));
           if (callbacks.onCommandSkip !== undefined) {
-            await callbacks.onCommandSkip({ script: skipped_script, status: 'skipped' });
+            await callbacks.onCommandSkip({
+              script: ignored_script,
+              status: 'skipped',
+              reason: 'delegation-precedence',
+            });
           } else {
             // No skip observer — the skipped script stays in the timeline.
           }
@@ -682,15 +689,16 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
     }
     const script = first_script.trim();
     // A model that asks for several commands in one answer gets them one at a
-    // time: the extra ones are recorded as skipped (never silently dropped).
+    // time: the extra ones are recorded as ignored (never silently dropped,
+    // and never mislabeled as a user skip — no prompt ever happened).
     const extra_scripts = scripts
       .slice(1)
       .map((entry) => entry.trim())
       .filter((entry) => entry.length > 0);
     for (const extra of extra_scripts) {
-      timeline.push(format_command_skipped(extra));
+      timeline.push(format_ignored_command(extra));
       if (callbacks.onCommandSkip !== undefined) {
-        await callbacks.onCommandSkip({ script: extra, status: 'skipped' });
+        await callbacks.onCommandSkip({ script: extra, status: 'skipped', reason: 'extra' });
       } else {
         // No skip observer — the skipped script stays in the timeline.
       }
