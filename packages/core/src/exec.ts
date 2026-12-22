@@ -1,6 +1,7 @@
 import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import { StringDecoder } from 'string_decoder';
 
 import type { CancellationToken, CommandExecutor, ExecutorOptions, ExecutorResult, Redactor } from './runtime-api';
 import { DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_MAX_BUFFER_BYTES } from './runtime-limits';
@@ -114,6 +115,63 @@ export const SENSITIVE_ENV_SUFFIX =
   /(?:^|_)(?:ACCESS_KEY(?:_ID)?|API_?KEY|AUTH_TOKEN|CREDENTIALS?|PASSWORD|PASSWD|PRIVATE_KEY|SECRET(?:_KEY)?|TOKEN)$/i;
 
 /**
+ * Environment names a child command may inherit (the EXEC-1 allowlist).
+ *
+ * Only these names, `LC_*`/`XDG_*` prefixed names and host-declared
+ * passthrough names reach an executed command. Every other name is dropped
+ * by construction, so a secret-shaped variable the denylist never named
+ * (`CUSTOM_HEADERS`, `AUTH`, `PAT`, `PASS`, `BASH_FUNC_*`, ...) cannot leak
+ * through `env` / `printenv` or a shell function import. A name that reads
+ * as a secret is still dropped even when the host lists it as passthrough.
+ */
+export const SAFE_ENV_NAMES: ReadonlySet<string> = new Set([
+  'CLICOLOR',
+  'CLICOLOR_FORCE',
+  'COLORTERM',
+  'DISPLAY',
+  'EDITOR',
+  'FORCE_COLOR',
+  'HOME',
+  'HOSTNAME',
+  'LANG',
+  'LANGUAGE',
+  'LOGNAME',
+  'NO_COLOR',
+  'PAGER',
+  'PATH',
+  'SHELL',
+  'TEMP',
+  'TERM',
+  'TMP',
+  'TMPDIR',
+  'TZ',
+  'USER',
+  'VISUAL',
+]);
+
+/** Name segments that mark a value as secret material even off the denylist. */
+const SECRET_ENV_NAME_SEGMENT =
+  /(?:^|_)(?:AUTH|CREDENTIALS?|HEADERS?|KEY|PASSWORD|PASSWD|PASSPHRASE|PASS|PAT|SECRET|TOKEN)(?:_|$)/i;
+
+/**
+ * True when an environment name reads as secret material.
+ *
+ * Covers the EXEC-1 holes the suffix rule misses: `CUSTOM_HEADERS` (an
+ * `Authorization` may ride in the JSON), bare `AUTH`/`PAT`/`PASS`, and
+ * `BASH_FUNC_*` shell function definitions imported by the child shell.
+ *
+ * @param name - Environment variable name.
+ * @returns Whether the name itself marks the value as a secret.
+ */
+function is_secret_env_name(name: string): boolean {
+  if (/^BASH_FUNC_/i.test(name) || SECRET_ENV_NAME_SEGMENT.test(name)) {
+    return true;
+  } else {
+    return false;
+  }
+}
+
+/**
  * Shortest secret worth masking in an output.
  *
  * A shorter value would match almost every character and shred the output
@@ -195,6 +253,41 @@ function is_sensitive_env(name: string, value: string): boolean {
   }
 }
 
+/**
+ * True when an entry must never reach a child, on either rule.
+ *
+ * The denylist rule (`is_sensitive_env`) and the secret-shaped name rule
+ * (`is_secret_env_name`) both win over the allowlist and over an explicit
+ * passthrough declaration: a host can pass a plain setting through, never
+ * a credential.
+ *
+ * @param name - Environment variable name.
+ * @param value - Environment variable value.
+ * @returns Whether the entry is secret material.
+ */
+function is_env_secret(name: string, value: string): boolean {
+  if (is_sensitive_env(name, value) || is_secret_env_name(name)) {
+    return true;
+  } else {
+    return false;
+  }
+}
+
+/**
+ * True when an environment name is on the child allowlist.
+ *
+ * @param name - Environment variable name.
+ * @param passthrough - Extra names the host declared explicitly.
+ * @returns Whether the name may reach a child process.
+ */
+function is_safe_env_name(name: string, passthrough: ReadonlySet<string>): boolean {
+  if (SAFE_ENV_NAMES.has(name) || name.startsWith('LC_') || name.startsWith('XDG_') || passthrough.has(name)) {
+    return true;
+  } else {
+    return false;
+  }
+}
+
 /** Defaults injected into every `create_node_executor` command. */
 export type NodeExecutorDefaults = {
   /** Override shell (defaults to `EXEC_SHELL`). */
@@ -207,25 +300,40 @@ export type NodeExecutorDefaults = {
   max_output_bytes?: number;
   /** Extra environment merged under `options.env` before scrubbing. */
   env?: Record<string, string>;
+  /**
+   * Extra environment names allowed through the allowlist (EXEC-1).
+   * A name that reads as a secret is still dropped; passthrough never
+   * overrides the secret rule.
+   */
+  env_passthrough?: readonly string[];
 };
 
 /**
- * Returns a scrubbed environment for a child process.
+ * Returns a scrubbed environment for a child process (EXEC-1 allowlist).
  *
- * Every name in `SENSITIVE_ENV_NAMES` or matching
- * `SENSITIVE_ENV_SUFFIX` is dropped; entries with `undefined` values are
- * dropped too. Non-secret content is preserved verbatim.
+ * Only `SAFE_ENV_NAMES`, `LC_*`/`XDG_*` prefixed names and the host-declared
+ * `passthrough` names survive; everything else is dropped by construction,
+ * so an arbitrary inherited variable never reaches the child. A name that
+ * reads as a secret (`is_env_secret`) is dropped even when passthrough asks
+ * for it, and entries with `undefined` values are dropped too.
  *
  * @param env - Candidate environment (usually `process.env` merged with options).
+ * @param passthrough - Extra plain names the host allows through (default none).
  * @returns The sanitized environment forwarded to `spawn`.
  */
-export function sanitize_exec_env(env: Record<string, string | undefined>): Record<string, string> {
+export function sanitize_exec_env(
+  env: Record<string, string | undefined>,
+  passthrough: readonly string[] = [],
+): Record<string, string> {
+  const allowed_extra = new Set(passthrough);
   const sanitized: Record<string, string> = {};
   for (const [name, value] of Object.entries(env)) {
     if (value === undefined) {
-    } else if (is_sensitive_env(name, value)) {
-    } else {
+    } else if (is_env_secret(name, value)) {
+    } else if (is_safe_env_name(name, allowed_extra)) {
       sanitized[name] = value;
+    } else {
+      // Off the allowlist — the child does not inherit this variable.
     }
   }
   return sanitized;
@@ -257,6 +365,142 @@ export function resolve_exec_cwd(cwd?: string): string {
   }
 }
 
+/** Most secret values kept as redaction candidates (LIM-2 cap). */
+export const EXEC_REDACT_MAX_SECRETS = 2048;
+/** Most literal/squashed masks kept after encoded-form expansion (LIM-2 cap). */
+export const EXEC_REDACT_MAX_MASKS = 8192;
+
+/** One Aho-Corasick automaton node (transition, failure link, pattern ids). */
+type AhoNode = {
+  next: Map<string, number>;
+  fail: number;
+  out: number[];
+};
+
+/**
+ * Builds one Aho-Corasick automaton over the patterns (LIM-2).
+ *
+ * A single left-to-right scan then finds every pattern in O(text) time, so
+ * redaction no longer costs one pass per mask. Failure links are completed
+ * with breadth-first search and each node inherits the pattern ids of its
+ * failure target, so a scan only checks the node it lands on.
+ *
+ * @param patterns - Patterns to find (duplicates already removed by the caller).
+ * @returns The automaton nodes; node 0 is the root.
+ */
+function build_aho_corasick(patterns: readonly string[]): AhoNode[] {
+  const nodes: AhoNode[] = [{ next: new Map(), fail: 0, out: [] }];
+  patterns.forEach((pattern, pattern_id) => {
+    let node = 0;
+    for (let at = 0; at < pattern.length; at += 1) {
+      const ch = pattern.charAt(at);
+      let child = nodes[node]?.next.get(ch);
+      if (child === undefined) {
+        child = nodes.length;
+        nodes[node]?.next.set(ch, child);
+        nodes.push({ next: new Map(), fail: 0, out: [] });
+      } else {
+        // Existing edge — descend it.
+      }
+      node = child;
+    }
+    nodes[node]?.out.push(pattern_id);
+  });
+  const queue: number[] = [];
+  for (const child of nodes[0]?.next.values() ?? []) {
+    queue.push(child);
+  }
+  for (let head = 0; head < queue.length; head += 1) {
+    const node_id = queue[head] ?? 0;
+    const node = nodes[node_id];
+    if (node === undefined) {
+      // Queue ids always come from the trie — no node can be missing.
+    } else {
+      for (const [ch, child_id] of node.next) {
+        let link = node.fail;
+        while (link !== 0 && nodes[link]?.next.get(ch) === undefined) {
+          link = nodes[link]?.fail ?? 0;
+        }
+        const linked = nodes[link]?.next.get(ch);
+        const child_node = nodes[child_id];
+        if (child_node !== undefined) {
+          child_node.fail = linked !== undefined && linked !== child_id ? linked : 0;
+          child_node.out.push(...(nodes[child_node.fail]?.out ?? []));
+        }
+        queue.push(child_id);
+      }
+    }
+  }
+  return nodes;
+}
+
+/**
+ * Finds the non-overlapping matches of one automaton in one text.
+ *
+ * Only the longest match ending at each position is kept, then matches are
+ * taken leftmost first (longest first on a shared start) without overlap.
+ * The result holds at most one match per text position, so a pathological
+ * pattern set cannot force a quadratic match list.
+ *
+ * @param nodes - Automaton from `build_aho_corasick`.
+ * @param patterns - Patterns the automaton indexes.
+ * @param text - Text to scan.
+ * @returns Selected matches as `[start, length]` pairs, leftmost first.
+ */
+function aho_matches(
+  nodes: readonly AhoNode[],
+  patterns: readonly string[],
+  text: string,
+): Array<readonly [number, number]> {
+  const longest_at_end: Array<readonly [number, number]> = [];
+  let node = 0;
+  for (let at = 0; at < text.length; at += 1) {
+    const ch = text.charAt(at);
+    while (node !== 0 && nodes[node]?.next.get(ch) === undefined) {
+      node = nodes[node]?.fail ?? 0;
+    }
+    node = nodes[node]?.next.get(ch) ?? 0;
+    let longest = 0;
+    for (const pattern_id of nodes[node]?.out ?? []) {
+      longest = Math.max(longest, patterns[pattern_id]?.length ?? 0);
+    }
+    if (longest > 0) {
+      longest_at_end.push([at - longest + 1, longest]);
+    } else {
+      // No pattern ends here.
+    }
+  }
+  longest_at_end.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const selected: Array<readonly [number, number]> = [];
+  let cursor = 0;
+  for (const [start, length] of longest_at_end) {
+    if (start >= cursor) {
+      selected.push([start, length]);
+      cursor = start + length;
+    } else {
+      // Overlaps a match already taken — skip it.
+    }
+  }
+  return selected;
+}
+
+/**
+ * Replaces every selected match span with the redaction marker.
+ *
+ * @param text - Text holding the matches.
+ * @param matches - Non-overlapping `[start, length]` pairs, leftmost first.
+ * @returns The text with each match span replaced by `EXEC_REDACTED_MARKER`.
+ */
+function apply_redaction_matches(text: string, matches: ReadonlyArray<readonly [number, number]>): string {
+  let out = '';
+  let cursor = 0;
+  for (const [start, length] of matches) {
+    out += text.slice(cursor, start) + EXEC_REDACTED_MARKER;
+    cursor = start + length;
+  }
+  return out + text.slice(cursor);
+}
+
 /**
  * Creates a redactor masking known secret values.
  *
@@ -265,56 +509,83 @@ export function resolve_exec_cwd(cwd?: string): string {
  * ignored: masking them would replace almost every character and destroy the
  * output. A value of `EXEC_ENCODED_MIN_SECRET_LENGTH` or more also masks its
  * base64 and hexadecimal forms. If the text holds a squashed copy of a longer
- * secret, the redactor masks the whole text; `od -An -c` and similar dump
- * tools emit that form. Non-secret content is preserved.
+ * secret or of one of its encoded forms, the redactor masks the whole text;
+ * `od -An -c`, line-wrapped base64 and space-separated hex emit those forms.
+ * Candidate volume is capped at `EXEC_REDACT_MAX_SECRETS` /
+ * `EXEC_REDACT_MAX_MASKS` in caller order, so hosts keep their priority
+ * (environment and config secrets before file-scan values), and matching
+ * runs in one Aho-Corasick pass per text, so cost stays linear in the
+ * output (LIM-2).
+ * Non-secret content is preserved.
  *
  * @param secrets - Secret values to mask (empty or too short entries are ignored).
  * @returns A `Redactor` for the runtime redaction boundary.
  */
 export function create_secret_redactor(secrets: readonly string[]): Redactor {
-  const values = secrets.filter((secret) => secret.length >= EXEC_MIN_SECRET_LENGTH);
-  const masks: string[] = [];
-  const squashed: string[] = [];
-  for (const secret of values) {
-    if (!masks.includes(secret)) {
-      masks.push(secret);
+  const seen = new Set<string>();
+  const values: string[] = [];
+  for (const secret of secrets) {
+    if (secret.length >= EXEC_MIN_SECRET_LENGTH && !seen.has(secret)) {
+      seen.add(secret);
+      values.push(secret);
     } else {
-      // Duplicate value — the first copy is enough.
+      // Too short or a duplicate — one copy is enough.
     }
+  }
+  const kept = values.slice(0, EXEC_REDACT_MAX_SECRETS);
+  const mask_set = new Set<string>();
+  const squashed_set = new Set<string>();
+  for (const secret of kept) {
+    mask_set.add(secret);
     if (secret.length >= EXEC_ENCODED_MIN_SECRET_LENGTH) {
       for (const form of encoded_secret_forms(secret)) {
-        if (!masks.includes(form)) {
-          masks.push(form);
+        mask_set.add(form);
+        const flat_form = squash_alphanumeric(form);
+        if (flat_form.length >= EXEC_SQUASH_MIN_SECRET_LENGTH) {
+          squashed_set.add(flat_form);
         } else {
-          // Duplicate encoded form — skip it.
+          // Short squashed form — no whole-text mask from it.
         }
       }
       const flat = squash_alphanumeric(secret);
-      if (flat.length >= EXEC_SQUASH_MIN_SECRET_LENGTH && !squashed.includes(flat)) {
-        squashed.push(flat);
+      if (flat.length >= EXEC_SQUASH_MIN_SECRET_LENGTH) {
+        squashed_set.add(flat);
       } else {
-        // Short or duplicate squashed form — no whole-text mask.
+        // Short squashed form — no whole-text mask from it.
       }
     } else {
       // Short value — literal masking only.
     }
   }
+  const masks = [...mask_set].slice(0, EXEC_REDACT_MAX_MASKS);
+  const squashed = [...squashed_set].slice(0, EXEC_REDACT_MAX_MASKS);
+  const mask_automaton = masks.length > 0 ? build_aho_corasick(masks) : null;
+  const squashed_automaton = squashed.length > 0 ? build_aho_corasick(squashed) : null;
   return (value: string): string => {
     let redacted = value;
-    for (const mask of masks) {
-      if (redacted.includes(mask)) {
-        redacted = redacted.split(mask).join(EXEC_REDACTED_MARKER);
+    if (mask_automaton !== null) {
+      const found = aho_matches(mask_automaton, masks, redacted);
+      if (found.length > 0) {
+        redacted = apply_redaction_matches(redacted, found);
       } else {
-        // Form absent — nothing to mask.
+        // No literal or encoded form present.
       }
+    } else {
+      // No masks — nothing to replace literally.
     }
-    const flat = squash_alphanumeric(redacted);
-    for (const form of squashed) {
-      if (flat.includes(form)) {
+    if (squashed_automaton !== null) {
+      const flat = squash_alphanumeric(redacted);
+      const flat_no_hex_prefix = flat.replace(/0x/gi, '');
+      if (
+        aho_matches(squashed_automaton, squashed, flat).length > 0 ||
+        (flat_no_hex_prefix !== flat && aho_matches(squashed_automaton, squashed, flat_no_hex_prefix).length > 0)
+      ) {
         return EXEC_REDACTED_MARKER;
       } else {
         // No spaced or reformatted copy of this secret.
       }
+    } else {
+      // No squashed forms — no whole-text mask.
     }
     return redacted;
   };
@@ -323,8 +594,10 @@ export function create_secret_redactor(secrets: readonly string[]): Redactor {
 /**
  * Collects secret values from an environment record for redaction.
  *
- * Any variable dropped by `sanitize_exec_env` with a non-empty value is
- * treated as a secret to mask in outputs.
+ * Any variable whose name reads as secret material (`is_env_secret`) with a
+ * non-empty value becomes a redaction source. A merely off-allowlist plain
+ * variable is dropped from the child but never harvested, so its value
+ * cannot shred unrelated output.
  *
  * @param env - Environment record to harvest secrets from.
  * @returns The secret values worth redacting.
@@ -333,7 +606,7 @@ export function collect_exec_secrets(env: Record<string, string | undefined>): s
   const secrets: string[] = [];
   for (const [name, value] of Object.entries(env)) {
     if (value === undefined || value === '') {
-    } else if (is_sensitive_env(name, value)) {
+    } else if (is_env_secret(name, value)) {
       secrets.push(value);
     } else {
       // Non-secret variable — never used as a redaction source.
@@ -706,6 +979,11 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
     let stderr = '';
     let stdout_bytes = 0;
     let stderr_bytes = 0;
+    // One decoder per stream (EXEC-4): a multi-byte character split across
+    // pipe chunks is held until its remaining bytes arrive, instead of
+    // becoming replacement characters that also break redaction matching.
+    const stdout_decoder = new StringDecoder('utf8');
+    const stderr_decoder = new StringDecoder('utf8');
     let settled = false;
     let timed_out = false;
     const kill_ctrl = new AbortController();
@@ -782,8 +1060,24 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
       child.stderr?.destroy();
     };
 
+    /** Appends any decoder-held tail (a character split at stream end). */
+    const flush_decoders = (): void => {
+      const stdout_tail = stdout_decoder.end();
+      const stderr_tail = stderr_decoder.end();
+      if (stdout_tail !== '') {
+        stdout += stdout_tail;
+      } else {
+        // No held stdout bytes.
+      }
+      if (stderr_tail !== '') {
+        stderr += stderr_tail;
+      } else {
+        // No held stderr bytes.
+      }
+    };
+
     const on_bytes = (chunk: Buffer, kind: 'stdout' | 'stderr'): void => {
-      const text = chunk.toString('utf8');
+      const text = kind === 'stdout' ? stdout_decoder.write(chunk) : stderr_decoder.write(chunk);
       if (kind === 'stdout') {
         stdout_bytes += chunk.length;
         stdout += text;
@@ -794,6 +1088,7 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
       if (stdout_bytes + stderr_bytes > max_output_bytes) {
         stop_tree();
         arm_kill_late();
+        flush_decoders();
         const truncated = cut_to_bytes(`${stdout}\n${stderr}`, max_output_bytes);
         stop_collecting();
         finish({ stdout: truncated, stderr: `output exceeded ${max_output_bytes} bytes`, exit_code: 1 });
@@ -808,6 +1103,7 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
         stop_tree();
         arm_kill_late();
         stop_collecting();
+        flush_decoders();
         finish({
           stdout,
           stderr: format_timeout_message(script, timeout_ms),
@@ -840,8 +1136,10 @@ function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
         if (timed_out) {
           return;
         } else if (code === null) {
+          flush_decoders();
           finish({ stdout, stderr, exit_code: EXEC_CANCELLED_EXIT_CODE });
         } else {
+          flush_decoders();
           finish({ stdout, stderr, exit_code: code });
         }
       });
@@ -873,7 +1171,7 @@ export function create_node_executor(defaults: NodeExecutorDefaults = {}): Comma
       ...(defaults.env ?? {}),
       ...(options.env ?? {}),
     };
-    const env = sanitize_exec_env(merged);
+    const env = sanitize_exec_env(merged, defaults.env_passthrough ?? []);
     if (options.cancellation?.cancelled === true) {
       throw new Error('cancelled');
     } else {

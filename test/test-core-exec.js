@@ -24,10 +24,14 @@ function script_model(answers) {
 }
 
 describe('sanitize_exec_env', () => {
-  it('drops provider keys, tokens, preload and loader variables', () => {
+  it('keeps only the allowlist and drops denylisted and arbitrary names (EXEC-1)', () => {
     const sanitized = core.sanitize_exec_env({
       PATH: '/usr/bin',
       HOME: '/home/user',
+      LANG: 'en_US.UTF-8',
+      LC_ALL: 'C',
+      XDG_CONFIG_HOME: '/home/user/.config',
+      TZ: 'UTC',
       TELL_KEY: 'sk-secret',
       TELL_TOKEN: 'tok-secret',
       OPENAI_API_KEY: 'sk-openai',
@@ -41,28 +45,79 @@ describe('sanitize_exec_env', () => {
       LD_LIBRARY_PATH: '/tmp/evil',
       DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib',
       PYTHONPATH: '/tmp/evil',
+      // EXEC-1 holes in the old denylist: all reached the child verbatim.
+      CUSTOM_HEADERS: '{"Authorization":"Bearer leak"}',
+      AUTH: 'auth-secret',
+      PAT: 'pat-secret',
+      PASS: 'pass-secret',
+      'BASH_FUNC_foo%%': '() { echo hacked; }',
       KEEP_ME: 'yes',
+      MY_SETTING: 'value',
     });
     assert.strictEqual(sanitized.PATH, '/usr/bin');
     assert.strictEqual(sanitized.HOME, '/home/user');
-    assert.strictEqual(sanitized.KEEP_ME, 'yes');
+    assert.strictEqual(sanitized.LANG, 'en_US.UTF-8');
+    assert.strictEqual(sanitized.LC_ALL, 'C');
+    assert.strictEqual(sanitized.XDG_CONFIG_HOME, '/home/user/.config');
+    assert.strictEqual(sanitized.TZ, 'UTC');
+    // Off the allowlist by construction, secret-shaped or merely arbitrary.
+    for (const name of [
+      'TELL_KEY',
+      'TELL_TOKEN',
+      'NODE_OPTIONS',
+      'LD_PRELOAD',
+      'CUSTOM_HEADERS',
+      'CUSTOM_API_KEY',
+      'AUTH',
+      'PAT',
+      'PASS',
+      'BASH_FUNC_foo%%',
+      'KEEP_ME',
+      'MY_SETTING',
+    ]) {
+      assert.ok(!(name in sanitized), `leaked ${name}`);
+    }
     for (const name of Object.keys(sanitized)) {
+      assert.ok(
+        core.SAFE_ENV_NAMES.has(name) || name.startsWith('LC_') || name.startsWith('XDG_'),
+        `off-allowlist name survived: ${name}`,
+      );
       assert.ok(!core.SENSITIVE_ENV_NAMES.has(name), `leaked ${name}`);
       assert.ok(!core.SENSITIVE_ENV_SUFFIX.test(name), `leaked ${name}`);
     }
-    assert.ok(!('TELL_KEY' in sanitized));
-    assert.ok(!('TELL_TOKEN' in sanitized));
-    assert.ok(!('NODE_OPTIONS' in sanitized));
-    assert.ok(!('LD_PRELOAD' in sanitized));
+  });
+
+  it('passes host-declared plain names through, never secret-shaped ones', () => {
+    const sanitized = core.sanitize_exec_env(
+      { MY_SETTING: 'v1', MY_TOKEN: 'tok-secret', CUSTOM_HEADERS: '{"Authorization":"Bearer x"}', PATH: '/usr/bin' },
+      ['MY_SETTING', 'MY_TOKEN', 'CUSTOM_HEADERS'],
+    );
+    assert.strictEqual(sanitized.MY_SETTING, 'v1');
+    assert.strictEqual(sanitized.PATH, '/usr/bin');
+    assert.ok(!('MY_TOKEN' in sanitized), 'passthrough must not resurrect a token-shaped name');
+    assert.ok(!('CUSTOM_HEADERS' in sanitized), 'passthrough must not resurrect CUSTOM_HEADERS');
   });
 
   it('collects secret values for the redaction boundary', () => {
-    const secrets = core.collect_exec_secrets({ TELL_KEY: 'sk-abc', PATH: '/usr/bin', EMPTY: '' });
+    const secrets = core.collect_exec_secrets({
+      TELL_KEY: 'sk-abc',
+      CUSTOM_HEADERS: '{"Authorization":"Bearer hdr"}',
+      AUTH: 'auth-value',
+      PATH: '/usr/bin',
+      KEEP_ME: 'plain-value',
+      EMPTY: '',
+    });
     assert.ok(secrets.includes('sk-abc'));
+    assert.ok(secrets.includes('{"Authorization":"Bearer hdr"}'));
+    assert.ok(secrets.includes('auth-value'));
     assert.ok(!secrets.includes('/usr/bin'));
+    // Dropped by the allowlist but not secret-shaped: never a redaction source.
+    assert.ok(!secrets.includes('plain-value'));
     const redact = core.create_secret_redactor(secrets);
     assert.strictEqual(redact('leaked sk-abc here'), 'leaked [redacted] here');
+    assert.strictEqual(redact('header {"Authorization":"Bearer hdr"} end'), 'header [redacted] end');
     assert.strictEqual(redact('nothing secret'), 'nothing secret');
+    assert.strictEqual(redact('plain-value stays'), 'plain-value stays');
   });
 
   it('masks the encoded and squashed forms of a secret', () => {
@@ -75,6 +130,57 @@ describe('sanitize_exec_env', () => {
     assert.strictEqual(redact(Buffer.from(secret).toString('hex').toUpperCase()), '[redacted]');
     assert.strictEqual(redact('C A N A R Y 5 6 _ K E Y'), '[redacted]');
     assert.strictEqual(redact('plain text'), 'plain text');
+  });
+
+  it('masks wrapped base64 and spaced or 0x-prefixed hex (EXEC-5)', () => {
+    const secret = 'CANARY56_KEY-phrase';
+    const redact = core.create_secret_redactor([secret]);
+    const wrapped_b64 = Buffer.from(secret).toString('base64').replace(/(.{8})/g, '$1\n');
+    assert.strictEqual(redact(wrapped_b64), '[redacted]');
+    const spaced_hex = Buffer.from(secret).toString('hex').replace(/(..)/g, '$1 ').trim();
+    assert.strictEqual(redact(spaced_hex), '[redacted]');
+    const prefixed_hex = Buffer.from(secret).toString('hex').replace(/(..)/g, '0x$1 ').trim();
+    assert.strictEqual(redact(prefixed_hex), '[redacted]');
+  });
+
+  it('documents the EXEC-5 residuals it does not mask', () => {
+    const secret = 'CANARY56_KEY';
+    const redact = core.create_secret_redactor([secret]);
+    // Residual: only an 8-char prefix is shown. Masking prefixes would shred
+    // unrelated ids and hashes, so a bare prefix passes through (exec.md).
+    assert.strictEqual(redact('id CANARY56 end'), 'id CANARY56 end');
+    // Residual: secret characters interleaved with other alphanumeric junk
+    // are a subsequence, not a substring, of the squashed text.
+    const interleaved = secret.split('').join('x');
+    assert.strictEqual(redact(interleaved), interleaved);
+  });
+
+  it('bounds build and scan time with 24.5k candidates (LIM-2)', () => {
+    const secrets = [];
+    for (let i = 0; i < 24500; i++) {
+      secrets.push(`secret-value-${i}-abcdefghij`);
+    }
+    const build_started = Date.now();
+    const redact = core.create_secret_redactor(secrets);
+    const built_ms = Date.now() - build_started;
+    const text = 'plain '.repeat(40_000) + 'secret-value-42-abcdefghij tail';
+    const scan_started = Date.now();
+    const out = redact(text);
+    const scanned_ms = Date.now() - scan_started;
+    assert.ok(!out.includes('secret-value-42-abcdefghij'), 'kept secret must be masked');
+    assert.ok(built_ms < 5000, `build took ${built_ms}ms`);
+    assert.ok(scanned_ms < 1000, `scan of 200KiB took ${scanned_ms}ms`);
+  });
+
+  it('caps candidates in caller order (LIM-2)', () => {
+    const values = ['first-secret-value'];
+    for (let i = 0; i < core.EXEC_REDACT_MAX_SECRETS + 16; i++) {
+      values.push(`filler-secret-${i}-padding`);
+    }
+    const redact = core.create_secret_redactor(values);
+    assert.strictEqual(redact('x first-secret-value y'), 'x [redacted] y');
+    const dropped = `filler-secret-${core.EXEC_REDACT_MAX_SECRETS + 15}-padding`;
+    assert.strictEqual(redact(`x ${dropped} y`), `x ${dropped} y`);
   });
 });
 
@@ -105,6 +211,55 @@ describe('create_node_executor basics', () => {
     assert.ok(!result.stdout.includes('sk-should-not-leak'));
     assert.ok(!result.stdout.includes('sk-nope'));
     assert.match(result.stdout, /visible/);
+  });
+
+  it('does not leak CUSTOM_HEADERS, AUTH, PAT or PASS to the child (EXEC-1)', async () => {
+    const executor = core.create_node_executor();
+    const result = await executor({
+      script:
+        'printf "H=%s\\n" "${CUSTOM_HEADERS-}"; printf "A=%s\\n" "${AUTH-}"; printf "P=%s\\n" "${PAT-}"; printf "S=%s\\n" "${PASS-}"; declare -F; echo visible',
+      env: {
+        CUSTOM_HEADERS: '{"Authorization":"Bearer leak"}',
+        AUTH: 'auth-leak',
+        PAT: 'pat-leak',
+        PASS: 'pass-leak',
+        'BASH_FUNC_foo%%': '() { echo hacked; }',
+      },
+    });
+    for (const leaked of ['Bearer leak', 'auth-leak', 'pat-leak', 'pass-leak']) {
+      assert.ok(!result.stdout.includes(leaked), `child saw ${leaked}`);
+    }
+    assert.match(result.stdout, /H=\nA=\nP=\nS=\n/);
+    assert.ok(!/^foo$/m.test(result.stdout), 'no shell function may be imported');
+    assert.match(result.stdout, /visible/);
+  });
+
+  it('forwards a host-declared passthrough name and nothing else', async () => {
+    process.env.MY_PLAIN_SETTING = 'through-value';
+    try {
+      const with_passthrough = core.create_node_executor({ env_passthrough: ['MY_PLAIN_SETTING'] });
+      const kept = await with_passthrough({ script: 'printenv MY_PLAIN_SETTING' });
+      assert.match(kept.stdout, /through-value/);
+      const plain = core.create_node_executor();
+      const dropped = await plain({ script: 'printenv MY_PLAIN_SETTING; echo done' });
+      assert.ok(!dropped.stdout.includes('through-value'));
+      assert.match(dropped.stdout, /done/);
+    } finally {
+      delete process.env.MY_PLAIN_SETTING;
+    }
+  });
+
+  it('decodes a multi-byte character split across chunks intact (EXEC-4)', async () => {
+    const executor = core.create_node_executor();
+    // \303 and \251 are the two bytes of 'é'; the sleep forces separate
+    // pipe chunks, so a per-chunk decode would corrupt both characters.
+    const result = await executor({
+      script: "printf 'caf\\303'; sleep 0.3; printf '\\251-secret-55\\ncaf\\303'; sleep 0.3; printf '\\25155\\n'",
+    });
+    assert.strictEqual(result.stdout, 'café-secret-55\ncafé55\n');
+    // Only the intact decode lets the literal mask match the short secret.
+    const redact = core.create_secret_redactor(['café55']);
+    assert.strictEqual(redact(result.stdout), 'café-secret-55\n[redacted]\n');
   });
 });
 
