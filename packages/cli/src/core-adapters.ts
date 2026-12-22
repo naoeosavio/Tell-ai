@@ -171,10 +171,15 @@ export function script_touches_outside_cwd(script: string, cwd: string): boolean
  *
  * @returns A `CommandExecutor` for runtime wiring (the only CLI executor).
  */
-export function create_cli_executor(defaults?: { timeout_ms?: number; max_output_bytes?: number }): CommandExecutor {
+export function create_cli_executor(defaults?: {
+  timeout_ms?: number;
+  max_output_bytes?: number;
+  env_passthrough?: readonly string[];
+}): CommandExecutor {
   return create_node_executor({
     ...(defaults?.timeout_ms !== undefined ? { timeout_ms: defaults.timeout_ms } : {}),
     ...(defaults?.max_output_bytes !== undefined ? { max_output_bytes: defaults.max_output_bytes } : {}),
+    ...(defaults?.env_passthrough !== undefined ? { env_passthrough: defaults.env_passthrough } : {}),
   });
 }
 

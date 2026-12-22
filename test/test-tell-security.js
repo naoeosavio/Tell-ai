@@ -383,11 +383,14 @@ describe('tell security command gate', () => {
       OPENAI_API_KEY: 'openai-secret',
       TELL_TOKEN: 'tell-secret',
       NODE_OPTIONS: '--require /tmp/evil.js',
+      // EXEC-1 allowlist: an arbitrary inherited name no longer passes.
       SAFE_VALUE: 'kept',
+      LANG: 'C.UTF-8',
     },
   });
   assert.strictEqual(result.execCalls.length, 1);
-  assert.strictEqual(result.execOptions[0].env.SAFE_VALUE, 'kept');
+  assert.strictEqual(result.execOptions[0].env.SAFE_VALUE, undefined);
+  assert.strictEqual(result.execOptions[0].env.LANG, 'C.UTF-8');
   assert.strictEqual(result.execOptions[0].env.OPENAI_API_KEY, undefined);
   assert.strictEqual(result.execOptions[0].env.TELL_TOKEN, undefined);
   assert.strictEqual(result.execOptions[0].env.NODE_OPTIONS, undefined);

@@ -19,7 +19,7 @@ Per command (single `<RUN>` block per round; only the first block runs):
 
 * `--no-exec`: stderr `Command execution disabled (--no-exec).`, result recorded as `Command execution disabled — not run:\n<script>`, `failed: false`. No confirmation, no process. Overrides `-y`.
 * Confirmation (`confirm_command`): skip → stderr `Command skipped by user.`, result `Skipped by user:\n<script>`, `failed: false`.
-* Execute (CLI executor port, `create_cli_executor` in `src/core-adapters.ts`, a thin seam over the core `create_node_executor`): `/bin/bash`, `cwd: process.cwd()`, buffer cap 32 MiB (`--max-buffer`, the internal exec buffer — the value is forwarded to the runtime so the executor really stops at it), `timeout: 120s`, scrubbed env. Stdout+stderr echoed to stderr. Success → `Executed command:\n<script>\nOutput:\n<output>`; failure → `Command failed (exit code N):\n<script>\nOutput:\n<output>`, `failed: true`. `SIGTERM`-on-timeout reports exit 124 with `Command timed out after 120s` (the output produced before the timeout is kept).
+* Execute (CLI executor port, `create_cli_executor` in `src/core-adapters.ts`, a thin seam over the core `create_node_executor`): `/bin/bash`, `cwd: process.cwd()`, buffer cap 32 MiB (`--max-buffer`, the internal exec buffer — the value is forwarded to the runtime so the executor really stops at it), `timeout: 120s`, allowlisted env (see [Child environment](#child-environment)). Stdout+stderr echoed to stderr. Success → `Executed command:\n<script>\nOutput:\n<output>`; failure → `Command failed (exit code N):\n<script>\nOutput:\n<output>`, `failed: true`. `SIGTERM`-on-timeout reports exit 124 with `Command timed out after 120s` (the output produced before the timeout is kept).
 * Results append to the history log file; chain feedback carries the converged `Executed command:` header plus the failure directive (`packages/core/src/loop.ts`).
 
 ## Confirmation (`confirm_command` + approval port)
@@ -52,6 +52,16 @@ Deliberately allowed is only what no rule names: `echo` in `cwd`, `git status`, 
 * One command per round (first `<RUN>` block only). The host records each extra block as `Ignored command:`. It does not record a user skip. No prompt happened for an extra block.
 * Each command: 120s timeout, 32MiB output cap.
 * Chain mode: at most `--max-chain` model turns per invocation (default 8, max 128; see [chain-mode.md](chain-mode.md)).
+
+## Child environment
+
+The executor does not give the child process the full parent environment. The child receives only an allowlist. The list holds plain names such as `PATH`, `HOME`, `LANG`, `TERM`, `TZ` and `TMPDIR`. Names with the `LC_` or `XDG_` prefix also pass. Provider keys do not pass to the child. `CUSTOM_HEADERS` does not pass to the child. `AUTH`, `PAT`, `PASS` and `BASH_FUNC_*` do not pass either. A command does not receive other inherited variables. The host must declare each additional name as passthrough in the core executor (`env_passthrough`). No CLI flag gives passthrough today. The core reference gives the full list: [../core/exec.md](../core/exec.md).
+
+## Signal and kill limits
+
+Ctrl-C cancels the current run token. The executor then kills the child process group. A second Ctrl-C exits the process at once. A model call in flight does not obey the token. The second signal is the exit path for a model call.
+
+The executor kills descendants in the process tree. A `setsid` child keeps its parent process, so the tree kill reaches it. A double-fork daemon changes its parent process. Without a cgroup, no kill path can find it. This escape is a physical limit. Background jobs at normal script exit follow the normal shell rules. The executor does not kill such jobs.
 
 ## Delegation precedence (`<DELEGATE>` / `<SUBTASK>` win over `<RUN>`)
 
