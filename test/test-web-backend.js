@@ -440,6 +440,13 @@ test('guards: child environment removes credentials and loader injection', () =>
     NODE_OPTIONS: '--require /tmp/evil.js',
     BASH_ENV: '/tmp/evil.sh',
     LD_PRELOAD: '/tmp/evil.so',
+    // EXEC-1: the old denylist let every one of these reach the child.
+    CUSTOM_HEADERS: '{"Authorization":"Bearer leak"}',
+    AUTH: 'auth-secret',
+    PAT: 'pat-secret',
+    PASS: 'pass-secret',
+    'BASH_FUNC_foo%%': '() { echo hacked; }',
+    ARBITRARY_SETTING: 'dropped-by-allowlist',
   });
   assert.deepStrictEqual(sanitized, {
     PATH: '/usr/bin',
@@ -915,6 +922,13 @@ test('task: server resolves, claims and resets through the core store', () => {
   assert.ok(source.includes('acquire_task_run('), 'the boot holds the task live-run lock (CONC-2)');
   assert.ok(source.includes('release_task_run('), 'shutdown signals free the task lock (TASK-10)');
   assert.ok(source.includes('cancel_live_exec_tokens'), 'shutdown signals cancel in-flight executions (EXEC-2)');
+  // EXEC-2 residual: the stateless /api/delegate token registers in the same
+  // live set (direct path finally + parked task finally), so a shutdown
+  // signal cancels a parked delegation instead of orphaning its child.
+  const delegate_at = source.indexOf("app.post('/api/delegate'");
+  const delegate_section = source.slice(delegate_at, source.indexOf("app.post('/api/delegate/:decisionId/confirm'"));
+  assert.ok(delegate_section.includes('liveExecTokens.add(token)'), 'stateless delegate token joins the shutdown set');
+  assert.ok(delegate_section.includes('liveExecTokens.delete(token)'), 'stateless delegate token leaves the set on settle');
   assert.ok(source.includes('init_task_context('), 'a new id still seeds its anchor');
   for (const banned of [
     'function list_task_ids',

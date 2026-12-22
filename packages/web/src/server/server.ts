@@ -1347,6 +1347,11 @@ app.post('/api/delegate', async (req, res) => {
   // immediately. The model call itself carries no abort signal, same as
   // a chain cancel landing mid-flight.
   const token = create_cancellation_token();
+  // EXEC-2 residual: register the stateless delegate token too, so a server
+  // shutdown signal cancels a parked delegation (or its in-flight child)
+  // instead of leaving a detached process group behind. Deregistered in the
+  // `finally` of the direct path and of the parked background task below.
+  liveExecTokens.add(token);
   res.on('close', () => {
     if (!res.writableEnded) {
       token.cancel();
@@ -1364,6 +1369,8 @@ app.post('/api/delegate', async (req, res) => {
       }
     } catch (_error) {
       return res.status(500).json({ error: 'delegation failed' });
+    } finally {
+      liveExecTokens.delete(token);
     }
   } else {
     // v2 nested build without -y: park on awaiting, resume via confirm.
@@ -1453,6 +1460,7 @@ app.post('/api/delegate', async (req, res) => {
       } catch (error: unknown) {
         task.error = error instanceof Error ? error.message : String(error);
       } finally {
+        liveExecTokens.delete(token);
         task.done = true;
         delegate_task_notify(task);
       }
