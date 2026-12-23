@@ -170,6 +170,18 @@ describe('sanitize_exec_env', () => {
     assert.strictEqual(redact('please changeme now'), 'please changeme now');
   });
 
+  it('masks the minimal unique prefix inside a key family (EXEC-5)', () => {
+    const redact = core.create_secret_redactor([
+      'sk-proj-AAAAAAAAAAAAAAAAAAAA',
+      'sk-proj-ZZZZZZZZZZZZZZZZZZZZ',
+    ]);
+    // Siblings diverge at char 9: the shared 8-char format head alone passes,
+    // each 9-char unique head masks.
+    assert.strictEqual(redact('key sk-proj-A rest'), 'key [redacted] rest');
+    assert.strictEqual(redact('key sk-proj-Z rest'), 'key [redacted] rest');
+    assert.strictEqual(redact('key sk-proj- rest'), 'key sk-proj- rest');
+  });
+
   it('bounds build and scan time with 24.5k candidates (LIM-2)', () => {
     const secrets = [];
     for (let i = 0; i < 24500; i++) {

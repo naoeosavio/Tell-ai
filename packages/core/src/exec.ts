@@ -186,6 +186,8 @@ const EXEC_SQUASH_MIN_SECRET_LENGTH = 10;
 const EXEC_PREFIX_MIN_SECRET_LENGTH = 16;
 /** Leading chars masked on their own for distinctive long secrets. */
 const EXEC_PREFIX_MASK_LENGTH = 8;
+/** Longest prefix masked on its own (the minimal-unique-prefix cap). */
+const EXEC_PREFIX_MASK_MAX_LENGTH = 16;
 
 /**
  * Removes every non-alphanumeric character from a value.
@@ -246,6 +248,25 @@ function char_class_count(value: string): number {
  * @param parity - 0 for even indexes, 1 for odd indexes.
  * @returns The characters at that parity, in order.
  */
+/**
+ * Counts the leading characters two values share.
+ *
+ * In sorted order only the neighbours bound how long a prefix must be to
+ * identify one secret (longest common neighbour prefix + 1).
+ *
+ * @param first - First value to compare.
+ * @param second - Second value to compare.
+ * @returns The shared leading character count.
+ */
+function common_prefix_length(first: string, second: string): number {
+  const limit = Math.min(first.length, second.length);
+  let at = 0;
+  while (at < limit && first.charAt(at) === second.charAt(at)) {
+    at += 1;
+  }
+  return at;
+}
+
 function chars_at_parity(value: string, parity: 0 | 1): string {
   let out = '';
   for (let at = parity; at < value.length; at += 2) {
@@ -578,9 +599,9 @@ function apply_redaction_matches(text: string, matches: ReadonlyArray<readonly [
  * `EXEC_REDACTED_MARKER`. Values shorter than `EXEC_MIN_SECRET_LENGTH` are
  * ignored: masking them would replace almost every character and destroy the
  * output. A value of `EXEC_ENCODED_MIN_SECRET_LENGTH` or more also masks its
- * base64 and hexadecimal forms. A long secret with a distinctive prefix
- * (two or more character classes in its first 8 chars) also masks that
- * prefix alone, for truncated displays. If the text holds a squashed copy
+ * base64 and hexadecimal forms. A long secret also masks its shortest
+ * distinctive prefix alone (8 to 16 chars, two or more character classes,
+ * identifying only that secret), for truncated displays. If the text holds a squashed copy
  * of a longer secret or of one of its encoded forms, the redactor masks the
  * whole text; `od -An -c`, line-wrapped base64 and space-separated hex emit
  * those forms. One junk character between each secret character also masks
@@ -608,29 +629,34 @@ export function create_secret_redactor(secrets: readonly string[]): Redactor {
     }
   }
   const kept = values.slice(0, EXEC_REDACT_MAX_SECRETS);
-  // Prefixes shared by several kept secrets (a key family) mask nothing on
-  // their own — the shared head appears in ordinary output. Only a prefix
-  // identifying exactly one kept secret may mask by itself.
-  const prefix_counts = new Map<string, number>();
-  for (const secret of kept) {
-    if (secret.length >= EXEC_PREFIX_MIN_SECRET_LENGTH) {
-      const prefix = secret.slice(0, EXEC_PREFIX_MASK_LENGTH);
-      prefix_counts.set(prefix, (prefix_counts.get(prefix) ?? 0) + 1);
-    } else {
-      // Short value — no prefix candidate to count.
-    }
+  // Minimal prefix length identifying exactly one kept secret: in sorted
+  // order only the neighbours bound uniqueness (longest common prefix + 1).
+  // A shared family head (`sk-proj-…`) needs one more char per sibling rank;
+  // past the cap the head stays unmasked (it appears in ordinary output).
+  const sorted_secrets = [...kept].sort();
+  const unique_prefix_len = new Map<string, number>();
+  for (let at = 0; at < sorted_secrets.length; at += 1) {
+    const secret = sorted_secrets[at] ?? '';
+    const before = at > 0 ? common_prefix_length(secret, sorted_secrets[at - 1] ?? '') : 0;
+    const after = at < sorted_secrets.length - 1 ? common_prefix_length(secret, sorted_secrets[at + 1] ?? '') : 0;
+    unique_prefix_len.set(secret, Math.max(before, after) + 1);
   }
   const mask_set = new Set<string>();
   const squashed_set = new Set<string>();
   for (const secret of kept) {
     mask_set.add(secret);
     if (secret.length >= EXEC_PREFIX_MIN_SECRET_LENGTH) {
-      const prefix = secret.slice(0, EXEC_PREFIX_MASK_LENGTH);
-      if (char_class_count(prefix) >= 2 && prefix_counts.get(prefix) === 1) {
-        // Distinctive truncated display (`sk-proj-…`): mask the leaked head.
-        mask_set.add(prefix);
+      const unique_len = unique_prefix_len.get(secret) ?? EXEC_PREFIX_MASK_LENGTH;
+      if (unique_len <= EXEC_PREFIX_MASK_MAX_LENGTH && unique_len < secret.length) {
+        const prefix = secret.slice(0, Math.max(unique_len, EXEC_PREFIX_MASK_LENGTH));
+        if (char_class_count(prefix) >= 2) {
+          // Distinctive truncated display (`sk-proj-A…`): mask the leaked head.
+          mask_set.add(prefix);
+        } else {
+          // Dictionary-like prefix — masking it shreds ordinary text.
+        }
       } else {
-        // Shared or dictionary-like prefix — masking it shreds ordinary text.
+        // No prefix up to the cap identifies only this secret.
       }
     } else {
       // Short value — no prefix mask.
