@@ -1,4 +1,4 @@
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { StringDecoder } from 'string_decoder';
@@ -182,6 +182,10 @@ export const EXEC_MIN_SECRET_LENGTH = 4;
 const EXEC_ENCODED_MIN_SECRET_LENGTH = 8;
 /** Min alphanumeric size of a squashed secret before the whole text is masked. */
 const EXEC_SQUASH_MIN_SECRET_LENGTH = 10;
+/** Min secret length whose prefix may also mask on its own (EXEC-5). */
+const EXEC_PREFIX_MIN_SECRET_LENGTH = 16;
+/** Leading chars masked on their own for distinctive long secrets. */
+const EXEC_PREFIX_MASK_LENGTH = 8;
 
 /**
  * Removes every non-alphanumeric character from a value.
@@ -194,6 +198,60 @@ const EXEC_SQUASH_MIN_SECRET_LENGTH = 10;
  */
 function squash_alphanumeric(value: string): string {
   return value.replace(/[^A-Za-z0-9]/g, '');
+}
+
+/**
+ * Counts the character classes present in a short value.
+ *
+ * A distinctive secret prefix mixes classes (letters with digits, or a
+ * symbol); a dictionary word prefix stays in one class and must not mask.
+ *
+ * @param value - Text to classify (a secret prefix).
+ * @returns How many of lower/upper/digit/other appear.
+ */
+function char_class_count(value: string): number {
+  let classes = 0;
+  if (/[a-z]/.test(value)) {
+    classes += 1;
+  } else {
+    // No lowercase letters.
+  }
+  if (/[A-Z]/.test(value)) {
+    classes += 1;
+  } else {
+    // No uppercase letters.
+  }
+  if (/[0-9]/.test(value)) {
+    classes += 1;
+  } else {
+    // No digits.
+  }
+  if (/[^A-Za-z0-9]/.test(value)) {
+    classes += 1;
+  } else {
+    // No symbols.
+  }
+  return classes;
+}
+
+/**
+ * Keeps only the characters at one index parity of a value.
+ *
+ * A secret dumped with one junk character between each of its characters
+ * (`CxAxN…`) becomes contiguous in one parity view. Callers downsample the
+ * raw text and squash each view: squashing first would collapse parity
+ * around the secret's own non-alphanumeric characters.
+ *
+ * @param value - Raw text to downsample.
+ * @param parity - 0 for even indexes, 1 for odd indexes.
+ * @returns The characters at that parity, in order.
+ */
+function chars_at_parity(value: string, parity: 0 | 1): string {
+  let out = '';
+  for (let at = parity; at < value.length; at += 2) {
+    out += value.charAt(at);
+  }
+  return out;
 }
 
 /**
@@ -312,6 +370,12 @@ export type NodeExecutorDefaults = {
    * tests point it at a fake root to exercise the plumbing.
    */
   cgroup_root?: string;
+  /**
+   * Opt out of the subreaper launcher (default on when python3+prctl is
+   * available). With it, double-fork daemons reparent to the leader shell
+   * and the tree kill reaches them even without a cgroup.
+   */
+  subreaper?: boolean;
 };
 
 /**
@@ -514,9 +578,14 @@ function apply_redaction_matches(text: string, matches: ReadonlyArray<readonly [
  * `EXEC_REDACTED_MARKER`. Values shorter than `EXEC_MIN_SECRET_LENGTH` are
  * ignored: masking them would replace almost every character and destroy the
  * output. A value of `EXEC_ENCODED_MIN_SECRET_LENGTH` or more also masks its
- * base64 and hexadecimal forms. If the text holds a squashed copy of a longer
- * secret or of one of its encoded forms, the redactor masks the whole text;
- * `od -An -c`, line-wrapped base64 and space-separated hex emit those forms.
+ * base64 and hexadecimal forms. A long secret with a distinctive prefix
+ * (two or more character classes in its first 8 chars) also masks that
+ * prefix alone, for truncated displays. If the text holds a squashed copy
+ * of a longer secret or of one of its encoded forms, the redactor masks the
+ * whole text; `od -An -c`, line-wrapped base64 and space-separated hex emit
+ * those forms. One junk character between each secret character also masks
+ * whole: parity downsampling of the squashed text makes it contiguous.
+ * Variable-gap interleaving stays a documented residual.
  * Candidate volume is capped at `EXEC_REDACT_MAX_SECRETS` /
  * `EXEC_REDACT_MAX_MASKS` in caller order, so hosts keep their priority
  * (environment and config secrets before file-scan values), and matching
@@ -539,10 +608,33 @@ export function create_secret_redactor(secrets: readonly string[]): Redactor {
     }
   }
   const kept = values.slice(0, EXEC_REDACT_MAX_SECRETS);
+  // Prefixes shared by several kept secrets (a key family) mask nothing on
+  // their own — the shared head appears in ordinary output. Only a prefix
+  // identifying exactly one kept secret may mask by itself.
+  const prefix_counts = new Map<string, number>();
+  for (const secret of kept) {
+    if (secret.length >= EXEC_PREFIX_MIN_SECRET_LENGTH) {
+      const prefix = secret.slice(0, EXEC_PREFIX_MASK_LENGTH);
+      prefix_counts.set(prefix, (prefix_counts.get(prefix) ?? 0) + 1);
+    } else {
+      // Short value — no prefix candidate to count.
+    }
+  }
   const mask_set = new Set<string>();
   const squashed_set = new Set<string>();
   for (const secret of kept) {
     mask_set.add(secret);
+    if (secret.length >= EXEC_PREFIX_MIN_SECRET_LENGTH) {
+      const prefix = secret.slice(0, EXEC_PREFIX_MASK_LENGTH);
+      if (char_class_count(prefix) >= 2 && prefix_counts.get(prefix) === 1) {
+        // Distinctive truncated display (`sk-proj-…`): mask the leaked head.
+        mask_set.add(prefix);
+      } else {
+        // Shared or dictionary-like prefix — masking it shreds ordinary text.
+      }
+    } else {
+      // Short value — no prefix mask.
+    }
     if (secret.length >= EXEC_ENCODED_MIN_SECRET_LENGTH) {
       for (const form of encoded_secret_forms(secret)) {
         mask_set.add(form);
@@ -584,7 +676,9 @@ export function create_secret_redactor(secrets: readonly string[]): Redactor {
       const flat_no_hex_prefix = flat.replace(/0x/gi, '');
       if (
         aho_matches(squashed_automaton, squashed, flat).length > 0 ||
-        (flat_no_hex_prefix !== flat && aho_matches(squashed_automaton, squashed, flat_no_hex_prefix).length > 0)
+        (flat_no_hex_prefix !== flat && aho_matches(squashed_automaton, squashed, flat_no_hex_prefix).length > 0) ||
+        aho_matches(squashed_automaton, squashed, squash_alphanumeric(chars_at_parity(redacted, 0))).length > 0 ||
+        aho_matches(squashed_automaton, squashed, squash_alphanumeric(chars_at_parity(redacted, 1))).length > 0
       ) {
         return EXEC_REDACTED_MARKER;
       } else {
@@ -954,6 +1048,54 @@ function kill_exec_cgroup(dir: string): void {
   }
 }
 
+/** Python binary probed for the subreaper launcher. */
+const SUBREAPER_PYTHON = 'python3';
+
+/**
+ * Launcher that marks the leader a child subreaper, then execs the shell.
+ *
+ * `PR_SET_CHILD_SUBREAPER` (36) survives the exec and keeps the pid, so the
+ * spawned process IS the leader shell — but orphaned descendants reparent
+ * to it instead of init, and the `/proc` tree kill reaches double-fork
+ * daemons that a cgroup-less host would otherwise lose.
+ */
+const SUBREAPER_LAUNCHER = [
+  'import ctypes, os, sys',
+  'try:',
+  '    libc = ctypes.CDLL("libc.so.6", use_errno=True)',
+  'except OSError:',
+  '    libc = ctypes.CDLL(None, use_errno=True)',
+  'libc.prctl(36, 1, 0, 0, 0)',
+  'os.execvp(sys.argv[1], sys.argv[1:])',
+].join('\n');
+
+/** Cached subreaper probe result (`undefined` = not probed yet). */
+let subreaper_probe_cache: boolean | undefined;
+
+/**
+ * Probes whether python3+prctl can mark a child subreaper (once, cached).
+ *
+ * @returns True when the launcher layer is available on this host.
+ */
+function subreaper_available(): boolean {
+  if (subreaper_probe_cache !== undefined) {
+    return subreaper_probe_cache;
+  } else {
+    try {
+      const probe = spawnSync(
+        SUBREAPER_PYTHON,
+        ['-c', 'import ctypes; ctypes.CDLL("libc.so.6", use_errno=True).prctl(36, 1, 0, 0, 0)'],
+        { timeout: 2_000, stdio: 'ignore' },
+      );
+      subreaper_probe_cache = probe.status === 0;
+    } catch {
+      // No python3 (or no prctl) — the direct spawn below is the path.
+      subreaper_probe_cache = false;
+    }
+    return subreaper_probe_cache;
+  }
+}
+
 /** Inputs for the internal shell runner (grouped to stay within param limits). */
 type ShellRunInput = {
   /** Approved script (the caller already authorized it). */
@@ -972,6 +1114,8 @@ type ShellRunInput = {
   token?: CancellationToken;
   /** Cgroup root chosen by the host (defaults to the host root). */
   cgroup_root?: string;
+  /** False opts out of the subreaper launcher layer. */
+  subreaper?: boolean;
 };
 
 /**
@@ -981,9 +1125,19 @@ type ShellRunInput = {
  * @returns The raw process result (redaction happens at the runtime boundary).
  */
 function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
-  const { script, shell, cwd, env, timeout_ms, max_output_bytes, token, cgroup_root } = input;
+  const { script, shell, cwd, env, timeout_ms, max_output_bytes, token, cgroup_root, subreaper } = input;
   return new Promise<ExecutorResult>((resolve, reject) => {
-    const child = spawn(shell, ['-c', script], { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Subreaper layer: python3 marks the leader, then execs the shell in
+    // the same pid — identical spawn contract, better kill reach.
+    const use_subreaper = subreaper !== false && subreaper_available();
+    const child = use_subreaper
+      ? spawn(SUBREAPER_PYTHON, ['-c', SUBREAPER_LAUNCHER, shell, '-c', script], {
+          cwd,
+          env,
+          detached: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+      : spawn(shell, ['-c', script], { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     // Best-effort cgroup membership: when the host allows it, a later
     // `cgroup.kill` reaches even `setsid`/double-fork escapees.
     const cgroup_dir = child.pid !== undefined ? join_exec_cgroup(child.pid, cgroup_root ?? CGROUP_ROOT) : null;
@@ -1196,6 +1350,7 @@ export function create_node_executor(defaults: NodeExecutorDefaults = {}): Comma
         max_output_bytes,
         ...(options.cancellation !== undefined ? { token: options.cancellation } : {}),
         ...(defaults.cgroup_root !== undefined ? { cgroup_root: defaults.cgroup_root } : {}),
+        ...(defaults.subreaper !== undefined ? { subreaper: defaults.subreaper } : {}),
       });
     }
   };

@@ -146,13 +146,28 @@ describe('sanitize_exec_env', () => {
   it('documents the EXEC-5 residuals it does not mask', () => {
     const secret = 'CANARY56_KEY';
     const redact = core.create_secret_redactor([secret]);
-    // Residual: only an 8-char prefix is shown. Masking prefixes would shred
-    // unrelated ids and hashes, so a bare prefix passes through (exec.md).
+    // Residual: a bare 8-char prefix of a SHORT secret passes through. The
+    // prefix mask only arms for long secrets with a distinctive prefix
+    // (next test), so dictionary-like heads cannot shred ordinary words.
     assert.strictEqual(redact('id CANARY56 end'), 'id CANARY56 end');
-    // Residual: secret characters interleaved with other alphanumeric junk
-    // are a subsequence, not a substring, of the squashed text.
+    // Uniform one-char interleaving masks whole via parity downsampling;
+    // variable gaps stay a subsequence and pass through (documented).
     const interleaved = secret.split('').join('x');
-    assert.strictEqual(redact(interleaved), interleaved);
+    assert.strictEqual(redact(interleaved), '[redacted]');
+    const variable_gap = secret.split('').join('xyz');
+    assert.strictEqual(redact(variable_gap), variable_gap);
+  });
+
+  it('masks a distinctive prefix of a long secret only (EXEC-5)', () => {
+    const redact = core.create_secret_redactor([
+      'CANARY56_KEY-phrase-xyz',
+      'sk-proj-abcdefghijklmnop',
+      'changeme-password-123456',
+    ]);
+    assert.strictEqual(redact('id CANARY56 end'), 'id [redacted] end');
+    assert.strictEqual(redact('key sk-proj- rest'), 'key [redacted] rest');
+    // Dictionary-like prefix (one character class): never masked.
+    assert.strictEqual(redact('please changeme now'), 'please changeme now');
   });
 
   it('bounds build and scan time with 24.5k candidates (LIM-2)', () => {
@@ -356,6 +371,62 @@ describe('create_node_executor limits', () => {
       // Dead on its own — nothing to clean up.
     }
     assert.ok(gone, `the setsid escapee (pid ${pid}) must die on cancel, not run to its sleep end`);
+  });
+
+  it('kills a double-fork daemon on cancel via the subreaper layer', async () => {
+    const { spawnSync } = require('node:child_process');
+    const probe = spawnSync(
+      'python3',
+      ['-c', 'import ctypes; ctypes.CDLL("libc.so.6", use_errno=True).prctl(36, 1, 0, 0, 0)'],
+      { timeout: 5_000, stdio: 'ignore' },
+    );
+    if (probe.status !== 0) {
+      // No subreaper layer on this host: the daemon escapes by design.
+      return;
+    }
+    const executor = core.create_node_executor();
+    const token = core.create_cancellation_token();
+    const marker = `core-subreaper-${process.pid}-${Date.now()}`;
+    const pid_file = `/tmp/${marker}.pid`;
+    // The subshell exits at once, orphaning the sleeper: without a subreaper
+    // leader (or a cgroup) it reparents to init and escapes the tree kill.
+    const script = `rm -f ${pid_file}; (sleep 30 & echo $! > ${pid_file}); sleep 30`;
+    const pending = executor({ script, timeout_ms: 10_000, cancellation: token });
+    let pid = 0;
+    const started = Date.now();
+    while (Date.now() - started < 5_000 && !(pid > 0)) {
+      try {
+        pid = Number(fs.readFileSync(pid_file, 'utf8').trim());
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+    assert.ok(Number.isInteger(pid) && pid > 0, 'the orphaned sleeper must report its pid before cancel');
+    token.cancel();
+    await assert.rejects(pending, /cancelled/);
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline && alive()) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    const gone = !alive();
+    if (!gone) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Already gone — nothing to clean up.
+      }
+    } else {
+      // Dead on its own — nothing to clean up.
+    }
+    assert.ok(gone, `the double-fork daemon (pid ${pid}) must die on cancel via the subreaper tree`);
   });
 
   it('cancels mid-run through the structural token', async () => {
