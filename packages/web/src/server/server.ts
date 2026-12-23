@@ -1870,8 +1870,12 @@ async function stream_tell(
     }
     write_event({ type: 'done' });
   } catch (error: any) {
-    console.error('Error streaming AI text:', model_error_message(error));
-    write_event({ type: 'error', error: model_error_message(error) || 'AI generation failed' });
+    if (stream_controller.signal.aborted) {
+      // Client went away mid-stream: nothing failed server-side to report.
+    } else {
+      console.error('Error streaming AI text:', model_error_message(error));
+      write_event({ type: 'error', error: model_error_message(error) || 'AI generation failed' });
+    }
   }
   res.end();
 }
@@ -2402,9 +2406,14 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
             chainContinuations.get(runId)?.modelController?.signal,
           );
         } catch (error: unknown) {
-          // Guarded final call (WEB-2): a provider failure fails the run with
-          // a consultable snapshot, never a raw 500 with the run left running.
-          return chainStore.failRun(runId, model_error_message(error) || 'AI generation failed');
+          if (chainContinuations.get(runId)?.modelController?.signal.aborted === true) {
+            // Cancel landed mid-call: the store already holds `cancelled`.
+            return chainStore.getRun(runId);
+          } else {
+            // Guarded final call (WEB-2): a provider failure fails the run with
+            // a consultable snapshot, never a raw 500 with the run left running.
+            return chainStore.failRun(runId, model_error_message(error) || 'AI generation failed');
+          }
         }
         // A cancel that landed during the final model call wins, like in the
         // loop body above: never append to a run that is no longer live.
@@ -2448,7 +2457,12 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
         chainContinuations.get(runId)?.modelController?.signal,
       );
     } catch (error: unknown) {
-      return chainStore.failRun(runId, model_error_message(error) || 'AI generation failed');
+      if (chainContinuations.get(runId)?.modelController?.signal.aborted === true) {
+        // Cancel landed mid-call: the store already holds `cancelled`.
+        return chainStore.getRun(runId);
+      } else {
+        return chainStore.failRun(runId, model_error_message(error) || 'AI generation failed');
+      }
     }
     // A cancel that landed during the model call wins: never append to a
     // run that is no longer live.

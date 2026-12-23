@@ -928,6 +928,8 @@ test('task: server resolves, claims and resets through the core store', () => {
   assert.ok(source.includes('stream_controller.abort()'), 'stream abort fires on client disconnect');
   assert.ok(source.includes('modelController?.abort()'), 'chain cancel aborts the in-flight model call');
   assert.ok(source.includes('modelController?.signal'), 'chain turns pass the run signal to generateOnce');
+  assert.ok(source.includes('modelController?.signal.aborted === true'), 'chain catches return the cancelled snapshot explicitly');
+  assert.ok(source.includes('stream_controller.signal.aborted'), 'stream catch stays silent on client disconnect');
   // EXEC-2 residual: the stateless /api/delegate token registers in the same
   // live set (direct path finally + parked task finally), so a shutdown
   // signal cancels a parked delegation instead of orphaning its child.
