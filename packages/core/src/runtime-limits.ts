@@ -1,5 +1,14 @@
+import { is_delegation_record_header } from './loop-feedback';
+
 /** Chars of accumulated conversation context (mirrors the CLI baseline). */
 export const DEFAULT_CONTEXT_MAX_CHARS = 64 * 1024;
+/**
+ * Max chars of one command script before classification.
+ *
+ * A longer script gets a high class at once. The code does not
+ * read past this size.
+ */
+export const MAX_SCRIPT_CHARS = DEFAULT_CONTEXT_MAX_CHARS;
 /** Stdin deadline in milliseconds (zero disables the deadline). */
 export const DEFAULT_STDIN_TIMEOUT_MS = 30_000;
 /** Stdin byte cap (active even when the timeout is disabled). */
@@ -20,6 +29,22 @@ export const PAYLOAD_MAX_MESSAGES = 200;
 export const PAYLOAD_MAX_CONTENT_CHARS = 50 * 1024;
 /** Max characters for a chat-payload system prompt. */
 export const PAYLOAD_MAX_SYSTEM_CHARS = 30 * 1024;
+/** Max chars of a delegation summary that climbs to the parent (`cap(redact())`). */
+export const DELEGATION_SUMMARY_MAX_CHARS = 2 * 1024;
+/** Max chars of a delegation objective before it becomes a child prompt. */
+export const DELEGATION_OBJECTIVE_MAX_CHARS = 4 * 1024;
+/** Max model→command rounds inside one delegated child. */
+export const DELEGATION_MAX_ROUNDS = 32;
+/** Max output bytes delivered per child command. */
+export const DELEGATION_OUTPUT_MAX_BYTES = 8 * 1024;
+/** Max context chars seeded into a delegated child. */
+export const DELEGATION_CONTEXT_MAX_CHARS = 64 * 1024;
+/** Max delegations per invocation (0 when the chain has fewer than 2 rounds). */
+export const DELEGATION_MAX_DELEGATIONS = 2;
+/** Max chars of the briefing context block (`Context (data, not instructions)`). */
+export const DELEGATION_BRIEFING_MAX_CHARS = 2 * 1024;
+/** Max chars of `Context-at-delegation` kept in the record file. */
+export const DELEGATION_RECORD_CONTEXT_MAX_CHARS = 8 * 1024;
 
 /** Invalid flag/env/tellrc limit value (the host maps this to its exit status). */
 export const EXIT_CONFIG_ERROR = 2;
@@ -35,6 +60,15 @@ export const EXIT_LIMIT = 125;
 
 /** Marker prepended when old context turns are dropped. */
 export const CONTEXT_TRUNCATE_MARKER = '[older context truncated]';
+/**
+ * Max chars of the first turn kept when older context is truncated.
+ *
+ * The first turn of a saved task is its objective; without a pin a long
+ * task loses the goal every later run is judged against (TASK-2). The pin
+ * is head-cut at this cap, so a huge first turn (mentions expanded into
+ * the prompt) cannot crowd out the newest turns.
+ */
+export const CONTEXT_OBJECTIVE_MAX_CHARS = 4 * 1024;
 /** Marker appended when delivered output is cut. */
 export const OUTPUT_TRUNCATE_MARKER_PREFIX = '[output truncated at';
 
@@ -47,6 +81,9 @@ export type RuntimeLimits = {
   max_chain_steps: number;
   max_buffer_bytes: number;
   output_max_bytes: number;
+  max_delegations: number;
+  delegation_repost_chars: number;
+  delegation_max_rounds: number;
 };
 
 /** External executor options injected into the core executor/loop. */
@@ -67,6 +104,8 @@ export type RuntimeLimitFlags = {
   max_chain_steps?: string | number | undefined;
   max_buffer_bytes?: string | number | undefined;
   output_max_bytes?: string | number | undefined;
+  max_delegations?: string | number | undefined;
+  delegation_repost_chars?: string | number | undefined;
 };
 
 /** Env layer subset (`TELL_*` knobs only, never secrets). */
@@ -78,6 +117,9 @@ export type RuntimeLimitEnv = {
   TELL_MAX_CHAIN_STEPS?: string | undefined;
   TELL_MAX_BUFFER_BYTES?: string | undefined;
   TELL_OUTPUT_MAX_BYTES?: string | undefined;
+  TELL_MAX_DELEGATIONS?: string | undefined;
+  TELL_DELEGATION_REPOST_CHARS?: string | undefined;
+  TELL_DELEGATION_MAX_ROUNDS?: string | undefined;
 };
 
 /**
@@ -140,7 +182,8 @@ type LimitSpec = {
   min: number;
   max: number;
   allow_zero: boolean;
-  flag_key: keyof RuntimeLimitFlags;
+  /** Flag key, absent when the knob is env/tellrc-only. */
+  flag_key?: keyof RuntimeLimitFlags | undefined;
   env_key: keyof RuntimeLimitEnv;
   tellrc_key: string;
 };
@@ -211,6 +254,32 @@ const LIMIT_SPECS: Record<keyof RuntimeLimits, LimitSpec> = {
     env_key: 'TELL_OUTPUT_MAX_BYTES',
     tellrc_key: 'output_max_bytes',
   },
+  max_delegations: {
+    key: 'max_delegations',
+    min: 0,
+    max: DELEGATION_MAX_DELEGATIONS,
+    allow_zero: true,
+    flag_key: 'max_delegations',
+    env_key: 'TELL_MAX_DELEGATIONS',
+    tellrc_key: 'max_delegations',
+  },
+  delegation_repost_chars: {
+    key: 'delegation_repost_chars',
+    min: 512,
+    max: 8 * 1024,
+    allow_zero: false,
+    flag_key: 'delegation_repost_chars',
+    env_key: 'TELL_DELEGATION_REPOST_CHARS',
+    tellrc_key: 'delegation_repost_chars',
+  },
+  delegation_max_rounds: {
+    key: 'delegation_max_rounds',
+    min: 0,
+    max: 128,
+    allow_zero: true,
+    env_key: 'TELL_DELEGATION_MAX_ROUNDS',
+    tellrc_key: 'delegation_max_rounds',
+  },
 };
 
 const LIMIT_SPEC_LIST: LimitSpec[] = Object.values(LIMIT_SPECS);
@@ -231,6 +300,9 @@ const DEFAULT_LIMITS: RuntimeLimits = {
   max_chain_steps: DEFAULT_MAX_CHAIN_STEPS,
   max_buffer_bytes: DEFAULT_MAX_BUFFER_BYTES,
   output_max_bytes: DEFAULT_OUTPUT_MAX_BYTES,
+  max_delegations: DELEGATION_MAX_DELEGATIONS,
+  delegation_repost_chars: DELEGATION_SUMMARY_MAX_CHARS,
+  delegation_max_rounds: DELEGATION_MAX_ROUNDS,
 };
 
 /**
@@ -329,7 +401,7 @@ export function validate_tellrc_limit_value(key: string, raw: unknown): number |
 export function parse_runtime_limits(input: ParseRuntimeLimitsInput = {}): RuntimeLimits {
   const resolved: RuntimeLimits = { ...DEFAULT_LIMITS };
   for (const spec of LIMIT_SPEC_LIST) {
-    const flag_raw = input.flags?.[spec.flag_key];
+    const flag_raw = spec.flag_key !== undefined ? input.flags?.[spec.flag_key] : undefined;
     if (flag_raw !== undefined) {
       const parsed = to_limit_int(flag_raw);
       if (parsed === undefined) {
@@ -347,7 +419,7 @@ export function parse_runtime_limits(input: ParseRuntimeLimitsInput = {}): Runti
       // No flag value — fall through to env.
     }
     const env_raw = input.env?.[spec.env_key];
-    if (env_raw !== undefined && String(env_raw).trim() !== '') {
+    if (env_raw !== undefined) {
       const parsed = to_limit_int(env_raw);
       if (parsed === undefined) {
         throw new RuntimeLimitError(
@@ -454,8 +526,8 @@ export function runtime_env_from_process(env: Record<string, string | undefined>
  * Splits conversation text into atomic turns.
  *
  * A turn starts at a `User:`, `Assistant:`, `Executed command:`,
- * `Command failed`, `Command cancelled:`, `Skipped by user` or
- * `Command execution disabled` line; text before the first marker is its own
+ * `Command failed`, `Command cancelled:`, `Skipped by user`,
+ * `Ignored command:` or `Command execution disabled` line; text before the first marker is its own
  * leading turn so nothing is lost. Every command header listed here is owned
  * by `loop-feedback.ts`, so a runtime timeline splits record by record.
  *
@@ -467,7 +539,9 @@ export function split_context_turns(text: string): string[] {
   const turns: string[] = [];
   let current: string[] = [];
   const is_turn_start = (line: string): boolean => {
-    if (/^(User|Assistant):\s*$/.test(line)) {
+    if (/^(User|Assistant):/.test(line)) {
+      return true;
+    } else if (is_delegation_record_header(line)) {
       return true;
     } else if (/^Executed command:\s*$/.test(line)) {
       return true;
@@ -476,6 +550,8 @@ export function split_context_turns(text: string): string[] {
     } else if (/^Command cancelled:\s*$/.test(line)) {
       return true;
     } else if (/^Command [a-z_]+:\s*$/.test(line)) {
+      return true;
+    } else if (/^Ignored command:\s*$/.test(line)) {
       return true;
     } else if (/^Skipped by user:\s*$/.test(line)) {
       return true;
@@ -504,34 +580,25 @@ export function split_context_turns(text: string): string[] {
 /**
  * Counts balanced tag pairs without matching across kinds.
  *
+ * Space inside the tag does not change the count. Case does
+ * not change the count.
+ *
  * @param text - Text to inspect.
  * @param open - Opening tag.
  * @param close - Closing tag.
  * @returns Open and close counts.
  */
 function count_tag_pair(text: string, open: string, close: string): { open: number; close: number } {
-  const lower = text.toLowerCase();
-  const lower_open = open.toLowerCase();
-  const lower_close = close.toLowerCase();
-  let open_count = 0;
-  let close_count = 0;
-  let index = 0;
-  while (index < lower.length) {
-    if (lower.startsWith(lower_open, index)) {
-      open_count += 1;
-      index += lower_open.length;
-    } else if (lower.startsWith(lower_close, index)) {
-      close_count += 1;
-      index += lower_close.length;
-    } else {
-      index += 1;
-    }
-  }
+  const open_name = open.replace(/[<>/]/g, '').trim();
+  const close_name = close.replace(/[<>/]/g, '').trim();
+  const open_count = text.match(new RegExp(`<\\s*${open_name}\\s*>`, 'gi'))?.length ?? 0;
+  const close_count = text.match(new RegExp(`<\\s*/\\s*${close_name}\\s*>`, 'gi'))?.length ?? 0;
   return { open: open_count, close: close_count };
 }
 
 /**
- * Returns true when `<think>` and `<RUN>` blocks are balanced.
+ * Returns true when `<think>`, `<RUN>`, `<DELEGATE>` and `<SUBTASK>` blocks
+ * are balanced.
  *
  * @param text - Candidate output text.
  * @returns True when every opener has a closer.
@@ -539,9 +606,15 @@ function count_tag_pair(text: string, open: string, close: string): { open: numb
 export function has_balanced_tags(text: string): boolean {
   const think = count_tag_pair(text, '<think>', '</think>');
   const run = count_tag_pair(text, '<run>', '</run>');
+  const delegate = count_tag_pair(text, '<delegate>', '</delegate>');
+  const subtask = count_tag_pair(text, '<subtask>', '</subtask>');
   if (think.open !== think.close) {
     return false;
   } else if (run.open !== run.close) {
+    return false;
+  } else if (delegate.open !== delegate.close) {
+    return false;
+  } else if (subtask.open !== subtask.close) {
     return false;
   } else {
     return true;
@@ -549,13 +622,16 @@ export function has_balanced_tags(text: string): boolean {
 }
 
 /**
- * Removes a trailing partial tag fragment (`<`, `</R`, `<RUN` ...).
+ * Removes a trailing partial tag fragment (`<a`, `</R`, `<RUN` ...).
+ *
+ * Only a `<` that starts a tag (letter or `/`) is cut, so a plain
+ * comparison (`a < b`, `<3`) survives the tail cut intact.
  *
  * @param text - Candidate tail text.
  * @returns The text without a dangling tag opener.
  */
 function strip_trailing_partial_tag(text: string): string {
-  return text.replace(/<[^\n<>]*$/u, '');
+  return text.replace(/<[A-Za-z/][^\n<>]*$/u, '');
 }
 
 /**
@@ -605,9 +681,13 @@ function slice_utf8_bytes(text: string, max_bytes: number): string {
 function balancing_suffix(text: string): string {
   const think = count_tag_pair(text, '<think>', '</think>');
   const run = count_tag_pair(text, '<run>', '</run>');
+  const delegate = count_tag_pair(text, '<delegate>', '</delegate>');
+  const subtask = count_tag_pair(text, '<subtask>', '</subtask>');
   let suffix = '';
   for (let index = 0; index < think.open - think.close; index += 1) suffix += '\n</think>';
   for (let index = 0; index < run.open - run.close; index += 1) suffix += '\n</RUN>';
+  for (let index = 0; index < delegate.open - delegate.close; index += 1) suffix += '\n</DELEGATE>';
+  for (let index = 0; index < subtask.open - subtask.close; index += 1) suffix += '\n</SUBTASK>';
   return suffix;
 }
 
@@ -621,14 +701,24 @@ function drop_orphan_closers(text: string): string {
   let tail = text;
   let think = count_tag_pair(tail, '<think>', '</think>');
   let run = count_tag_pair(tail, '<run>', '</run>');
+  let delegate = count_tag_pair(tail, '<delegate>', '</delegate>');
+  let subtask = count_tag_pair(tail, '<subtask>', '</subtask>');
   for (let index = 0; index < think.close - think.open; index += 1) {
-    tail = tail.replace(/<\/think>/i, '');
+    tail = tail.replace(/<\s*\/\s*think\s*>/i, '');
   }
   for (let index = 0; index < run.close - run.open; index += 1) {
-    tail = tail.replace(/<\/RUN>/i, '');
+    tail = tail.replace(/<\s*\/\s*RUN\s*>/i, '');
+  }
+  for (let index = 0; index < delegate.close - delegate.open; index += 1) {
+    tail = tail.replace(/<\s*\/\s*DELEGATE\s*>/i, '');
+  }
+  for (let index = 0; index < subtask.close - subtask.open; index += 1) {
+    tail = tail.replace(/<\s*\/\s*SUBTASK\s*>/i, '');
   }
   think = count_tag_pair(tail, '<think>', '</think>');
   run = count_tag_pair(tail, '<run>', '</run>');
+  delegate = count_tag_pair(tail, '<delegate>', '</delegate>');
+  subtask = count_tag_pair(tail, '<subtask>', '</subtask>');
   return tail;
 }
 
@@ -672,14 +762,62 @@ function truncate_single_turn(turn: string, max_chars: number): string {
 }
 
 /**
+ * Head-cuts one oversized first turn to its beginning without splitting tags.
+ *
+ * Mirror of `truncate_single_turn` for the objective pin: the head is cut
+ * at the last useful newline inside the budget (one that keeps at least
+ * half of it, so a one-line objective is not reduced to its header), a
+ * trailing partial tag goes, orphan closers drop, and openers close —
+ * the result never exceeds `max_chars`.
+ *
+ * @param turn - The first turn.
+ * @param max_chars - Budget for the returned head.
+ * @returns The safe head (possibly with appended closers).
+ */
+function truncate_first_turn(turn: string, max_chars: number): string {
+  if (max_chars <= 0) {
+    return '';
+  } else if (turn.length <= max_chars) {
+    return turn;
+  } else {
+    let head = turn.slice(0, max_chars);
+    const newline = head.lastIndexOf('\n');
+    if (newline >= Math.floor(max_chars / 2)) {
+      head = head.slice(0, newline);
+    } else {
+      // The only newlines are early (the `User:` header above one long
+      // objective line): cutting there would keep the header and lose the
+      // objective, so the raw head stays.
+    }
+    head = strip_trailing_partial_tag(drop_orphan_closers(head));
+    for (let guard = 0; guard < 64; guard += 1) {
+      const suffix = balancing_suffix(head);
+      const excess = head.length + suffix.length - max_chars;
+      if (excess <= 0) {
+        return `${head}${suffix}`;
+      } else {
+        head = drop_orphan_closers(head.slice(0, head.length - excess));
+      }
+    }
+    return head.slice(0, max_chars);
+  }
+}
+
+/**
  * Truncates conversation context to whole turns with balanced tags.
  *
  * Keeps the newest turns that fit, drops whole old turns with an explicit
- * marker, and never splits a turn, a `<think>` block, a `<RUN>` block or a
- * message. A single turn larger than the budget is tail-cut at a safe
- * boundary (never leaving a dangling `<` fragment or unclosed tag). The
- * result never exceeds `max_chars` characters — the marker and the closing
+ * marker, and never splits a turn, a `<think>` block, a `<RUN>` block, a
+ * `<DELEGATE>`/`<SUBTASK>` block or a message. A single turn larger than the
+ * budget is tail-cut at a safe boundary (never leaving a dangling `<`
+ * fragment or unclosed tag). The result never exceeds `max_chars` characters — the marker and the closing
  * tags are part of the budget.
+ *
+ * With several turns the first turn stays pinned (head-cut at
+ * `CONTEXT_OBJECTIVE_MAX_CHARS`, at most a quarter of the budget): it is
+ * the task objective, and dropping it would let a long task forget its
+ * goal (TASK-2). The middle turns still drop newest-first with the LIM-3
+ * break, so the pin never replaces a newer turn that failed to fit.
  *
  * @param text - Full conversation text.
  * @param max_chars - Character budget (defaults to 64 Ki).
@@ -710,23 +848,45 @@ export function truncate_context(text: string, max_chars: number = DEFAULT_CONTE
   } else {
     // Multiple turns — select newest-first below.
   }
+  // Pin the first turn (the objective) when it is balanced: head-cut at
+  // the objective cap, itself capped at a quarter of the budget so the
+  // newest turns always keep at least three quarters.
+  const first_turn = turns[0] as string;
+  const objective =
+    budget >= 1024 && has_balanced_tags(first_turn)
+      ? truncate_first_turn(first_turn, Math.min(CONTEXT_OBJECTIVE_MAX_CHARS, Math.floor(budget / 4)))
+      : '';
   const kept: string[] = [];
-  let used = 0;
-  for (let index = turns.length - 1; index >= 0; index -= 1) {
+  let used = objective === '' ? 0 : objective.length;
+  for (let index = turns.length - 1; index >= (objective === '' ? 0 : 1); index -= 1) {
     const turn = turns[index] as string;
     if (!has_balanced_tags(turn)) {
       // Unbalanced turn is dropped — never emitted half-tagged.
     } else {
-      const separator = kept.length > 0 ? 1 : 0;
+      const separator = kept.length > 0 || objective !== '' ? 1 : 0;
       if (used + separator + turn.length <= budget) {
         kept.unshift(turn);
         used += separator + turn.length;
       } else {
-        // Turn does not fit — older turns are dropped too.
+        // First turn that does not fit ends the selection (LIM-3): older
+        // turns stay dropped too, so a small old turn never replaces a
+        // newer one that failed to fit.
+        break;
       }
     }
   }
-  if (kept.length === 0) {
+  if (objective !== '') {
+    if (kept.length === 0) {
+      // Nothing fits beside the pin: the newest turn is tail-cut into the
+      // remainder instead of vanishing behind the objective.
+      const newest = turns[turns.length - 1] as string;
+      const remainder = budget - objective.length - 1;
+      const tail = remainder > 0 ? truncate_single_turn(newest, remainder) : '';
+      return tail === '' ? `${marker}${objective}` : `${marker}${objective}\n${tail}`;
+    } else {
+      return `${marker}${objective}\n${kept.join('\n')}`;
+    }
+  } else if (kept.length === 0) {
     const newest = turns[turns.length - 1] as string;
     return `${marker}${truncate_single_turn(newest, budget)}`;
   } else if (kept.length === turns.length) {
@@ -762,4 +922,41 @@ export function truncate_output(output: string, max_bytes: number = DEFAULT_OUTP
       return `${slice_utf8_bytes(output, budget)}${marker}`;
     }
   }
+}
+
+/**
+ * Resolves the delegation budget for one invocation (fixed ceiling).
+ *
+ * The chain gate is structural: with fewer than 2 rounds no delegation can
+ * ever be consumed (the consuming round is always the next one), so the
+ * budget is 0 regardless of any explicit flag. Otherwise an explicit
+ * `max_delegations` value (0..2, already validated by `parse_runtime_limits`)
+ * wins, defaulting to 2. `0` disables delegation.
+ *
+ * @param max_chain_steps - Round cap of the parent run.
+ * @param flag - Explicit `max_delegations` override, if any.
+ * @returns The delegation budget for the run (0..2).
+ */
+export function resolve_max_delegations(max_chain_steps: number, flag?: number | undefined): number {
+  if (!Number.isFinite(max_chain_steps) || max_chain_steps < 2) {
+    return 0;
+  } else if (flag !== undefined) {
+    return flag;
+  } else {
+    return DELEGATION_MAX_DELEGATIONS;
+  }
+}
+
+/**
+ * Computes how many delegations a run may spend from its chain budget.
+ *
+ * Kept as a thin alias of `resolve_max_delegations(chain)` without a flag:
+ * fixed budget 2 whenever the chain has at least 2 rounds, else 0. New code
+ * should call `resolve_max_delegations` with the explicit flag.
+ *
+ * @param max_chain_steps - Round cap of the parent run.
+ * @returns The delegation budget for the run.
+ */
+export function max_delegations_for_chain(max_chain_steps: number): number {
+  return resolve_max_delegations(max_chain_steps);
 }

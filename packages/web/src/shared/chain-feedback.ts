@@ -13,7 +13,7 @@ export function defaultFeedbackOpen(_content: string): boolean {
   return false;
 }
 
-export type FeedbackKind = 'executed' | 'skipped';
+export type FeedbackKind = 'executed' | 'skipped' | 'ignored';
 
 export interface ParsedFeedback {
   kind: FeedbackKind;
@@ -55,7 +55,7 @@ export function parseFeedback(content: string): ParsedFeedback | null {
   const parsed = parse_command_feedback(content);
   if (parsed === null) return null;
   return {
-    kind: parsed.kind === 'skipped' ? 'skipped' : 'executed',
+    kind: parsed.kind === 'ignored' ? 'ignored' : parsed.kind === 'skipped' ? 'skipped' : 'executed',
     command: parsed.script,
     output: parsed.output,
   };

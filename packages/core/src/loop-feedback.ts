@@ -7,6 +7,9 @@
  * entry, so the Web fallback loop can never drift from the server wording.
  */
 
+import { strip_markdown_code_blocks } from '@tell-ai/sdk/pure';
+import { find_blocks } from './delegation-tags';
+
 /** Follow-up instruction for rounds that may still request a command. */
 export const COMMAND_FEEDBACK_INSTRUCTION =
   'Request another command with <RUN> tags if needed; otherwise answer without <RUN> tags.';
@@ -15,8 +18,26 @@ export const COMMAND_FEEDBACK_INSTRUCTION =
 export const COMMAND_FEEDBACK_FAILED_PREAMBLE =
   'The command above FAILED. Analyze the error output and try a corrected approach.';
 
+/** Preamble of the denied-command feedback (child retry protocol). */
+export const COMMAND_DENIED_PREAMBLE =
+  'The policy denied the command above. Approval prompts are disabled in this run, so the command was rejected automatically. Do not retry it. Do not work around it.';
+
+/** Hint appended to an escalatable denial (high only, never forbidden). */
+export const ESCALATION_HINT =
+  'You may request approval once with <ESCALATE>justification</ESCALATE> and the same <RUN> block.';
+
+/** Header of the escalation decision event (one per escalated command). */
+export const ESCALATION_HEADER = 'Escalation requested:';
+
+/** Preamble of the skipped-command feedback (child retry protocol). */
+export const COMMAND_SKIPPED_PREAMBLE =
+  'The user declined the command above. Stop this action and explain. Do not reach the same effect through a different command.';
+
+/** Rule reminder appended to the denied-command feedback. */
+export const COMMAND_DENIED_INSTRUCTION = 'Stop and report it in your final answer.';
+
 /** Kind of command outcome a feedback text describes. */
-export type CommandFeedbackKind = 'executed' | 'failed' | 'skipped' | 'cancelled';
+export type CommandFeedbackKind = 'executed' | 'failed' | 'skipped' | 'cancelled' | 'ignored';
 
 /** Parsed pieces of a command-feedback text. */
 export type ParsedCommandFeedback = {
@@ -40,8 +61,34 @@ export type CommandFeedbackOptions = {
 export const EXECUTED_HEADER = 'Executed command:';
 /** Header of the cancelled-command record. */
 export const CANCELLED_HEADER = 'Command cancelled:';
+/** Header of the research delegation record. */
+export const RESEARCH_HEADER = 'Research result:';
+/** Header of the build delegation record. */
+export const SUBTASK_HEADER = 'Task result:';
+
+/**
+ * Tests whether a line (or record text) starts a delegation record.
+ *
+ * Records carry either the legacy header (`Research result:`) or the
+ * status form (`Research result (DONE):`); both are record starts.
+ * Prose that merely begins with the same words does not match.
+ *
+ * @param line - Line or record text to test.
+ * @returns True when the text starts a delegation record.
+ */
+export function is_delegation_record_header(line: string): boolean {
+  if (/^Research result(?::| \()/.test(line)) {
+    return true;
+  } else if (/^Task result(?::| \()/.test(line)) {
+    return true;
+  } else {
+    return false;
+  }
+}
 /** Header of the skipped-command record. */
 export const SKIPPED_HEADER = 'Skipped by user:';
+/** Header of the ignored-command record (host dropped it, user never saw a prompt). */
+export const IGNORED_HEADER = 'Ignored command:';
 /** Separator between the script and the output inside a record. */
 export const OUTPUT_SEPARATOR = '\nOutput:\n';
 /** Matches the failed-command header with its optional exit code. */
@@ -112,6 +159,20 @@ export function format_command_skipped(script: string): string {
 }
 
 /**
+ * Formats the record of one command the host ignored without asking.
+ *
+ * Extra `<RUN>` blocks past the first (and scripts displaced by a
+ * delegation) never reached a prompt, so the record must not claim the
+ * user skipped them.
+ *
+ * @param script - Script that was ignored.
+ * @returns The ignored record text.
+ */
+export function format_ignored_command(script: string): string {
+  return `${IGNORED_HEADER}\n${script}`;
+}
+
+/**
  * Formats the record of one command cancelled before it produced output.
  *
  * @param script - Script whose execution was cancelled.
@@ -122,18 +183,148 @@ export function format_cancelled_command(script: string): string {
 }
 
 /**
+ * Formats the record of one research delegation.
+ *
+ * The summary is host-assembled (never model-assembled stats beyond one line);
+ * callers must pass an already redacted and capped summary. The status is
+ * host-assigned (never model text): when present the header carries it as
+ * `Research result (STATUS):`, otherwise the legacy `Research result:`.
+ *
+ * @param summary - Redacted, capped research summary.
+ * @param stats - Optional single stats line (e.g. `3 commands, exit 0`).
+ * @param status - Optional host status (`DONE` / `IN PROGRESS` / `BLOCKED`).
+ * @returns The research record text.
+ */
+export function format_research_result(summary: string, stats?: string, status?: string): string {
+  const header = status === undefined || status.trim() === '' ? RESEARCH_HEADER : `Research result (${status.trim()}):`;
+  if (stats === undefined || stats.trim() === '') {
+    return `${header}\n${summary}`;
+  } else {
+    return `${header}\n${summary}\n(${stats.trim()})`;
+  }
+}
+
+/**
+ * Formats the record of one build delegation.
+ *
+ * @param summary - Redacted, capped task summary.
+ * @param stats - Optional single stats line.
+ * @param status - Optional host status (`DONE` / `IN PROGRESS` / `BLOCKED`).
+ * @returns The task record text.
+ */
+export function format_subtask_result(summary: string, stats?: string, status?: string): string {
+  const header = status === undefined || status.trim() === '' ? SUBTASK_HEADER : `Task result (${status.trim()}):`;
+  if (stats === undefined || stats.trim() === '') {
+    return `${header}\n${summary}`;
+  } else {
+    return `${header}\n${summary}\n(${stats.trim()})`;
+  }
+}
+
+/**
  * Formats a non-execution status marker for one requested script.
  *
  * Approval/denial/no-executor states carry a `Command <status>:` header with no
- * output — the same wording vocabulary the hosts render. Keeping it here means
- * one module owns every header a timeline can contain.
+ * output — the same wording vocabulary the hosts render. A denial adds a
+ * `Reason:` line when the classifier named the matched rule. Keeping it here
+ * means one module owns every header a timeline can contain.
  *
  * @param status - Command status (`denied`, `awaiting_approval`, `requested`, `skipped`).
  * @param script - Script that was not executed.
+ * @param reason - Optional denial reason (stable rule id).
  * @returns The status marker text.
  */
-export function format_command_status(status: string, script: string): string {
-  return `Command ${status}:\n${script}`;
+export function format_command_status(status: string, script: string, reason?: string): string {
+  const record = `Command ${status}:\n${script}`;
+  return reason === undefined || reason.trim() === '' ? record : `${record}\nReason: ${reason.trim()}`;
+}
+
+/**
+ * Formats the follow-up prompt for one denied command round.
+ *
+ * The child reads the denial and the rule reminder. The round is retried
+ * inside a delegated child only; every other host stops on the denial.
+ * An escalatable denial (high only) carries the one-shot request hint.
+ *
+ * @param script - Script the policy denied.
+ * @param reason - Optional denial reason (stable rule id).
+ * @param escalatable - True appends the escalation hint (high only).
+ * @returns The feedback text.
+ */
+export function format_denied_feedback(script: string, reason?: string, escalatable?: boolean): string {
+  const base = `${format_command_status('denied', script, reason)}\n\n${COMMAND_DENIED_PREAMBLE}\n${COMMAND_DENIED_INSTRUCTION}`;
+  if (escalatable === true) {
+    return `${base}\n${ESCALATION_HINT}`;
+  } else {
+    return base;
+  }
+}
+
+/**
+ * Formats one escalation decision event for the timeline.
+ *
+ * One event per escalated command (audit pair with the later command
+ * status). The host records it before it asks the human.
+ *
+ * @param script - Script the model escalates.
+ * @param justification - Model justification (trimmed, non-empty).
+ * @returns The escalation record text.
+ */
+export function format_escalation_request(script: string, justification: string): string {
+  return `${ESCALATION_HEADER}\n${script}\nJustification:\n${justification.trim()}`;
+}
+
+/**
+ * Extracts one escalation justification from a model answer.
+ *
+ * Reuses the delegation tag scanner (`find_blocks`): tolerant spaces,
+ * case-insensitive, fenced blocks ignored like `<RUN>`. At most one tag
+ * counts (the first non-empty body). An unterminated tag yields null.
+ *
+ * @param text - Model answer.
+ * @returns The trimmed justification, or null when absent.
+ */
+export function extract_escalation_justification(text: string): string | null {
+  const sanitized = strip_markdown_code_blocks(text);
+  const blocks = find_blocks(sanitized, '<ESCALATE>', '</ESCALATE>', true);
+  for (const block of blocks) {
+    const justification = block.body.trim();
+    if (justification !== '') {
+      return justification;
+    }
+  }
+  return null;
+}
+
+/**
+ * Removes every `<ESCALATE>` block from a text.
+ *
+ * @param text - Text to clean.
+ * @returns The text without escalation blocks.
+ */
+export function strip_escalation_tags(text: string): string {
+  let out = '';
+  let cursor = 0;
+  for (const block of find_blocks(text, '<ESCALATE>', '</ESCALATE>', true)) {
+    out += text.slice(cursor, block.start);
+    cursor = block.end;
+  }
+  return `${out}${text.slice(cursor)}`.trim();
+}
+
+/**
+ * Formats the follow-up prompt for one approval-skipped command round.
+ *
+ * The child reads the skip and a request for a different command. The round
+ * is retried inside a delegated child only; every other host stops on the
+ * skip.
+ *
+ * @param script - Script the approval skipped.
+ * @param reason - Optional reason.
+ * @returns The feedback text.
+ */
+export function format_skipped_feedback(script: string, reason?: string): string {
+  return `${format_command_status('skipped', script, reason)}\n\n${COMMAND_SKIPPED_PREAMBLE}`;
 }
 
 /**
@@ -219,7 +410,9 @@ function split_record(record: string): { script: string; output: string } {
  */
 export function parse_command_feedback(text: string): ParsedCommandFeedback | null {
   const bare = strip_feedback_extras(text);
-  if (bare.startsWith(`${SKIPPED_HEADER}\n`)) {
+  if (bare.startsWith(`${IGNORED_HEADER}\n`)) {
+    return { kind: 'ignored', script: bare.slice(IGNORED_HEADER.length).trim(), output: '', exit_code: null };
+  } else if (bare.startsWith(`${SKIPPED_HEADER}\n`)) {
     return { kind: 'skipped', script: bare.slice(SKIPPED_HEADER.length).trim(), output: '', exit_code: null };
   } else if (bare.startsWith(`${CANCELLED_HEADER}\n`)) {
     return { kind: 'cancelled', script: bare.slice(CANCELLED_HEADER.length).trim(), output: '', exit_code: null };

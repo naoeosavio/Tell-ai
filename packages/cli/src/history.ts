@@ -24,6 +24,141 @@ export type HistoryEntry = {
 /** One search hit: the ref that reopens the entry plus the matched line. */
 export type SearchResult = { ref: string; kind: 'context' | 'conversation'; snippet: string };
 
+/** Stateful terminal sanitizer: escape sequences split across chunks stay dropped. */
+export type TerminalSanitizer = {
+  /** Feeds a chunk and returns the visible text. */
+  push(chunk: string): string;
+  /** Drops any sequence still pending and resets. */
+  flush(): string;
+};
+
+/**
+ * Builds a stateful sanitizer for live terminal writes.
+ *
+ * One pass over the input: CSI, OSC, DCS/SOS/PM/APC string sequences and
+ * C1 introducers are dropped whole (a sequence split across chunks is
+ * still dropped, never partially printed), as are C0 controls except
+ * `\n`/`\t` (so a model `\r` never rewrites the line) and DEL/C1.
+ * `flush` discards a pending incomplete sequence instead of emitting it.
+ *
+ * @returns A push/flush sanitizer.
+ */
+export function create_terminal_sanitizer(): TerminalSanitizer {
+  let state: 'ground' | 'escape' | 'escape_intermediate' | 'csi' | 'osc' | 'osc_escape' | 'string' | 'string_escape' =
+    'ground';
+  return {
+    push(chunk: string): string {
+      let out = '';
+      for (let index = 0; index < chunk.length; index += 1) {
+        const code = chunk.charCodeAt(index);
+        let is_reprocess = true;
+        while (is_reprocess) {
+          is_reprocess = false;
+          if (state === 'ground') {
+            if (code === 0x1b) {
+              state = 'escape';
+            } else if (code === 0x9b) {
+              state = 'csi';
+            } else if (code === 0x9d) {
+              state = 'osc';
+            } else if (code === 0x09 || code === 0x0a || (code >= 0x20 && !(code >= 0x7f && code <= 0x9f))) {
+              out += chunk[index];
+            } else {
+              // Other C0/C1 controls and DEL: dropped.
+            }
+          } else if (state === 'escape') {
+            if (code === 0x5b) {
+              state = 'csi';
+            } else if (code === 0x5d) {
+              state = 'osc';
+            } else if (code === 0x50 || code === 0x58 || code === 0x5e || code === 0x5f) {
+              state = 'string';
+            } else if (code >= 0x20 && code <= 0x2f) {
+              state = 'escape_intermediate';
+            } else if (code === 0x1b) {
+              // A fresh ESC restarts the sequence.
+            } else if (code >= 0x30 && code <= 0x7e) {
+              state = 'ground';
+            } else {
+              state = 'ground';
+              is_reprocess = true;
+            }
+          } else if (state === 'escape_intermediate') {
+            if (code >= 0x20 && code <= 0x2f) {
+              // More intermediate bytes: still inside the sequence.
+            } else if (code >= 0x30 && code <= 0x7e) {
+              state = 'ground';
+            } else if (code === 0x1b) {
+              state = 'escape';
+            } else {
+              state = 'ground';
+              is_reprocess = true;
+            }
+          } else if (state === 'csi') {
+            if (code === 0x1b) {
+              state = 'escape';
+            } else if (code >= 0x40 && code <= 0x7e) {
+              state = 'ground';
+            } else {
+              // Parameter/intermediate byte: still inside the sequence.
+            }
+          } else if (state === 'osc') {
+            if (code === 0x07 || code === 0x9c) {
+              state = 'ground';
+            } else if (code === 0x1b) {
+              state = 'osc_escape';
+            } else {
+              // OSC payload: dropped.
+            }
+          } else if (state === 'osc_escape') {
+            if (code === 0x5c) {
+              state = 'ground';
+            } else {
+              state = 'escape';
+              is_reprocess = true;
+            }
+          } else if (state === 'string') {
+            if (code === 0x1b) {
+              state = 'string_escape';
+            } else if (code === 0x9c) {
+              state = 'ground';
+            } else {
+              // DCS/SOS/PM/APC payload: dropped.
+            }
+          } else {
+            // string_escape
+            if (code === 0x5c) {
+              state = 'ground';
+            } else {
+              state = 'escape';
+              is_reprocess = true;
+            }
+          }
+        }
+      }
+      return out;
+    },
+    flush(): string {
+      state = 'ground';
+      return '';
+    },
+  };
+}
+
+/**
+ * Strips terminal escape sequences and controls from a whole text.
+ *
+ * `push` + `flush` of {@link create_terminal_sanitizer}: an unterminated
+ * trailing sequence is dropped with its payload. `\n` and `\t` survive.
+ *
+ * @param text - Text to clean.
+ * @returns The text safe to write to a terminal.
+ */
+export function sanitize_terminal_text(text: string): string {
+  const sanitizer = create_terminal_sanitizer();
+  return sanitizer.push(text) + sanitizer.flush();
+}
+
 /**
  * Strips ANSI escape sequences (CSI/OSC/2-char ESC) and other control
  * characters from stored text before it is echoed. Log files contain raw
@@ -35,12 +170,7 @@ export type SearchResult = { ref: string; kind: 'context' | 'conversation'; snip
  * range (`\x7f`–`\x9f`) in place would reopen the same injection.
  */
 function sanitize_text(text: string): string {
-  return text
-    .replace(/\x1b\[[0-9;?<=>!]*[ -/]*[@-~]/g, '')
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
-    .replace(/\x1b[@-Z\\-_]/g, '')
-    .replace(/\x1b/g, '')
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '');
+  return sanitize_terminal_text(text);
 }
 
 /**
@@ -51,6 +181,28 @@ function sanitize_text(text: string): string {
  */
 export function sanitize_label(text: string): string {
   return sanitize_text(text).replace(/[\t\n]/g, '');
+}
+
+/**
+ * Masks secrets and strips terminal escapes before an approval is echoed.
+ *
+ * The approval prompt shows a model script and its justification.
+ * Both are untrusted: a secret value must never reach the screen,
+ * and escape sequences must never forge the prompt. The redactor
+ * runs first, the escape strip second, carriage returns last.
+ *
+ * @param text - Script or justification to display.
+ * @param redact - Secret redactor (undefined skips masking).
+ * @returns The text, safe to print on a terminal.
+ */
+export function sanitize_approval_text(text: string, redact?: (value: string) => string): string {
+  let masked = text;
+  if (redact === undefined) {
+    masked = text;
+  } else {
+    masked = redact(text);
+  }
+  return sanitize_text(masked).replace(/\r/g, '');
 }
 
 function read_text(file: string): string {

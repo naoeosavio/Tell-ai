@@ -49,9 +49,50 @@ describe('format_command_result', () => {
   });
 });
 
+describe('is_delegation_record_header', () => {
+  it('matches the legacy and the status-carrying record headers', () => {
+    assert.strictEqual(core.is_delegation_record_header('Research result:'), true);
+    assert.strictEqual(core.is_delegation_record_header('Task result:'), true);
+    assert.strictEqual(core.is_delegation_record_header('Research result (DONE):\nFINDINGS: x'), true);
+    assert.strictEqual(core.is_delegation_record_header('Task result (BLOCKED):\nnope'), true);
+  });
+
+  it('rejects prose that merely starts with the same words', () => {
+    assert.strictEqual(core.is_delegation_record_header('Research results show growth'), false);
+    assert.strictEqual(core.is_delegation_record_header('Research result is pending'), false);
+    assert.strictEqual(core.is_delegation_record_header('Task results are in'), false);
+    assert.strictEqual(core.is_delegation_record_header(''), false);
+    assert.strictEqual(core.is_delegation_record_header('User:\nResearch result (DONE):'), false);
+  });
+});
+
+describe('format_denied_feedback', () => {
+  it('names the denial reason and leaves skipped unchanged', () => {
+    assert.strictEqual(
+      core.format_denied_feedback('bash <(ls)', 'shell-process-substitution'),
+      `Command denied:\nbash <(ls)\nReason: shell-process-substitution\n\n${core.COMMAND_DENIED_PREAMBLE}\n${core.COMMAND_DENIED_INSTRUCTION}`,
+    );
+    assert.ok(!core.format_denied_feedback('bash <(ls)').includes('Reason:'), 'no reason, no line');
+    assert.strictEqual(core.format_command_skipped('bash <(ls)'), 'Skipped by user:\nbash <(ls)');
+  });
+});
+
 describe('format_command_skipped', () => {
   it('reports a user-declined command', () => {
     assert.strictEqual(core.format_command_skipped('rm -rf build'), 'Skipped by user:\nrm -rf build');
+  });
+});
+
+describe('format_ignored_command', () => {
+  it('reports a host-ignored command without claiming a user skip (task 084 STR-5)', () => {
+    assert.strictEqual(core.format_ignored_command('echo b'), 'Ignored command:\necho b');
+    assert.strictEqual(core.IGNORED_HEADER, 'Ignored command:');
+    assert.deepStrictEqual(core.parse_command_feedback('Ignored command:\necho b'), {
+      kind: 'ignored',
+      script: 'echo b',
+      output: '',
+      exit_code: null,
+    });
   });
 });
 

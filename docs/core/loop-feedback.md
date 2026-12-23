@@ -11,11 +11,13 @@
 | `format_command_result(script, output, exit_code)` | Dispatches on the exit code: 0 → executed, else failed |
 | `format_command_skipped(script)` | `Skipped by user:\n<script>` |
 | `format_cancelled_command(script)` | `Command cancelled:\n<script>` |
-| `format_command_status(status, script)` | `Command <status>:\n<script>` (denied / awaiting_approval / requested / skipped markers) |
+| `format_command_status(status, script, reason?)` | `Command <status>:\n<script>` (denied / awaiting_approval / requested / skipped markers); a denied record with a reason adds `\nReason: <rule id>` |
 
 ## Round feedback
 
 `format_command_feedback(script, output, exit_code, { with_instruction: true })` wraps the record for the next model turn: the record, plus the `COMMAND_FEEDBACK_FAILED_PREAMBLE` (`The command above FAILED. Analyze the error output and try a corrected approach.`) when the exit code is non-zero, plus the `COMMAND_FEEDBACK_INSTRUCTION` (`Request another command with <RUN> tags if needed; otherwise answer without <RUN> tags.`). The loop (`loop.ts:45-47`) builds every follow-up prompt through this helper — no host assembles the wording itself.
+
+Delegation records (`Research result:` / `Task result:`, optionally with a status such as `Research result (DONE):`) are formatted by `format_research_result` / `format_subtask_result` in `delegation.ts`. `is_delegation_record_header(line)` recognizes both forms. Hosts use this predicate to detect records. Prose that starts with the same words does not match.
 
 ## Parser
 

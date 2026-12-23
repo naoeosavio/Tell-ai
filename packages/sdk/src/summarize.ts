@@ -34,12 +34,18 @@ Aim for 20-40 lines of text unless the conversation was extremely complex.`;
  *
  * @param ai - Ask instance used to summarize.
  * @param text - Conversation history to compress.
+ * @param options - Optional abort signal forwarded to the ask call.
  * @returns The summary, prefixed with the context marker.
  */
-export async function summarize_context(ai: AskInstance, text: string): Promise<string> {
+export async function summarize_context(
+  ai: AskInstance,
+  text: string,
+  options?: { signal?: AbortSignal } | undefined,
+): Promise<string> {
   const summary = await ai.ask(`Please summarize this conversation history:\n\n${text}`, {
     system: SUMMARY_SYSTEM_PROMPT,
     stream: false,
+    ...(options?.signal !== undefined ? { signal: options.signal } : {}),
   });
   return `[Context summary — previous conversation condensed to save tokens]\n\n${strip_think_tags(summary)}`;
 }

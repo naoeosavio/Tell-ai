@@ -96,6 +96,8 @@ interface ChatSectionProps {
   onForkFromMessage?: (id: string) => void;
   /** Script awaiting authorization (rendered as a card in the chat flow). */
   pendingCommand?: string | null;
+  /** Server-kept risk reason for the pending script (card shows it when present). */
+  pendingRisk?: string | null;
   onConfirmPending?: (command: string) => void;
   onSkipPending?: () => void;
 }
@@ -171,6 +173,7 @@ export default function ChatSection({
   onRetryMessage,
   onForkFromMessage,
   pendingCommand,
+  pendingRisk,
   onConfirmPending,
   onSkipPending,
 }: ChatSectionProps) {
@@ -533,7 +536,12 @@ export default function ChatSection({
             // Feedback pipeline card (left/LLM side, never a user bubble)
             if (isFeedback) {
               const parsed = parseFeedback(m.content);
-              const header = parsed?.kind === 'skipped' ? 'SKIPPED BY USER' : 'EXECUTED COMMAND';
+              const header =
+                parsed?.kind === 'ignored'
+                  ? 'IGNORED COMMAND'
+                  : parsed?.kind === 'skipped'
+                    ? 'SKIPPED BY USER'
+                    : 'EXECUTED COMMAND';
               const open = isFeedbackOpen(m);
               return (
                 <div key={m.id} style={wrapStyle} className="group/msg flex gap-3 mx-auto relative z-10 justify-start">
@@ -786,6 +794,10 @@ export default function ChatSection({
                                     ) : (
                                       <p className="text-[10px] text-(--color-text-muted) font-sans">(no output)</p>
                                     )
+                                  ) : linkedFeedback?.kind === 'ignored' ? (
+                                    <p className="text-[10px] text-(--color-text-muted) font-sans">
+                                      Command ignored (not run).
+                                    </p>
                                   ) : linkedFeedback?.kind === 'skipped' ? (
                                     <p className="text-[10px] text-(--color-text-muted) font-sans">
                                       Command skipped by user.
@@ -900,6 +912,11 @@ export default function ChatSection({
               <pre className="p-3 bg-(--color-bg-tertiary) border border-(--color-border-subtle) text-(--color-accent-text) font-mono text-[10px] overflow-x-auto whitespace-pre-wrap select-text">
                 {pendingCommand}
               </pre>
+              {pendingRisk && (
+                <p className="text-[11px] text-(--color-error) font-sans select-none">
+                  Risk: {pendingRisk} — approving executes this script in the workspace.
+                </p>
+              )}
               <div className="flex items-center justify-end gap-2 select-none">
                 <button
                   type="button"

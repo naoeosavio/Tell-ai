@@ -1,21 +1,37 @@
 import { extract_runs, get_system_prompt, strip_run_tags, strip_think_tags } from '@tell-ai/sdk/pure';
+import type { DelegationResult, DelegationRunner } from './delegation';
+import { type DelegationStatus, delegation_budget_notice } from './delegation-status';
+import type { DelegationKind } from './delegation-tags';
+import { extract_delegation, strip_delegation_tags } from './delegation-tags';
 
 import {
+  extract_escalation_justification,
   format_cancelled_command,
   format_command_skipped,
   format_command_status,
+  format_escalation_request,
   format_executed_command,
   format_failed_command,
+  format_ignored_command,
+  strip_escalation_tags,
 } from './loop-feedback';
-import { DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_MAX_BUFFER_BYTES } from './runtime-limits';
+import {
+  DEFAULT_EXEC_TIMEOUT_MS,
+  DEFAULT_MAX_BUFFER_BYTES,
+  DEFAULT_OUTPUT_MAX_BYTES,
+  truncate_context,
+  truncate_output,
+} from './runtime-limits';
 
 // Default key for the single conversation slot kept through StoragePort.
-const DEFAULT_STORAGE_KEY = 'tell-runtime';
+export const DEFAULT_STORAGE_KEY = 'tell-runtime';
 
-// The SDK only forwards timeout/buffer inside ExecutorOptions — enforcement
-// belongs to the injected executor (core owns exec). Both values come from the
-// single owner in `./runtime-limits`, never from a literal here.
-const DEFAULT_MAX_OUTPUT_BYTES = DEFAULT_MAX_BUFFER_BYTES;
+// Two different caps ride this contract (task 076, CTX-1) and never mix:
+// the internal buffer (`max_buffer_bytes`, default 32 Mi) bounds what the
+// executor collects, while the delivered cap (`max_output_bytes`, default
+// 200 Ki) bounds what reaches the model, the timeline and the storage.
+// Enforcement belongs to the injected executor (core owns exec); both
+// values come from the single owner in `./runtime-limits`.
 
 /**
  * Lifecycle of one requested command. Exactly the union the task contract
@@ -46,6 +62,18 @@ export type RuntimeCommand = {
   finished_at?: string;
 };
 
+/** One delegation record produced by a child run (parent timeline only). */
+export type DelegationRecord = {
+  /** Whether the child researched or built. */
+  kind: DelegationKind;
+  /** Host-assembled record (`Research result (STATUS):` / `Task result (STATUS):` + stats). */
+  record: string;
+  /** Redacted, capped summary. */
+  summary: string;
+  /** Host-assigned status (never model text). */
+  status?: DelegationStatus | undefined;
+};
+
 /**
  * Final value of a runtime turn: the answer, the preserved turns and every
  * command event (deny, skip and pending approval are never hidden).
@@ -55,6 +83,18 @@ export type TellResult = {
   text: string;
   timeline: string[];
   commands: RuntimeCommand[];
+  /**
+   * Model/provider failure message when `status` is `'failed'` (LOOP-4).
+   * Hosts read this field instead of scraping the timeline. The timeline
+   * keeps a human-readable `Model error:` line beside it.
+   */
+  error?: string;
+  delegation?: DelegationRecord;
+  /**
+   * True when the runtime stripped a delegation tag because the budget is
+   * spent. The loop answers it with one final-answer round instead of ending.
+   */
+  delegation_refused?: boolean;
 };
 
 /**
@@ -104,10 +144,10 @@ export type CancellationToken = {
  * optional `ask_stream`), so existing instances and offline mocks fit.
  */
 export type ModelPort = {
-  ask(message: string, options: { system: string; stream: false }): Promise<string>;
+  ask(message: string, options: { system: string; stream: false; signal?: AbortSignal }): Promise<string>;
   ask_stream?: (
     input: string | Array<{ role: 'user' | 'assistant'; content: string }>,
-    options: { system: string },
+    options: { system: string; signal?: AbortSignal },
   ) => AsyncIterable<{ type: 'reasoning' | 'reasoning_end' | 'text'; text?: string }>;
 };
 
@@ -143,7 +183,12 @@ export type CommandExecutor = (options: ExecutorOptions) => Promise<ExecutorResu
 export type ApprovalDecision = 'approved' | 'denied' | 'skipped';
 
 /** Authorizes one requested script. Absent approval means never execute. */
-export type ApprovalPort = (request: { script: string; risk?: RiskAssessment }) => Promise<ApprovalDecision>;
+export type ApprovalPort = (request: {
+  script: string;
+  risk?: RiskAssessment;
+  /** Model justification for a one-shot escalation (`<ESCALATE>` body). */
+  escalation?: string | undefined;
+}) => Promise<ApprovalDecision>;
 
 /** Advisory severity for one classified script (observed only, never a verdict). */
 export type RiskSeverity = 'low' | 'medium' | 'high';
@@ -160,14 +205,15 @@ export type RiskCategory =
   | 'shell-expansion'
   | 'environment-escape'
   | 'process-info'
+  | 'data-exfiltration'
   | 'general';
 
 /**
  * Advisory risk classification, composed later by the policy engine.
  *
  * Only observable facts: whether any base rule matched, the highest
- * severity, the category of that match, human-readable reasons and stable
- * machine flags. It never carries an action verdict.
+ * severity, the category of that match, human-readable reasons, stable
+ * machine flags and the matched rule ids. It never carries an action verdict.
  */
 export type RiskAssessment = {
   risky: boolean;
@@ -176,6 +222,8 @@ export type RiskAssessment = {
   category?: RiskCategory;
   reasons?: string[];
   flags?: string[];
+  /** Ids of the base rules that matched (stable, e.g. `shell-process-substitution`). */
+  rules?: string[];
 };
 
 /** Classifies one script. The runtime observes it; policy decides. */
@@ -198,6 +246,12 @@ export type RuntimeCallbacks = {
   onCommandStart?: (event: { script: string }) => void | Promise<void>;
   onCommandOutput?: (event: { script: string; output: string; exit_code: number }) => void | Promise<void>;
   onCommandSkip?: (event: { script: string; status: CommandStatus; reason?: string }) => void | Promise<void>;
+  onDelegation?: (event: {
+    kind: DelegationKind;
+    record: string;
+    extras: number;
+    status?: DelegationStatus | undefined;
+  }) => void | Promise<void>;
   onStorageLoad?: (event: { key: string }) => void | Promise<void>;
   onStorageSave?: (event: { key: string }) => void | Promise<void>;
   onExecutorError?: (event: { script: string; error: string }) => void | Promise<void>;
@@ -225,7 +279,19 @@ export type TellRuntimeOptions = {
   callbacks?: RuntimeCallbacks;
   env?: Record<string, string>;
   timeout_ms?: number;
+  /**
+   * Delivered output cap in bytes (`truncate_output` after redaction; default 200 Ki).
+   * Legacy fallback: a caller that passes only this field (the pre-task_076
+   * single-cap contract) also caps executor collection at the same value.
+   */
   max_output_bytes?: number;
+  /** Internal executor buffer cap forwarded per call (default 32 Mi; wins over the legacy fallback above). */
+  max_buffer_bytes?: number;
+  /** Stored-context cap in chars applied on load via `truncate_context` (unset keeps the stored text). */
+  context_max_chars?: number;
+  delegation?: DelegationRunner;
+  /** Fixed delegation budget for this runtime (undefined means the runner decides). */
+  max_delegations?: number | undefined;
 };
 
 /** Single-turn runtime handle produced by `createTellRuntime`. */
@@ -235,10 +301,45 @@ export type TellRuntime = {
 
 /**
  * In-memory `StoragePort`. Safe default when no storage is injected: no disk,
- * no localStorage, no globals. Each instance is independent.
+ * no localStorage, no globals. Each instance is independent. Uncapped unless
+ * the host opts in with `max_chars` (the delegation child does — the parent
+ * relies on the caller-side `truncate_context` instead, so the default stays
+ * unbounded by design).
  */
 export class MemoryStorageAdapter implements StoragePort {
   private store = new Map<string, string>();
+  private max_chars: number | undefined;
+
+  /**
+   * Creates an in-memory store, optionally tail-capped and pre-seeded.
+   *
+   * @param max_chars - When set, every stored value keeps only its tail.
+   * @param initial - Seed entries (capped like any other write).
+   */
+  constructor(max_chars?: number, initial?: Record<string, string>) {
+    this.max_chars = max_chars;
+    if (initial !== undefined) {
+      for (const [key, value] of Object.entries(initial)) {
+        this.store.set(key, this.cap(value));
+      }
+    } else {
+      // No seed — starts empty.
+    }
+  }
+
+  /**
+   * Keeps only the tail of a value when this store is capped.
+   *
+   * @param value - Value to cap.
+   * @returns The tail (the value itself when uncapped or short enough).
+   */
+  private cap(value: string): string {
+    if (this.max_chars === undefined || value.length <= this.max_chars) {
+      return value;
+    } else {
+      return value.slice(-this.max_chars);
+    }
+  }
 
   /**
    * Loads the value stored under a key.
@@ -262,7 +363,7 @@ export class MemoryStorageAdapter implements StoragePort {
    * @param value - Value to store.
    */
   async save(key: string, value: string): Promise<void> {
-    this.store.set(key, value);
+    this.store.set(key, this.cap(value));
   }
 
   /**
@@ -286,13 +387,19 @@ export class MemoryStorageAdapter implements StoragePort {
   }
 }
 
+/** The one never-cancelled token (stateless, safe to share). */
+const NEVER_CANCELLED_TOKEN: CancellationToken = {
+  cancelled: false,
+  on_cancel: (_callback: () => void) => () => {},
+};
+
 /**
  * Creates a no-op cancellation token (never cancelled).
  *
  * @returns A token that never cancels.
  */
 export function never_cancelled(): CancellationToken {
-  return { cancelled: false, on_cancel: (_callback: () => void) => () => {} };
+  return NEVER_CANCELLED_TOKEN;
 }
 
 /**
@@ -342,12 +449,43 @@ export function create_cancellation_token(): CancellationToken & { cancel(): voi
 }
 
 /**
+ * Bridges one cancellation token to an `AbortSignal` for a model call.
+ *
+ * The token contract stays structural (see `CancellationToken`); the
+ * translation lives here, at the one ask site, so hosts only forward
+ * `options.signal`. Hosts without `AbortController` (exotic sandboxes) get
+ * no signal and keep the boundary checks. `dispose` unregisters the
+ * listener when the call settles.
+ *
+ * @param token - Token guarding the turn.
+ * @returns The signal to forward (if the host supports it) and the cleanup.
+ */
+export function abort_signal_for(token: CancellationToken): { signal: AbortSignal | undefined; dispose: () => void } {
+  if (token === NEVER_CANCELLED_TOKEN) {
+    // A token that can never cancel would only add a dead `signal` key to
+    // the ask options — omit it so unguarded calls keep the historic shape.
+    return { signal: undefined, dispose: () => {} };
+  } else if (typeof AbortController !== 'function') {
+    return { signal: undefined, dispose: () => {} };
+  } else {
+    const controller = new AbortController();
+    if (token.cancelled) {
+      controller.abort();
+      return { signal: controller.signal, dispose: () => {} };
+    } else {
+      const dispose = token.on_cancel(() => controller.abort());
+      return { signal: controller.signal, dispose };
+    }
+  }
+}
+
+/**
  * Extracts the first `<think>` block content from a model answer.
  *
  * @param raw - Raw model answer.
  * @returns Trimmed think content, or empty string when absent.
  */
-function extract_think_content(raw: string): string {
+export function extract_think_content(raw: string): string {
   const content = /<think>([\s\S]*?)<\/think>/i.exec(raw)?.[1]?.trim();
   if (content) {
     return content;
@@ -359,11 +497,15 @@ function extract_think_content(raw: string): string {
 /**
  * Combines executor stdout/stderr into the single command output record.
  *
+ * stdout and stderr stay separate until here so the executor can cap them
+ * independently; every host must join them this way before truncating the
+ * delivered output.
+ *
  * @param stdout - Redacted standard output.
  * @param stderr - Redacted standard error.
  * @returns Combined output, trimmed.
  */
-function combine_output(stdout: string, stderr: string): string {
+export function combine_output(stdout: string, stderr: string): string {
   if (stderr) {
     return `${stdout}\n${stderr}`.trim();
   } else {
@@ -388,10 +530,13 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
     throw new Error('createTellRuntime requires options.model');
   }
   const model = options.model;
-  const storage = options.storage ?? new MemoryStorageAdapter();
+  // Default storage honors the context cap so an in-flight chain stays
+  // bounded even when the host injects no storage of its own.
+  const storage = options.storage ?? new MemoryStorageAdapter(options.context_max_chars);
   const redact = options.redact ?? ((value: string): string => value);
   const exec_enabled = options.exec ?? false;
   const callbacks = options.callbacks ?? {};
+  let delegation_used = 0;
 
   async function load_context(): Promise<string> {
     if (callbacks.onStorageLoad !== undefined) {
@@ -400,14 +545,23 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
       // No load observer — storage is still read below.
     }
     const stored = await storage.load(DEFAULT_STORAGE_KEY);
+    let composed: string;
     if (options.context) {
       if (stored) {
-        return `${options.context}\n${stored}`;
+        composed = `${options.context}\n${stored}`;
       } else {
-        return options.context;
+        composed = options.context;
       }
     } else {
-      return stored;
+      composed = stored;
+    }
+    // In-flight cap (CTX-1): the stored context that re-enters the prompt
+    // is cut to whole newest turns with the explicit marker, so rounds
+    // never re-send an ever-growing history.
+    if (options.context_max_chars !== undefined) {
+      return truncate_context(composed, options.context_max_chars);
+    } else {
+      return composed;
     }
   }
 
@@ -426,8 +580,8 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
     if (token.cancelled) {
       return { status: 'cancelled', text: '', timeline, commands: [] };
     } else {
-      // Cancellation is only checked at boundaries — ModelPort has no abort
-      // signal by design (AskInstance carries none either).
+      // Cancellation is checked at boundaries, and the token also bridges
+      // to an AbortSignal so an in-flight model call stops at once.
     }
 
     const previous = await load_context();
@@ -439,7 +593,23 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
         ...(options.platform !== undefined ? { platform: options.platform } : {}),
       });
-    const raw = await model.ask(prompt, { system, stream: false });
+    const model_abort = abort_signal_for(token);
+    let raw: string;
+    try {
+      raw = await model.ask(prompt, {
+        system,
+        stream: false,
+        ...(model_abort.signal !== undefined ? { signal: model_abort.signal } : {}),
+      });
+    } catch (error) {
+      model_abort.dispose();
+      if (token.cancelled) {
+        return { status: 'cancelled', text: '', timeline, commands: [] };
+      } else {
+        throw error;
+      }
+    }
+    model_abort.dispose();
     if (token.cancelled) {
       return { status: 'cancelled', text: '', timeline, commands: [] };
     } else {
@@ -452,7 +622,7 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
     } else {
       // No reasoning to report, or nobody observes it.
     }
-    const text = strip_run_tags(strip_think_tags(raw)).trim();
+    const text = strip_escalation_tags(strip_delegation_tags(strip_run_tags(strip_think_tags(raw)))).trim();
     timeline.push(`Assistant:\n${text}`);
     if (callbacks.onText !== undefined) {
       await callbacks.onText(text);
@@ -460,7 +630,109 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
       // No text observer.
     }
 
-    const scripts = extract_runs(raw).scripts;
+    // Tag scanning never looks inside a literal `<think>` block: reasoning is
+    // not an instruction. The CLI port already neutralizes its reasoning
+    // channel; this also covers a provider that emits the block in the text.
+    const scan = strip_think_tags(raw);
+
+    // Delegation: with no runner the tag is inert (plain text). The check
+    // runs after `onText` so the CLI timeline keeps `Assistant:` before the
+    // delegation record. A delegation wins over `<RUN>` — any scripts in the
+    // same answer are recorded as skipped, never executed.
+    if (options.delegation !== undefined) {
+      const delegation_request = extract_delegation(scan);
+      if (delegation_request.kind !== null) {
+        const scripts_in_delegation = extract_runs(scan)
+          .scripts.map((entry) => entry.trim())
+          .filter((entry) => entry.length > 0);
+        for (const ignored_script of scripts_in_delegation) {
+          // Displaced by the delegation, never declined by the user: the
+          // record says ignored, with the precedence named as the reason.
+          timeline.push(format_ignored_command(ignored_script));
+          if (callbacks.onCommandSkip !== undefined) {
+            await callbacks.onCommandSkip({
+              script: ignored_script,
+              status: 'skipped',
+              reason: 'delegation-precedence',
+            });
+          } else {
+            // No skip observer — the skipped script stays in the timeline.
+          }
+        }
+        if (token.cancelled) {
+          timeline.push(format_cancelled_command('(delegation)'));
+          await save_turn(message, text);
+          return { status: 'cancelled', text, timeline, commands: [] };
+        }
+        const runtime_budget = options.max_delegations;
+        if (runtime_budget !== undefined && delegation_used >= runtime_budget) {
+          timeline.push(delegation_budget_notice(runtime_budget));
+          await save_turn(message, text);
+          return { status: 'completed', text, timeline, commands: [], delegation_refused: true };
+        }
+        const delegation_result: DelegationResult | null = await options.delegation({
+          kind: delegation_request.kind,
+          objective: delegation_request.objective,
+          ...(text.trim() !== '' ? { context: text } : {}),
+        });
+        if (delegation_result === null) {
+          // Legacy runner without a reason — the tag stays stripped, no record.
+          await save_turn(message, text);
+          return { status: 'completed', text, timeline, commands: [] };
+        } else if ('refused' in delegation_result) {
+          const refused_for_budget = delegation_result.refused === 'budget';
+          if (refused_for_budget) {
+            timeline.push(
+              runtime_budget !== undefined
+                ? delegation_budget_notice(runtime_budget)
+                : 'Delegation budget exceeded; ignoring delegation tag.',
+            );
+          } else {
+            // Empty objective — silent, the tag stays stripped.
+          }
+          await save_turn(message, text);
+          if (refused_for_budget) {
+            return { status: 'completed', text, timeline, commands: [], delegation_refused: true };
+          } else {
+            return { status: 'completed', text, timeline, commands: [] };
+          }
+        }
+        const outcome = delegation_result.outcome;
+        if (outcome.status === 'SUPERSEDED') {
+          // Dedup hit replays the cached record without spending the budget.
+        } else {
+          delegation_used += 1;
+        }
+        timeline.push(outcome.record);
+        if (callbacks.onDelegation !== undefined) {
+          await callbacks.onDelegation({
+            kind: outcome.kind,
+            record: outcome.record,
+            extras: delegation_request.extras,
+            ...(outcome.status !== undefined ? { status: outcome.status } : {}),
+          });
+        } else {
+          // No delegation observer — the record is still in the timeline.
+        }
+        await save_turn(message, text);
+        return {
+          status: 'completed',
+          text,
+          timeline,
+          commands: [],
+          delegation: {
+            kind: outcome.kind,
+            record: outcome.record,
+            summary: outcome.summary,
+            ...(outcome.status !== undefined ? { status: outcome.status } : {}),
+          },
+        };
+      }
+    } else {
+      // No delegation runner (child or single-turn) — tags stay inert text.
+    }
+
+    const scripts = extract_runs(scan).scripts;
     const first_script = scripts[0];
     if (first_script === undefined) {
       await save_turn(message, text);
@@ -470,13 +742,19 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
     }
     const script = first_script.trim();
     // A model that asks for several commands in one answer gets them one at a
-    // time: the extra ones are recorded as skipped (never silently dropped).
+    // time: the extra ones are recorded as ignored (never silently dropped,
+    // and never mislabeled as a user skip — no prompt ever happened).
     const extra_scripts = scripts
       .slice(1)
       .map((entry) => entry.trim())
       .filter((entry) => entry.length > 0);
     for (const extra of extra_scripts) {
-      timeline.push(format_command_skipped(extra));
+      timeline.push(format_ignored_command(extra));
+      if (callbacks.onCommandSkip !== undefined) {
+        await callbacks.onCommandSkip({ script: extra, status: 'skipped', reason: 'extra' });
+      } else {
+        // No skip observer — the skipped script stays in the timeline.
+      }
     }
 
     let risk: RiskAssessment | undefined;
@@ -506,8 +784,16 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
       } else {
         // No skip observer — the status is still recorded below.
       }
-      timeline.push(format_command_status(status, script));
+      const record = format_command_status(status, script, reason);
+      timeline.push(record);
       await save_turn(message, text);
+      // Persist the skip record beside the turn: a resumed round reloads
+      // history from storage, so the decline must be there (LOOP-1) — the
+      // follow-up message then carries only the new instruction. A user
+      // skip stores the hosts' `Skipped by user:` wording (one vocabulary
+      // in prompt, log and stderr); other statuses keep the status record.
+      const stored_record = status === 'skipped' ? format_command_skipped(script) : record;
+      await storage.appendLog(DEFAULT_STORAGE_KEY, `\n${stored_record}`);
       return { status: 'completed', text, timeline, commands: [command] };
     }
 
@@ -521,8 +807,12 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
       } else {
         // No skip observer.
       }
-      timeline.push(format_command_status('denied', script));
+      const record = format_command_status('denied', script);
+      timeline.push(record);
       await save_turn(message, text);
+      // Same storage mirror as `skip_command`: the denial record reloads
+      // with the history on any resumed round.
+      await storage.appendLog(DEFAULT_STORAGE_KEY, `\n${record}`);
       return { status: 'completed', text, timeline, commands: [denied] };
     } else if (options.executor === undefined) {
       return skip_command('requested', 'no-executor');
@@ -535,11 +825,26 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
       // Approval decides — the request callback above cannot widen authority.
     }
 
-    const verdict = await options.approval({ script, ...(risk !== undefined ? { risk } : {}) });
+    // One escalation request per answer at most (the first non-empty body).
+    // The tag is protocol, not prose: it never reaches the visible text.
+    const escalation = extract_escalation_justification(scan);
+    if (escalation !== null) {
+      timeline.push(format_escalation_request(script, escalation));
+    } else {
+      // No escalation — the approval decides on the script alone.
+    }
+
+    const verdict = await options.approval({
+      script,
+      ...(risk !== undefined ? { risk } : {}),
+      ...(escalation !== null ? { escalation } : {}),
+    });
     if (verdict === 'approved') {
       // Falls through to execution below.
     } else if (verdict === 'denied') {
-      return skip_command('denied');
+      // Name the classifier rule that matched, so the denial record says why.
+      const rule = risk?.rules?.[0] ?? risk?.flags?.[0];
+      return skip_command('denied', rule);
     } else {
       return skip_command('skipped');
     }
@@ -565,11 +870,20 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
         timeout_ms: options.timeout_ms ?? DEFAULT_EXEC_TIMEOUT_MS,
         ...(token !== undefined ? { cancellation: token } : {}),
         ...(options.env !== undefined ? { env: options.env } : {}),
-        max_output_bytes: options.max_output_bytes ?? DEFAULT_MAX_OUTPUT_BYTES,
+        // Executor port cap = internal buffer collection (exec kills past
+        // it); the delivered cap below is a different number. A legacy
+        // caller with only `max_output_bytes` keeps its collection cap.
+        max_output_bytes: options.max_buffer_bytes ?? options.max_output_bytes ?? DEFAULT_MAX_BUFFER_BYTES,
       });
     } catch (error) {
       const message_text = error instanceof Error ? error.message : String(error);
-      const redacted_error = redact(message_text);
+      // Same delivered cap as a returned result (CTX-1): an executor error
+      // is command output too and must not bypass the boundary into the
+      // callback, the timeline or the next-round feedback.
+      const redacted_error = truncate_output(
+        redact(message_text),
+        options.max_output_bytes ?? DEFAULT_OUTPUT_MAX_BYTES,
+      );
       if (callbacks.onExecutorError !== undefined) {
         await callbacks.onExecutorError({ script: redact(script), error: redacted_error });
       } else {
@@ -602,8 +916,15 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
     // Single redaction boundary: raw stdout/stderr exist only above. From
     // here on, every sink (callbacks, logs, context, TellResult) sees the
     // redacted values; non-secret content is preserved by the injector.
+    // The delivered cap (CTX-1) cuts here, once, with the explicit
+    // `[output truncated at N bytes]` marker: callbacks, the timeline, the
+    // command record and the next-round feedback all inherit the same
+    // bounded text, so a 32 MiB collection never re-enters the prompt.
     const redacted_script = redact(script);
-    const output = combine_output(redact(result.stdout), redact(result.stderr));
+    const output = truncate_output(
+      combine_output(redact(result.stdout), redact(result.stderr)),
+      options.max_output_bytes ?? DEFAULT_OUTPUT_MAX_BYTES,
+    );
     const command_status: CommandStatus = result.exit_code === 0 ? 'executed' : 'failed';
     if (callbacks.onCommandOutput !== undefined) {
       await callbacks.onCommandOutput({ script: redacted_script, output, exit_code: result.exit_code });

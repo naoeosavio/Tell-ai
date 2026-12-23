@@ -229,7 +229,7 @@ Paths resolve against the current directory. Absolute paths work, but anything o
 
 ## Chain mode (`--chain`)
 
-The assistant can run commands, see their output, and continue with follow-up commands until it reaches a final answer. Up to 8 command rounds.
+The assistant can run commands, see their output, and continue with follow-up commands until it reaches a final answer. Up to `--max-chain` model turns (default 8, max 128).
 
 ```bash
 tell --chain "find out why the build is failing and fix it"
@@ -251,6 +251,52 @@ tell --stream --think "why does this race condition happen?"
 `--think` prints the model reasoning dimmed on stderr and works with or without
 `--stream` (without streaming, it is printed once the response arrives). Without
 it, a live `Thinking...` indicator shows until the first answer token.
+
+In chain/task mode, `--stream` shows each round when it ends: the narration
+prints on stderr, one line per paragraph cut to the terminal width, and the
+answer prints on stdout. `tell … > answer.txt` keeps only the answer, and
+`--tags` keeps the live raw stream. The CLI removes model escape sequences
+and control characters before it writes text or reasoning. It keeps newline
+and tab. It drops a model carriage return. It hides an inline `<think>`
+block in the stream. Saved text keeps the raw model text.
+
+By default the live output is quiet: `<RUN>`/`<DELEGATE>`/`<SUBTASK>` blocks,
+executed-command output and the child's activity/result are hidden. A delegated
+child keeps one live line (`⋮ research — <objective>`) and leaves one summary
+line (`✓ research — <objective> · 2 rounds · 3 commands · 12.4s`). Opt in, like
+`--think`:
+
+```bash
+tell --stream --tags "..."        # show the protocol markup
+tell --stream --output "..."      # show executed command output (child included)
+tell -t --delegation "..."        # show the child tree + the result record
+tell -t -y "..."                  # auto-run safe commands (default task mode asks)
+```
+
+The saved context, run log, model feedback and execution are never affected by
+these display flags.
+
+## Only the final answer (`--quiet`)
+
+`-q/--quiet` keeps the terminal clean: the run shows everything live — the
+stream, `Thinking...`, narration, commands and the delegation lines — and when
+the final answer arrives the progress is erased, so only the answer stays.
+
+```bash
+tell -q -t -y "fix the failing test"   # full run, then only the answer
+```
+
+The run marks the cursor before it starts and writes the progress on stderr.
+When the model's text begins, it returns to the mark and erases the block (the
+same ANSI clear the `Thinking...` line uses); the text then streams on the
+clean line. Text from a round that delegated (narration) is printed live and
+dropped at the round end; the final answer streams token by token and stays.
+There is no alternate screen and no reprint: the terminal keeps its own
+content, and the run does not touch anything above the mark. Without a
+terminal there is nothing to erase: `tell -q … > answer.txt` prints no
+progress and writes exactly the final answer to the file. `--tags`, `--output` and `--delegation`
+still apply during the run; they are erased with the rest. Warnings, errors
+and approval prompts still work.
 
 ## Persistent context (`-c`, `--ctx`, `-n`)
 
