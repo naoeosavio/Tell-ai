@@ -472,7 +472,14 @@ const chainStore = createChainStore(); // Model + system per run (kept beside th
 // every delegation.
 const chainContinuations = new Map<
   string,
-  { modelSpec: string; system: string; delegationRunner?: DelegationRunner; escalated?: Set<string> }
+  {
+    modelSpec: string;
+    system: string;
+    delegationRunner?: DelegationRunner;
+    escalated?: Set<string>;
+    /** Aborts the in-flight model call when the run is cancelled (EXEC-2). */
+    modelController?: AbortController;
+  }
 >();
 
 /**
@@ -1823,8 +1830,12 @@ async function stream_tell(
   const ai = await create_ask_ai(modelSpec, SDK_CONFIG);
 
   let is_client_gone = false;
+  // EXEC-2: a client disconnect aborts the provider stream at once instead
+  // of letting it run to completion for nobody.
+  const stream_controller = new AbortController();
   res.on('close', () => {
     is_client_gone = true;
+    stream_controller.abort();
   });
 
   res.status(200);
@@ -1841,6 +1852,7 @@ async function stream_tell(
     for await (const event of ai.ask_stream(messages, {
       system,
       ...(FORWARDED_TEMPERATURE !== undefined ? { temperature: FORWARDED_TEMPERATURE } : {}),
+      signal: stream_controller.signal,
     })) {
       if (is_client_gone) break;
       switch (event.type) {
@@ -1870,6 +1882,7 @@ async function generateOnce(
   modelSpec: string,
   formattedMessages: Array<{ role: 'user' | 'assistant'; content: string }>,
   system: string,
+  signal?: AbortSignal,
 ): Promise<{ text: string; reasoning: string | null }> {
   // Resolve model spec and get AI SDK model instance (via @tell-ai/sdk)
   const handle = await get_model(modelSpec, SDK_CONFIG);
@@ -1883,6 +1896,7 @@ async function generateOnce(
     reasoning: reasoning as any,
     ...(FORWARDED_TEMPERATURE !== undefined ? { temperature: FORWARDED_TEMPERATURE } : {}),
     ...(handle.providerOptions ? { providerOptions: handle.providerOptions } : {}),
+    ...(signal !== undefined ? { abortSignal: signal } : {}),
   });
 
   // Reasoning is display data (F8): sanitized when the provider returned
@@ -1943,8 +1957,15 @@ app.post('/api/tell', async (req, res) => {
       return;
     }
 
+    // EXEC-2: a client disconnect aborts the provider call at once.
+    const tell_controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        tell_controller.abort();
+      }
+    });
     // Resolve model spec and get AI SDK model instance (via @tell-ai/sdk)
-    const generated = await generateOnce(modelSpec, formattedMessages, effectiveSystem);
+    const generated = await generateOnce(modelSpec, formattedMessages, effectiveSystem, tell_controller.signal);
 
     return res.json({
       text: generated.text,
@@ -1952,6 +1973,13 @@ app.post('/api/tell', async (req, res) => {
       reasoning: generated.reasoning,
     });
   } catch (error: any) {
+    if (res.writableEnded || error?.name === 'AbortError') {
+      // Client went away mid-call (or the response is already done):
+      // nobody left to answer.
+      return;
+    } else {
+      // Real provider failure — map it below.
+    }
     const message = model_error_message(error);
     // OpenRouter (and some gateways) validate the model id at request time:
     // the invalid-model error is a client mistake, so answer 400 with the
@@ -2029,11 +2057,16 @@ function denyChainScript(
  * @returns A model port that never writes to any stream.
  */
 function build_delegation_model(modelSpec: string): {
-  ask(message: string, options: { system: string; stream: false }): Promise<string>;
+  ask(message: string, options: { system: string; stream: false; signal?: AbortSignal }): Promise<string>;
 } {
   return {
-    async ask(message: string, options: { system: string; stream: false }): Promise<string> {
-      const generated = await generateOnce(modelSpec, [{ role: 'user', content: message }], options.system);
+    async ask(message: string, options: { system: string; stream: false; signal?: AbortSignal }): Promise<string> {
+      const generated = await generateOnce(
+        modelSpec,
+        [{ role: 'user', content: message }],
+        options.system,
+        options.signal,
+      );
       return generated.text;
     },
   };
@@ -2044,8 +2077,7 @@ function build_delegation_model(modelSpec: string): {
  *
  * One host approval serves both kinds: the core wraps it with the read-only
  * gate for research and uses it raw for build. Cancellation aborts the child
- * at round boundaries (the model call itself carries no abort signal, same
- * as a chain cancel landing mid-flight).
+ * at round boundaries and, through the core signal bridge, mid-call too.
  *
  * @param modelSpec - Model alias or spec for the child.
  * @param cancellation - Optional token (request abort on `/api/delegate`).
@@ -2233,7 +2265,12 @@ function chain_runner_for(runId: string, modelSpec: string): DelegationRunner {
     continuation.delegationRunner = runner;
   } else {
     // No continuation (defensive: callers create it before advancing).
-    chainContinuations.set(runId, { modelSpec, system: '', delegationRunner: runner });
+    chainContinuations.set(runId, {
+      modelSpec,
+      system: '',
+      delegationRunner: runner,
+      modelController: new AbortController(),
+    });
   }
   return runner;
 }
@@ -2358,7 +2395,12 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
         chainStore.pushMessage(runId, { role: 'user', content: FINAL_ANSWER_INSTRUCTION });
         let reply: { text: string; reasoning: string | null };
         try {
-          reply = await generateOnce(modelSpec, chainStore.messagesOf(runId), system);
+          reply = await generateOnce(
+            modelSpec,
+            chainStore.messagesOf(runId),
+            system,
+            chainContinuations.get(runId)?.modelController?.signal,
+          );
         } catch (error: unknown) {
           // Guarded final call (WEB-2): a provider failure fails the run with
           // a consultable snapshot, never a raw 500 with the run left running.
@@ -2399,7 +2441,12 @@ async function advanceChainRun(runId: string, modelSpec: string, system: string)
     let generated: { text: string; reasoning: string | null };
     try {
       // Turn context travels inside the store; snapshots stay replay-only.
-      generated = await generateOnce(modelSpec, chainStore.messagesOf(runId), system);
+      generated = await generateOnce(
+        modelSpec,
+        chainStore.messagesOf(runId),
+        system,
+        chainContinuations.get(runId)?.modelController?.signal,
+      );
     } catch (error: unknown) {
       return chainStore.failRun(runId, model_error_message(error) || 'AI generation failed');
     }
@@ -2689,7 +2736,11 @@ app.post('/api/chain', async (req, res) => {
     } catch {
       return res.status(429).json({ error: 'Server busy: max concurrent chain runs reached' });
     }
-    chainContinuations.set(created.runId, { modelSpec, system: effectiveSystem });
+    chainContinuations.set(created.runId, {
+      modelSpec,
+      system: effectiveSystem,
+      modelController: new AbortController(),
+    });
     const snapshot = await advanceChainRun(created.runId, modelSpec, effectiveSystem);
     dropContinuationIfTerminal(created.runId, snapshot);
     if (snapshot === null) {
@@ -3001,6 +3052,8 @@ app.post('/api/chain/:runId/cancel', (req, res) => {
   if (!chainRateLimit.check(clientIp(req))) {
     return res.status(429).json({ error: 'Rate limit exceeded (10/min). Slow down.' });
   }
+  // EXEC-2: abort the in-flight model call too, not only exec tokens.
+  chainContinuations.get(String(req.params.runId || ''))?.modelController?.abort();
   const snapshot = chainStore.cancelRun(String(req.params.runId || ''));
   dropContinuationIfTerminal(String(req.params.runId || ''), snapshot);
   if (snapshot === null) {

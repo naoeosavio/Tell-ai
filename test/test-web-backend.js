@@ -922,6 +922,12 @@ test('task: server resolves, claims and resets through the core store', () => {
   assert.ok(source.includes('acquire_task_run('), 'the boot holds the task live-run lock (CONC-2)');
   assert.ok(source.includes('release_task_run('), 'shutdown signals free the task lock (TASK-10)');
   assert.ok(source.includes('cancel_live_exec_tokens'), 'shutdown signals cancel in-flight executions (EXEC-2)');
+  // EXEC-2 closed: model calls carry an AbortSignal — per-request client
+  // disconnect on /api/tell + stream, per-run controller on chain cancel.
+  assert.ok(source.includes('abortSignal: signal'), 'generateOnce forwards the caller abort signal');
+  assert.ok(source.includes('stream_controller.abort()'), 'stream abort fires on client disconnect');
+  assert.ok(source.includes('modelController?.abort()'), 'chain cancel aborts the in-flight model call');
+  assert.ok(source.includes('modelController?.signal'), 'chain turns pass the run signal to generateOnce');
   // EXEC-2 residual: the stateless /api/delegate token registers in the same
   // live set (direct path finally + parked task finally), so a shutdown
   // signal cancels a parked delegation instead of orphaning its child.
