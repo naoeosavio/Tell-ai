@@ -366,6 +366,114 @@ describe('create_node_executor limits', () => {
     await assert.rejects(pending, /cancelled/);
   });
 
+  it('aborts an in-flight model call when the run token cancels (EXEC-2)', async () => {
+    let saw_signal = false;
+    const hanging_model = {
+      ask(_message, options) {
+        return new Promise((_resolve, reject) => {
+          if (options?.signal !== undefined) {
+            saw_signal = true;
+            options.signal.addEventListener('abort', () => {
+              const error = new Error('aborted');
+              error.name = 'AbortError';
+              reject(error);
+            });
+          }
+        });
+      },
+    };
+    const runtime = core.create_core_runtime({
+      config: core.resolve_core_config({ host: 'cli' }),
+      model: hanging_model,
+      executor: async () => ({ stdout: 'x', stderr: '', exit_code: 0 }),
+      approval: async () => 'approved',
+    });
+    const token = core.create_cancellation_token();
+    const pending = runtime.run('hi', { cancellation: token });
+    setTimeout(() => token.cancel(), 250);
+    let timer;
+    const timeout = new Promise((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('model call was not aborted by the token')), 10_000);
+    });
+    let result;
+    try {
+      result = await Promise.race([pending, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+    assert.ok(saw_signal, 'the runtime must bridge the token to a signal');
+    assert.strictEqual(result.status, 'cancelled');
+  });
+
+  it('omits the signal when no cancellable token guards the run', async () => {
+    let seen_keys = null;
+    const runtime = core.create_core_runtime({
+      config: core.resolve_core_config({ host: 'cli' }),
+      model: {
+        async ask(_message, options) {
+          seen_keys = Object.keys(options ?? {});
+          return 'ok';
+        },
+      },
+      executor: async () => ({ stdout: 'x', stderr: '', exit_code: 0 }),
+      approval: async () => 'approved',
+    });
+    const result = await runtime.run('hi');
+    assert.strictEqual(result.status, 'completed');
+    assert.deepStrictEqual(seen_keys, ['system', 'stream']);
+  });
+
+  it('aborts a summarize call when its token cancels, keeping the original', async () => {
+    const token = core.create_cancellation_token();
+    const hanging = {
+      ask(_message, options) {
+        return new Promise((_resolve, reject) => {
+          options?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        });
+      },
+    };
+    const text = 'x'.repeat(5000);
+    const pending = core.summarize_result(hanging, text, 100, (value) => value, token);
+    setTimeout(() => token.cancel(), 200);
+    let timer;
+    const timeout = new Promise((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('summarize call was not aborted by the token')), 10_000);
+    });
+    let result;
+    try {
+      result = await Promise.race([pending, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+    assert.strictEqual(result.used, 'original');
+    assert.strictEqual(result.text, text);
+  });
+
+  it('uses an injected fake cgroup root for the membership kill (plumbing)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-cgroup-root-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'cgroup.controllers'), '', 'utf8');
+      const executor = core.create_node_executor({ cgroup_root: dir });
+      const result = await executor({ script: 'echo $$; sleep 30', timeout_ms: 800 });
+      assert.strictEqual(result.exit_code, core.EXEC_TIMEOUT_EXIT_CODE);
+      const pid = Number(String(result.stdout).trim().split('\n')[0]);
+      assert.ok(Number.isInteger(pid) && pid > 0, `the script must report the leader pid (stdout: ${JSON.stringify(result.stdout)})`);
+      const group = path.join(dir, `tell-exec-${pid}`);
+      // The fake root is a plain directory: cgroup.kill stays a file, so the
+      // per-run rmdir cannot remove the group and both writes stay readable.
+      // This proves the plumbing only; kernel kill semantics need a real host.
+      assert.strictEqual(fs.readFileSync(path.join(group, 'cgroup.procs'), 'utf8').trim(), String(pid));
+      assert.strictEqual(fs.readFileSync(path.join(group, 'cgroup.kill'), 'utf8'), '1\n');
+      // A missing root probes to null and the run proceeds on the fallback.
+      const missing = core.create_node_executor({ cgroup_root: path.join(dir, 'no-such-root') });
+      const ok = await missing({ script: 'echo hello' });
+      assert.strictEqual(ok.exit_code, 0);
+      assert.match(ok.stdout, /hello/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('rejects immediately on a pre-cancelled token without spawning', async () => {
     const executor = core.create_node_executor();
     await assert.rejects(

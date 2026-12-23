@@ -1,4 +1,4 @@
-import type { ModelPort, Redactor } from './runtime-api';
+import { abort_signal_for, type CancellationToken, type ModelPort, type Redactor } from './runtime-api';
 
 /** Which text won the repost rule. */
 export type SummarizeUsed = 'summary' | 'original';
@@ -43,6 +43,8 @@ export const SUMMARIZE_SYSTEM = 'You are a concise summarizer. Summarize only, n
  * @param text - Raw child final text.
  * @param target - Character target (e.g. 2 KiB).
  * @param redact - Single redactor (runs before the target check).
+ * @param cancellation - Optional run token; bridges to an abort signal so a
+ *   cancel stops this call too (an abort falls back to the original below).
  * @returns The climbing text plus which side won.
  */
 export async function summarize_result(
@@ -50,6 +52,7 @@ export async function summarize_result(
   text: string,
   target: number,
   redact: Redactor,
+  cancellation?: CancellationToken | undefined,
 ): Promise<SummarizeResult> {
   const original = redact(text);
   if (original.length <= target) {
@@ -57,13 +60,17 @@ export async function summarize_result(
   } else {
     // Over target — one summarize attempt below.
   }
+  const model_abort = cancellation !== undefined ? abort_signal_for(cancellation) : undefined;
   let summary_raw: string;
   try {
     summary_raw = await model.ask(build_summarize_message(original, target), {
       system: SUMMARIZE_SYSTEM,
       stream: false,
+      ...(model_abort?.signal !== undefined ? { signal: model_abort.signal } : {}),
     });
+    model_abort?.dispose();
   } catch {
+    model_abort?.dispose();
     return { text: original, used: 'original' };
   }
   const summary = redact(summary_raw).trim();

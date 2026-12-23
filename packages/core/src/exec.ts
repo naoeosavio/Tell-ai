@@ -306,6 +306,12 @@ export type NodeExecutorDefaults = {
    * overrides the secret rule.
    */
   env_passthrough?: readonly string[];
+  /**
+   * Cgroup v2 root for the best-effort membership kill (defaults to
+   * `/sys/fs/cgroup`). Hosts with a delegated subtree point this at it;
+   * tests point it at a fake root to exercise the plumbing.
+   */
+  cgroup_root?: string;
 };
 
 /**
@@ -776,10 +782,10 @@ const EXEC_TREE_KILL_MAX = 512;
 const CGROUP_ROOT = '/sys/fs/cgroup';
 
 /**
- * Cached cgroup probe result (`undefined` = not probed yet, `null` = the
- * host cannot create cgroups and the tree/group kill below is the path).
+ * Cached cgroup probe results per root (`null` = the host cannot create
+ * cgroups there and the tree/group kill below is the path).
  */
-let cgroup_root_cache: string | null | undefined;
+const cgroup_root_cache = new Map<string, string | null>();
 
 /**
  * Collects descendant pids of a leader from `/proc` (deepest first).
@@ -873,28 +879,31 @@ function kill_process_group(pid: number | undefined): void {
 }
 
 /**
- * Probes whether this host lets the process create cgroups (once, cached).
+ * Probes whether this host lets the process create cgroups (once per root).
  *
+ * @param root - Cgroup root to probe (host default or an injected subtree).
  * @returns The cgroup root when writable, else `null` (tree/group path).
  */
-function resolve_cgroup_root(): string | null {
-  if (cgroup_root_cache !== undefined) {
-    return cgroup_root_cache;
+function resolve_cgroup_root(root: string): string | null {
+  const cached = cgroup_root_cache.get(root);
+  if (cached !== undefined) {
+    return cached;
   } else {
-    cgroup_root_cache = null;
+    let probed: string | null = null;
     try {
-      if (!fs.existsSync(path.join(CGROUP_ROOT, 'cgroup.controllers'))) {
+      if (!fs.existsSync(path.join(root, 'cgroup.controllers'))) {
         // Not a unified v2 hierarchy — no cgroup path on this host.
       } else {
-        const probe_dir = path.join(CGROUP_ROOT, `.tell-exec-probe-${process.pid}`);
+        const probe_dir = path.join(root, `.tell-exec-probe-${process.pid}`);
         fs.mkdirSync(probe_dir);
         fs.rmdirSync(probe_dir);
-        cgroup_root_cache = CGROUP_ROOT;
+        probed = root;
       }
     } catch {
       // Unwritable cgroupfs (container, non-delegated root) — stay cached off.
     }
-    return cgroup_root_cache;
+    cgroup_root_cache.set(root, probed);
+    return probed;
   }
 }
 
@@ -903,10 +912,11 @@ function resolve_cgroup_root(): string | null {
  * `setsid` and double-fork, so a later `cgroup.kill` reaches every member).
  *
  * @param pid - Process id of the spawned leader.
+ * @param cgroup_root - Cgroup root chosen by the host (defaults to the host root).
  * @returns The cgroup dir, or `null` when cgroups are unavailable.
  */
-function join_exec_cgroup(pid: number): string | null {
-  const root = resolve_cgroup_root();
+function join_exec_cgroup(pid: number, cgroup_root: string): string | null {
+  const root = resolve_cgroup_root(cgroup_root);
   if (root === null) {
     return null;
   } else {
@@ -960,6 +970,8 @@ type ShellRunInput = {
   max_output_bytes: number;
   /** Structural cancellation token. */
   token?: CancellationToken;
+  /** Cgroup root chosen by the host (defaults to the host root). */
+  cgroup_root?: string;
 };
 
 /**
@@ -969,12 +981,12 @@ type ShellRunInput = {
  * @returns The raw process result (redaction happens at the runtime boundary).
  */
 function run_shell_process(input: ShellRunInput): Promise<ExecutorResult> {
-  const { script, shell, cwd, env, timeout_ms, max_output_bytes, token } = input;
+  const { script, shell, cwd, env, timeout_ms, max_output_bytes, token, cgroup_root } = input;
   return new Promise<ExecutorResult>((resolve, reject) => {
     const child = spawn(shell, ['-c', script], { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     // Best-effort cgroup membership: when the host allows it, a later
     // `cgroup.kill` reaches even `setsid`/double-fork escapees.
-    const cgroup_dir = child.pid !== undefined ? join_exec_cgroup(child.pid) : null;
+    const cgroup_dir = child.pid !== undefined ? join_exec_cgroup(child.pid, cgroup_root ?? CGROUP_ROOT) : null;
     let stdout = '';
     let stderr = '';
     let stdout_bytes = 0;
@@ -1183,6 +1195,7 @@ export function create_node_executor(defaults: NodeExecutorDefaults = {}): Comma
         timeout_ms,
         max_output_bytes,
         ...(options.cancellation !== undefined ? { token: options.cancellation } : {}),
+        ...(defaults.cgroup_root !== undefined ? { cgroup_root: defaults.cgroup_root } : {}),
       });
     }
   };

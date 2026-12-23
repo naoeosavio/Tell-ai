@@ -144,10 +144,10 @@ export type CancellationToken = {
  * optional `ask_stream`), so existing instances and offline mocks fit.
  */
 export type ModelPort = {
-  ask(message: string, options: { system: string; stream: false }): Promise<string>;
+  ask(message: string, options: { system: string; stream: false; signal?: AbortSignal }): Promise<string>;
   ask_stream?: (
     input: string | Array<{ role: 'user' | 'assistant'; content: string }>,
-    options: { system: string },
+    options: { system: string; signal?: AbortSignal },
   ) => AsyncIterable<{ type: 'reasoning' | 'reasoning_end' | 'text'; text?: string }>;
 };
 
@@ -387,13 +387,19 @@ export class MemoryStorageAdapter implements StoragePort {
   }
 }
 
+/** The one never-cancelled token (stateless, safe to share). */
+const NEVER_CANCELLED_TOKEN: CancellationToken = {
+  cancelled: false,
+  on_cancel: (_callback: () => void) => () => {},
+};
+
 /**
  * Creates a no-op cancellation token (never cancelled).
  *
  * @returns A token that never cancels.
  */
 export function never_cancelled(): CancellationToken {
-  return { cancelled: false, on_cancel: (_callback: () => void) => () => {} };
+  return NEVER_CANCELLED_TOKEN;
 }
 
 /**
@@ -440,6 +446,37 @@ export function create_cancellation_token(): CancellationToken & { cancel(): voi
       }
     },
   };
+}
+
+/**
+ * Bridges one cancellation token to an `AbortSignal` for a model call.
+ *
+ * The token contract stays structural (see `CancellationToken`); the
+ * translation lives here, at the one ask site, so hosts only forward
+ * `options.signal`. Hosts without `AbortController` (exotic sandboxes) get
+ * no signal and keep the boundary checks. `dispose` unregisters the
+ * listener when the call settles.
+ *
+ * @param token - Token guarding the turn.
+ * @returns The signal to forward (if the host supports it) and the cleanup.
+ */
+export function abort_signal_for(token: CancellationToken): { signal: AbortSignal | undefined; dispose: () => void } {
+  if (token === NEVER_CANCELLED_TOKEN) {
+    // A token that can never cancel would only add a dead `signal` key to
+    // the ask options — omit it so unguarded calls keep the historic shape.
+    return { signal: undefined, dispose: () => {} };
+  } else if (typeof AbortController !== 'function') {
+    return { signal: undefined, dispose: () => {} };
+  } else {
+    const controller = new AbortController();
+    if (token.cancelled) {
+      controller.abort();
+      return { signal: controller.signal, dispose: () => {} };
+    } else {
+      const dispose = token.on_cancel(() => controller.abort());
+      return { signal: controller.signal, dispose };
+    }
+  }
 }
 
 /**
@@ -543,8 +580,8 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
     if (token.cancelled) {
       return { status: 'cancelled', text: '', timeline, commands: [] };
     } else {
-      // Cancellation is only checked at boundaries — ModelPort has no abort
-      // signal by design (AskInstance carries none either).
+      // Cancellation is checked at boundaries, and the token also bridges
+      // to an AbortSignal so an in-flight model call stops at once.
     }
 
     const previous = await load_context();
@@ -556,7 +593,23 @@ export function createTellRuntime(options: TellRuntimeOptions): TellRuntime {
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
         ...(options.platform !== undefined ? { platform: options.platform } : {}),
       });
-    const raw = await model.ask(prompt, { system, stream: false });
+    const model_abort = abort_signal_for(token);
+    let raw: string;
+    try {
+      raw = await model.ask(prompt, {
+        system,
+        stream: false,
+        ...(model_abort.signal !== undefined ? { signal: model_abort.signal } : {}),
+      });
+    } catch (error) {
+      model_abort.dispose();
+      if (token.cancelled) {
+        return { status: 'cancelled', text: '', timeline, commands: [] };
+      } else {
+        throw error;
+      }
+    }
+    model_abort.dispose();
     if (token.cancelled) {
       return { status: 'cancelled', text: '', timeline, commands: [] };
     } else {

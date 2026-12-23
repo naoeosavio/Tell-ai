@@ -872,7 +872,10 @@ export function create_delegation_runner(options: DelegationRunnerOptions): Dele
     const storage = create_bounded_storage(seed);
     let rounds = 0;
     const counting_model: ModelPort = {
-      ask: async (message: string, ask_options: { system: string; stream: false }): Promise<string> => {
+      ask: async (
+        message: string,
+        ask_options: { system: string; stream: false; signal?: AbortSignal },
+      ): Promise<string> => {
         rounds += 1;
         return options.model.ask(message, ask_options);
       },
@@ -880,7 +883,7 @@ export function create_delegation_runner(options: DelegationRunnerOptions): Dele
         ? {
             ask_stream: (
               input: string | Array<{ role: 'user' | 'assistant'; content: string }>,
-              stream_options: { system: string },
+              stream_options: { system: string; signal?: AbortSignal },
             ) => {
               rounds += 1;
               return (options.model.ask_stream as NonNullable<ModelPort['ask_stream']>)(input, stream_options);
@@ -1012,7 +1015,7 @@ export function create_delegation_runner(options: DelegationRunnerOptions): Dele
     // One summarize attempt when the redacted result misses the target; the
     // target is a goal (summary < target wins, else the original climbs).
     const repost_target = options.repost_chars ?? DELEGATION_SUMMARY_MAX_CHARS;
-    const summarized = await summarize_result(options.model, result.text, repost_target, redact);
+    const summarized = await summarize_result(options.model, result.text, repost_target, redact, options.cancellation);
     const summary = summarized.text;
     const ran = result.commands.filter((command) => command.status === 'executed' || command.status === 'failed');
     const denied_count = result.commands.filter(
