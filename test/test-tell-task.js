@@ -968,6 +968,86 @@ async function test_sigint_kills_running_child_process() {
   }
 }
 
+async function test_sigint_aborts_inflight_model_call_process() {
+  // EXEC-2 residual closed: with the provider response delayed 30s, the
+  // FIRST SIGINT must abort the in-flight model call (token -> AbortSignal
+  // bridge) and exit 130 at once — before this fix the call ran to its
+  // response and only a second signal exited.
+  const http = require('node:http');
+  const { spawn } = require('node:child_process');
+  const binary = path.join(__dirname, '..', 'packages', 'cli', 'dist', 'Tell.mjs');
+  assert.ok(fs.existsSync(binary), `cli bundle missing: ${binary} (run the cli build first)`);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-sigint-model-'));
+  const home = path.join(dir, 'home');
+  const work = path.join(dir, 'work');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(work, { recursive: true });
+  let request_seen = false;
+  let respond_timer = null;
+  const server = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url.includes('/chat/completions')) {
+      request_seen = true;
+      respond_timer = setTimeout(() => {
+        if (!res.destroyed) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: 'stub',
+              object: 'chat.completion',
+              created: 0,
+              model: 'stub',
+              choices: [{ index: 0, message: { role: 'assistant', content: 'late' }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+            }),
+          );
+        }
+      }, 30_000);
+      respond_timer.unref?.();
+    } else {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const env = {
+    ...sanitizedFakeEnv(home),
+    PATH: process.env.PATH || '',
+    LOCAL_OPENAI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+  };
+  for (const name of Object.keys(env)) {
+    if (name.endsWith('_API_KEY')) delete env[name];
+  }
+  const child = spawn(process.execPath, [binary, '-m', 'q', 'ola'], {
+    cwd: work,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  try {
+    for (let attempt = 0; attempt < 500 && !request_seen; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(request_seen, 'the model call must be in flight before SIGINT');
+    const started = Date.now();
+    child.kill('SIGINT');
+    const code = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('tell did not exit within 10s of the first SIGINT')), 10_000);
+      child.on('exit', (exit_code) => {
+        clearTimeout(timer);
+        resolve(exit_code);
+      });
+    });
+    assert.strictEqual(code, 130, 'first SIGINT exits 128+2 once the call aborts');
+    assert.ok(Date.now() - started < 10_000, 'exit must not wait for the delayed response');
+  } finally {
+    if (respond_timer !== null) clearTimeout(respond_timer);
+    if (!child.killed) child.kill('SIGKILL');
+    server.closeAllConnections?.();
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function test_task_reset_full_wipe_keeps_dir() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tell-task-'));
   try {
@@ -1709,6 +1789,7 @@ describe('task create, numbering and resume', () => {
   it('task 080: keeps the objective after a long-context save', test_task_long_context_keeps_objective_after_save);
   it('task 080: releases the claim on a post-reserve failure', test_task_post_reserve_failure_releases_claim);
   it('kills the running child on SIGINT (process)', test_sigint_kills_running_child_process);
+  it('aborts an in-flight model call on the first SIGINT (process)', test_sigint_aborts_inflight_model_call_process);
 });
 
 describe('task delegation is task-only', () => {

@@ -1220,6 +1220,17 @@ describe('tell context hardening', () => {
   it('history echo strips c1 control chars', test_history_echo_strips_c1_control_chars);
   it('history repairs legacy world readable store', test_history_repairs_legacy_world_readable_store);
   it('history unit print search results empty and basic', test_history_unit_print_search_results_empty_and_basic);
+  it('summarize call carries the run signal (token stays published)', () => {
+    assert.ok(tell_source.includes('summarize_controller.signal'), 'summarize ask receives the bridged signal');
+    assert.ok(
+      tell_source.includes('run_token.on_cancel(() => summarize_controller.abort())'),
+      'the run token aborts the summarize request',
+    );
+    assert.ok(
+      tell_source.split('active_run_token = undefined').length > 2,
+      'run_tell clears the published token on both exits past the loop',
+    );
+  });
 });
 describe('tell context prompt handling', () => {
   it('multiword prompt with default context flag', test_multiword_prompt_with_default_context_flag);

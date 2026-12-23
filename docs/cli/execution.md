@@ -55,11 +55,11 @@ Deliberately allowed is only what no rule names: `echo` in `cwd`, `git status`, 
 
 ## Child environment
 
-The executor does not give the child process the full parent environment. The child receives only an allowlist. The list holds plain names such as `PATH`, `HOME`, `LANG`, `TERM`, `TZ` and `TMPDIR`. Names with the `LC_` or `XDG_` prefix also pass. Provider keys do not pass to the child. `CUSTOM_HEADERS` does not pass to the child. `AUTH`, `PAT`, `PASS` and `BASH_FUNC_*` do not pass either. A command does not receive other inherited variables. The host must declare each additional name as passthrough in the core executor (`env_passthrough`). No CLI flag gives passthrough today. The core reference gives the full list: [../core/exec.md](../core/exec.md).
+The executor does not give the child process the full parent environment. The child receives only an allowlist. The list holds plain names such as `PATH`, `HOME`, `LANG`, `TERM`, `TZ` and `TMPDIR`. Names with the `LC_` or `XDG_` prefix also pass. Provider keys do not pass to the child. `CUSTOM_HEADERS` does not pass to the child. `AUTH`, `PAT`, `PASS` and `BASH_FUNC_*` do not pass either. A command does not receive other inherited variables. The host must declare each additional name as passthrough. The CLI flag `--env-passthrough FOO,BAR` gives passthrough names to the core executor. The core reference gives the full list: [../core/exec.md](../core/exec.md).
 
 ## Signal and kill limits
 
-Ctrl-C cancels the current run token. The executor then kills the child process group. A second Ctrl-C exits the process at once. A model call in flight does not obey the token. The second signal is the exit path for a model call.
+Ctrl-C cancels the current run token. The executor kills the child process group. The run also aborts an in-flight model call at once. The process exits with 128 + signal number. A second Ctrl-C exits the process at once.
 
 The executor kills descendants in the process tree. A `setsid` child keeps its parent process, so the tree kill reaches it. A double-fork daemon changes its parent process. Without a cgroup, no kill path can find it. This escape is a physical limit. Background jobs at normal script exit follow the normal shell rules. The executor does not kill such jobs.
 

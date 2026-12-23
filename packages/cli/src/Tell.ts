@@ -237,6 +237,7 @@ type CliOptions = {
   outputMaxBytes?: string;
   maxDelegations?: string;
   delegationRepost?: string;
+  envPassthrough?: string;
 };
 
 type ParsedInput = { model: string; parts: string[]; readStdin: boolean };
@@ -300,6 +301,8 @@ type ConversationState = {
   coreConfig: CoreConfig;
   customSystemText?: string;
   temperature?: number;
+  /** Host-declared plain env names allowed through the child allowlist. */
+  envPassthrough?: string[];
   limits: RuntimeLimits;
   task?: TaskPlan;
 };
@@ -843,6 +846,10 @@ let active_task_plan: TaskPlan | undefined;
 // signal cancels it (the core executor then kills the child process group);
 // the run unwinds through the normal cleanup and exits with the code below.
 let active_run_token: (CancellationToken & { cancel(): void }) | undefined;
+// True once a first signal cancelled the run: the final exit-code block must
+// keep the handler's 128+n instead of reporting the empty cancelled run as a
+// model error.
+let cli_signal_interrupted = false;
 // True once the signal handler is installed (one handler per process).
 let cli_signal_installed = false;
 
@@ -862,6 +869,7 @@ function handle_cli_signal(signal: 'SIGINT' | 'SIGTERM'): void {
   const code = 128 + (SIGNAL_EXIT_NUMBERS[signal] ?? 2);
   process.exitCode = code;
   if (active_run_token !== undefined && !active_run_token.cancelled) {
+    cli_signal_interrupted = true;
     active_run_token.cancel();
   } else {
     const task = active_task_plan;
@@ -1248,6 +1256,10 @@ function build_program(argv: string[]): Command {
     .option('-y, --yes', 'execute requested commands without confirmation')
     .option('--require-approval', 'with -y: safe commands run directly, high-risk ones still ask for confirmation')
     .option('--trust-project', 'trust this project .tellrc permissions (records ~/.tell/trust.json)')
+    .option(
+      '--env-passthrough <names>',
+      'comma-separated env names allowed through the child allowlist (secret-shaped names stay blocked)',
+    )
     .option('--chain', 'continue after command output until the assistant gives a final answer')
     .option('--stream', 'stream the response as it is generated')
     .option('--think', 'show the model reasoning on stderr (works with and without --stream)')
@@ -1360,7 +1372,8 @@ function should_resume_after_decline(result: TellResult): boolean {
  *
  * The token is published for the signal handler while the run executes:
  * the first SIGINT/SIGTERM cancels it, the core executor kills the child
- * process group, and the loop unwinds instead of orphaning the command.
+ * process group, the model bridge aborts an in-flight call, and the loop
+ * unwinds instead of orphaning the command.
  *
  * @param ai - The model instance for this invocation.
  * @param state - The conversation state of the run.
@@ -1385,7 +1398,8 @@ async function run_response_loop(
     return await run_response_loop_inner(ai, state, log, contextPath, previousContext, redact);
   } finally {
     if (active_run_token === token) {
-      active_run_token = undefined;
+      // Keep the token published: run_tell still owns post-run work (the
+      // context summarize) under the same handler, and clears it there.
     } else {
       // A newer run replaced the token — leave its registration alone.
     }
@@ -1535,6 +1549,7 @@ async function run_response_loop_inner(
   const executor = create_cli_executor({
     timeout_ms: exec_options.timeout_ms,
     max_output_bytes: exec_options.max_buffer_bytes,
+    ...(state.envPassthrough !== undefined ? { env_passthrough: state.envPassthrough } : {}),
   });
   const child_model = create_cli_model(ai, {
     stream: false,
@@ -1911,8 +1926,21 @@ async function maybe_summarize_context(
         // task/context line already printed. The line clears itself, so the
         // erased block leaves only the answer.
         process.stderr.write('\x1b[2mResumindo contexto...\x1b[0m');
+        // EXEC-2: the run token stays published through this post-run call,
+        // so a signal aborts the summarize request instead of force-exiting.
+        const run_token = active_run_token;
+        const summarize_controller =
+          run_token !== undefined && typeof AbortController === 'function' ? new AbortController() : undefined;
+        const off_cancel =
+          run_token !== undefined && summarize_controller !== undefined
+            ? run_token.on_cancel(() => summarize_controller.abort())
+            : undefined;
         try {
-          const summary = await summarize_context(ai, previousContext);
+          const summary = await summarize_context(
+            ai,
+            previousContext,
+            summarize_controller !== undefined ? { signal: summarize_controller.signal } : undefined,
+          );
           // TASK-2: pin the objective turn ahead of the summary, so the
           // summary cannot replace the goal the task started with. The
           // capped write then truncates with the same pin in the owner.
@@ -1923,6 +1951,7 @@ async function maybe_summarize_context(
         } catch {
           write_if_unchanged(mine);
         } finally {
+          off_cancel?.();
           process.stderr.write('\r\x1b[K');
         }
       }
@@ -2376,6 +2405,14 @@ async function run_tell(
     coreConfig: core_config,
     limits,
     ...(custom_system_text ? { customSystemText: custom_system_text } : {}),
+    ...(opts.envPassthrough
+      ? {
+          envPassthrough: opts.envPassthrough
+            .split(',')
+            .map((name) => name.trim())
+            .filter(Boolean),
+        }
+      : {}),
     ...(tellrc.temperature !== undefined ? { temperature: tellrc.temperature } : {}),
     ...(task !== undefined ? { task } : {}),
   };
@@ -2435,6 +2472,7 @@ async function run_tell(
     run_failed = loop_result.failed;
   } catch (error) {
     // Erase the progress before the error, then drop a task that never ran.
+    active_run_token = undefined;
     erase_progress_region();
     release_task_claim(task);
     console.error('\x1b[31m%s\x1b[0m', format_model_error(error));
@@ -2447,14 +2485,20 @@ async function run_tell(
   }
 
   // Summarize if context grew too large; otherwise incremental saves already handled it
-  if (save_context) {
+  if (save_context && !cli_signal_interrupted) {
     await maybe_summarize_context(ai, state, previous_context, context_path);
+  } else {
+    // No save, or a signal interrupted the run — no post-run model call.
   }
+  active_run_token = undefined;
   // Single exit-code owner: a failed run or an empty answer exits 1
   // (STR-6 — never a silent exit 0). A failed run already printed its
   // `Model error:` line inside the loop; the warning below is only for a
-  // completed run that still has nothing visible.
-  if (run_failed || final_answer.trim() === '') {
+  // completed run that still has nothing visible. A signal-cancelled run
+  // keeps the handler's 128+n instead: it is neither failed nor empty.
+  if (cli_signal_interrupted) {
+    // Exit code already set by handle_cli_signal.
+  } else if (run_failed || final_answer.trim() === '') {
     process.exitCode = EXIT_MODEL_ERROR;
     if (!run_failed) {
       process.stderr.write('\x1b[33mNo visible answer — the model returned no text.\x1b[0m\n');

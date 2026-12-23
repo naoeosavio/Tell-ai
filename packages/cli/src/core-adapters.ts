@@ -366,6 +366,8 @@ export type CliModelIO = {
   on_raw?: (response: string) => void;
   /** Sampling temperature 0..2, forwarded only when present. */
   temperature?: number;
+  /** Abort signal bridging the run token to the provider call (EXEC-2). */
+  signal?: AbortSignal;
   /** Silent port for delegation children (no stdout/stderr writes, no `on_raw`). */
   silent?: boolean;
   /** Silent host (the delegation child or the `--quiet` pipe fallback): no progress indicator. */
@@ -431,10 +433,12 @@ async function ask_silently(ai: AskInstance, message: string, system: string, io
   }
   let response: string;
   try {
-    response = await ai.ask(
-      message,
-      io.temperature !== undefined ? { system, stream: false, temperature: io.temperature } : { system, stream: false },
-    );
+    response = await ai.ask(message, {
+      system,
+      stream: false,
+      ...(io.temperature !== undefined ? { temperature: io.temperature } : {}),
+      ...(io.signal !== undefined ? { signal: io.signal } : {}),
+    });
   } finally {
     if (is_silent) {
       // Nothing on screen to clear.
@@ -817,7 +821,11 @@ async function ask_streaming(ai: AskInstance, message: string, system: string, i
   };
 
   try {
-    const stream_options = io.temperature !== undefined ? { system, temperature: io.temperature } : { system };
+    const stream_options = {
+      system,
+      ...(io.temperature !== undefined ? { temperature: io.temperature } : {}),
+      ...(io.signal !== undefined ? { signal: io.signal } : {}),
+    };
     for await (const event of ai.ask_stream(message, stream_options)) {
       if (event.type === 'reasoning') {
         const safe_reasoning = sanitize_reasoning(terminal_reasoning_sanitizer.push(event.text));
@@ -905,13 +913,16 @@ async function ask_streaming(ai: AskInstance, message: string, system: string, i
  */
 export function create_cli_model(ai: AskInstance, io: CliModelIO): ModelPort {
   return {
-    async ask(message: string, options: { system: string; stream: false }): Promise<string> {
-      if (io.silent === true) {
-        return ask_silently(ai, message, options.system, io);
-      } else if (io.stream) {
-        return ask_streaming(ai, message, options.system, io);
+    async ask(message: string, options: { system: string; stream: false; signal?: AbortSignal }): Promise<string> {
+      // The core bridges the run token to this signal per ask (EXEC-2); the
+      // port only forwards it into the io surface the ask paths read.
+      const turn_io = options.signal !== undefined ? { ...io, signal: options.signal } : io;
+      if (turn_io.silent === true) {
+        return ask_silently(ai, message, options.system, turn_io);
+      } else if (turn_io.stream) {
+        return ask_streaming(ai, message, options.system, turn_io);
       } else {
-        return ask_silently(ai, message, options.system, io);
+        return ask_silently(ai, message, options.system, turn_io);
       }
     },
   };
