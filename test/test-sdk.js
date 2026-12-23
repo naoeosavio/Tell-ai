@@ -59,6 +59,27 @@ describe('sdk export surface', () => {
   });
 });
 
+describe('sdk summarize_context', () => {
+  it('forwards an abort signal to the ask call (EXEC-2 summarize path)', async () => {
+    const seen = [];
+    const ai = {
+      async ask(message, options) {
+        seen.push({ message, options });
+        return '<think>hidden</think>\nplain summary';
+      },
+    };
+    const controller = new AbortController();
+    const out = await sdk.summarize_context(ai, 'long history', { signal: controller.signal });
+    assert.strictEqual(seen.length, 1);
+    assert.strictEqual(seen[0].options.signal, controller.signal);
+    assert.match(out, /^\[Context summary/);
+    assert.ok(!out.includes('hidden'), 'reasoning never reaches the stored summary');
+    const plain = await sdk.summarize_context(ai, 'long history');
+    assert.ok(plain.includes('plain summary'));
+    assert.ok(!('signal' in seen[1].options), 'no signal key when the caller passes none');
+  });
+});
+
 describe('sdk model resolution', () => {
   it('resolves aliases, fast mode, budgets and full specs', async () => {
   // resolve_model_spec: aliases, fast mode, thinking budgets, full specs.

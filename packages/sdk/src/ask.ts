@@ -20,6 +20,8 @@ export type AskOptions = {
   stream?: false;
   /** Sampling temperature (0..2). */
   temperature?: number;
+  /** Aborts the provider call when the host cancels the turn. */
+  signal?: AbortSignal;
 };
 
 export interface AskInstance {
@@ -54,6 +56,7 @@ async function* stream_events(options: {
   system: string;
   provider_options?: Record<string, any>;
   temperature?: number;
+  signal?: AbortSignal;
 }): AsyncGenerator<AskStreamEvent> {
   check_temperature(options.temperature);
   const gen_options: any = {
@@ -62,6 +65,7 @@ async function* stream_events(options: {
     reasoning: options.reasoning,
     ...(options.provider_options ? { providerOptions: options.provider_options } : {}),
     ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+    ...(options.signal !== undefined ? { abortSignal: options.signal } : {}),
     ...(typeof options.input === 'string' ? { prompt: options.input } : { messages: options.input }),
   };
   const result = streamText({
@@ -105,6 +109,7 @@ export async function create_ask_ai(modelSpec: string, config: SDKConfig): Promi
         reasoning,
         ...(handle.providerOptions ? { providerOptions: handle.providerOptions } : {}),
         ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+        ...(options.signal !== undefined ? { abortSignal: options.signal } : {}),
       };
       const result = await generateText(gen_options);
       const model_reasoning = result.finalStep.reasoningText;
@@ -119,6 +124,7 @@ export async function create_ask_ai(modelSpec: string, config: SDKConfig): Promi
         system: options.system ?? '',
         ...(handle.providerOptions ? { provider_options: handle.providerOptions } : {}),
         ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
       }),
   };
 }
